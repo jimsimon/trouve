@@ -35,16 +35,17 @@ pub fn rebuild_cursor_roster(
         if id.is_empty() {
             continue;
         }
-        let seeded = seed.get(id);
-        let mut patch = seeded.cloned().unwrap_or_else(|| Value::Object(Map::new()));
+        let mut patch = seed
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new()));
         let Some(object) = patch.as_object_mut() else {
             continue;
         };
-        // A patch may inherit only from a record the public catalog has. A
-        // seed remap the catalog cannot resolve is dropped so the model stays
-        // listed as a Cursor-only record.
-        let dangling = crate::drop_unresolved_base(object, &has_source);
-        if (seeded.is_none() || dangling)
+        // Keep valid remaps. Seed patches with only metadata can still
+        // inherit from a matching public record.
+        crate::drop_unresolved_base(object, &has_source);
+        if !object.contains_key("base_model")
             && let Some(base) = public_base(id, &has_source)
         {
             object.insert("base_model".into(), Value::String(base));
@@ -381,10 +382,11 @@ mod tests {
         assert!(roster["grok-4.6"].get("base_model").is_none());
         assert!(roster["muse-spark-1.3"].get("base_model").is_none());
 
-        let roster = rebuild_cursor_roster(&live, &BTreeMap::new(), |p, m| {
-            (p, m) == ("meta", "muse-spark-1.3")
-        })
-        .unwrap();
+        let seed = BTreeMap::from([("muse-spark-1.3".to_string(), json!({"tool_call": false}))]);
+        let roster =
+            rebuild_cursor_roster(&live, &seed, |p, m| (p, m) == ("meta", "muse-spark-1.3"))
+                .unwrap();
+        assert_eq!(roster["muse-spark-1.3"]["tool_call"], false);
         assert_eq!(
             roster["muse-spark-1.3"]["base_model"],
             "meta/muse-spark-1.3"
