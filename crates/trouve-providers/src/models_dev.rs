@@ -1473,7 +1473,7 @@ mod tests {
             .model("openai", "openai", "gpt-5.6", OptionsDialect::OpenAi)
             .unwrap();
         assert_eq!(gpt.context_window, 1_050_000);
-        assert_eq!(gpt.input_price_per_mtok, Some(4.0));
+        assert_eq!(gpt.input_price_per_mtok, Some(5.0));
         assert!(gpt.supports_images);
         assert_eq!(
             gpt.options_schema
@@ -1508,7 +1508,7 @@ mod tests {
     fn trouve_owned_codex_seed_overrides_only_what_codex_serves_differently() {
         let catalog = ModelsDevCatalog::fixture();
         let models = catalog.provider_models("openai-codex", "codex", OptionsDialect::CodexCli);
-        assert_eq!(models.len(), 10, "seed = models with Codex-specific limits");
+        assert_eq!(models.len(), 11, "seed = models with Codex-specific limits");
 
         // Codex serves Sol at a 272k window although the API record says 1.05M;
         // everything else (name, pricing, reasoning levels) is inherited until
@@ -1519,7 +1519,11 @@ mod tests {
             .unwrap();
         assert_eq!(sol.display_name, "GPT-5.6 Sol");
         assert_eq!(sol.context_window, 272_000);
-        assert_eq!(sol.input_price_per_mtok, Some(4.0));
+        let api_sol = catalog
+            .model("openai", "openai", "gpt-5.6-sol", OptionsDialect::OpenAi)
+            .unwrap();
+        assert!(api_sol.input_price_per_mtok.is_some());
+        assert_eq!(sol.input_price_per_mtok, api_sol.input_price_per_mtok);
         assert_eq!(
             sol.options_schema
                 .pointer("/properties/reasoning_effort/enum"),
@@ -1544,7 +1548,7 @@ mod tests {
         // Every seed entry states the window Codex serves, split the way
         // models.dev splits a context limit.
         let seed = catalog.seed_provider_models("openai-codex");
-        assert_eq!(seed.len(), 10);
+        assert_eq!(seed.len(), 11);
         for (id, patch) in &seed {
             assert_eq!(patch["base_model"], format!("openai/{id}"));
             let limit = &patch["limit"];
@@ -1568,15 +1572,12 @@ mod tests {
         };
         assert_eq!(window("gpt-6.2-sol"), 500_000);
         assert_eq!(window("gpt-6.2-astra"), 272_000);
+        assert_eq!(window("gpt-6.3-astra"), 272_000);
+        assert_eq!(seed["gpt-6.3-astra"]["limit"]["input"], 144_000);
+        assert_eq!(seed["gpt-6.3-astra"]["limit"]["output"], 128_000);
 
         // The direct API surface remains the upstream models.dev record.
-        assert_eq!(
-            catalog
-                .model("openai", "openai", "gpt-5.6-sol", OptionsDialect::OpenAi)
-                .unwrap()
-                .context_window,
-            1_050_000
-        );
+        assert_eq!(api_sol.context_window, 1_050_000);
         assert!(
             catalog
                 .provider_presets()
@@ -1762,8 +1763,8 @@ mod tests {
             .model("openai", "openai", "gpt-5.6", OptionsDialect::OpenAi)
             .unwrap();
         let cost = catalog.cost_usd(&model, 200_000, 100_000, 10_000).unwrap();
-        // Long-context tier: $8/M ordinary input, $0.80/M cached, $30/M output.
-        assert!((cost - 1.98).abs() < 1e-10, "cost was {cost}");
+        // Long-context tier: $10/M ordinary input, $1/M cached, $45/M output.
+        assert!((cost - 2.55).abs() < 1e-10, "cost was {cost}");
     }
 
     #[test]

@@ -9161,7 +9161,7 @@ for line in sys.stdin:
         let models = backend.list_models().await;
         assert_eq!(
             models.len(),
-            10,
+            11,
             "bundled seed until the first roster refresh"
         );
         assert!(backend.server.lock().await.is_none());
@@ -9180,7 +9180,7 @@ for line in sys.stdin:
         let backend =
             CodexBackend::new("codex", None).with_catalog(Arc::new(ModelsDevCatalog::fixture()));
         let models = backend.models();
-        assert_eq!(models.len(), 10);
+        assert_eq!(models.len(), 11);
         let sol = models
             .iter()
             .find(|model| model.id == "codex/gpt-5.6-sol")

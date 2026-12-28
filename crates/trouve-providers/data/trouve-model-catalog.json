@@ -92,6 +92,15 @@
           "input": 372000,
           "output": 128000
         }
+      },
+      "gpt-6.3-astra": {
+        "id": "gpt-6.3-astra",
+        "base_model": "openai/gpt-6.3-astra",
+        "limit": {
+          "context": 272000,
+          "input": 144000,
+          "output": 128000
+        }
       }
     }
   },

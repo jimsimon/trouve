@@ -8,12 +8,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- **Codex and Cursor catalog overrides cover the current models**: the
-  bundled Codex overrides now describe the ten models Codex serves today
-  (GPT-5.6 Luna/Sol/Terra, GPT-6 Astra/Luna/Sol, GPT-6.1 Sol/Terra and
-  GPT-6.2 Astra/Sol) with the context window Codex reports for each: 500k
-  for GPT-6.1 Sol, GPT-6.1 Terra and GPT-6.2 Sol, 272k for the rest, instead
-  of the 1.05M API limit. GPT-5.5, which Codex withdrew, is gone. Cursor's
+- **Codex and Cursor catalog overrides** now cover GPT-6.3 Astra and
+  earlier Codex models. GPT-6.1 Sol, GPT-6.1 Terra and GPT-6.2 Sol use
+  a 500k context window. GPT-5.6 Luna/Sol/Terra, GPT-6 Astra/Luna/Sol,
+  GPT-6.2 Astra and GPT-6.3 Astra use 272k. These windows match Codex
+  defaults instead of the 1.05M API limit. GPT-5.5 was removed. Cursor's
   `glm-5p3`, `glm-5p3-flash` and `gemini-3-flash` slugs now inherit limits
   and capabilities from their public records, and Cursor's Muse and DeepSeek
   models do so whenever the public catalog has a record under the same id.
