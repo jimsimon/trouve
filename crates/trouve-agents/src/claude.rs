@@ -686,6 +686,7 @@ struct ClaudeProc {
     last_used: std::sync::Mutex<Instant>,
     /// Rolling stderr tail for error reporting.
     stderr_tail: Arc<std::sync::Mutex<String>>,
+    stderr_pump: Mutex<tokio::task::JoinHandle<()>>,
 }
 
 struct ClaudeInputState {
@@ -1250,13 +1251,23 @@ impl AgentBackend for ClaudeBackend {
                 // Stdout closed without a result. Terminate and acknowledge
                 // any surviving descendants before releasing the pool key.
                 let error = match pool.terminate_and_remove(&thread_id, &proc_).await {
-                    Ok(status) => turn_failure(
-                        format!(
-                            "claude exited with {status:?}: {}",
-                            proc_.stderr_tail.lock().unwrap().trim()
-                        ),
-                        resumed,
-                    ),
+                    Ok(status) => {
+                        // Reaping the child can race the last stderr read.
+                        let mut pump = proc_.stderr_pump.lock().await;
+                        if tokio::time::timeout(std::time::Duration::from_secs(1), &mut *pump)
+                            .await
+                            .is_err()
+                        {
+                            pump.abort();
+                        }
+                        turn_failure(
+                            format!(
+                                "claude exited with {status:?}: {}",
+                                proc_.stderr_tail.lock().unwrap().trim()
+                            ),
+                            resumed,
+                        )
+                    }
                     Err(error) => error,
                 };
                 let _ = tx.send(Err(error)).await;
@@ -1694,7 +1705,7 @@ impl ClaudeBackend {
         // Stderr pump: keep a bounded tail for error reporting.
         let stderr_tail = Arc::new(std::sync::Mutex::new(String::new()));
         let tail = stderr_tail.clone();
-        tokio::spawn(async move {
+        let stderr_pump = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let mut t = tail.lock().unwrap();
@@ -1725,6 +1736,7 @@ impl ClaudeBackend {
             session: std::sync::Mutex::new(turn.session.clone()),
             last_used: std::sync::Mutex::new(Instant::now()),
             stderr_tail,
+            stderr_pump: Mutex::new(stderr_pump),
         })
     }
 }
@@ -2669,9 +2681,13 @@ exit 7
 resumed=
 for arg in "$@"; do
   if [ "$arg" = "--resume" ]; then resumed=1; fi
+  if [ "$arg" = "stderr-only" ]; then resumed=stderr; fi
 done
 IFS= read -r prompt
-if [ -n "$resumed" ]; then
+if [ "$resumed" = stderr ]; then
+  printf '%s\n' 'No conversation found with session ID: stderr-only' >&2
+  exit 1
+elif [ -n "$resumed" ]; then
   printf '%s\n' '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found with session ID: pruned"]}'
 else
   printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"fresh","result":"ok"}'
@@ -2708,6 +2724,12 @@ fi
                 [Err(BackendError::SessionNotFound(message))] if message.contains("pruned")
             ),
             "{resumed:?}"
+        );
+
+        let stderr = collect(Some("stderr-only")).await;
+        assert!(
+            matches!(stderr.as_slice(), [Err(BackendError::SessionNotFound(message))] if message.contains("stderr-only")),
+            "{stderr:?}"
         );
 
         let fresh = collect(None).await;

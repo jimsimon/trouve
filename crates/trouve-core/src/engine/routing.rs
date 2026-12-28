@@ -1694,6 +1694,7 @@ impl Engine {
                 }
                 ModelExecutor::Backend(_) => {
                     let mut fresh_session_retried = false;
+                    let mut accepted_steers = AcceptedSteers::default();
                     loop {
                         let result = self
                             .run_backend_route(
@@ -1707,6 +1708,8 @@ impl Engine {
                                 &history_before,
                                 &stored_model_options,
                                 retrying,
+                                fresh_session_retried,
+                                &mut accepted_steers,
                                 permission,
                                 &mut github_repository,
                                 &mut accounting,
@@ -2545,6 +2548,8 @@ impl Engine {
         history_before: &[serde_json::Value],
         stored_model_options: &serde_json::Map<String, serde_json::Value>,
         retrying: bool,
+        fresh_session_retry: bool,
+        accepted_steers: &mut AcceptedSteers,
         permission: BackendPermission,
         github_repository: &mut Option<(String, String, String)>,
         accounting: &mut TurnAccounting,
@@ -2570,10 +2575,16 @@ impl Engine {
         } else {
             history_before.to_vec()
         };
-        let submitted_transcript_messages =
-            u64::try_from(payloads.len().saturating_add(usize::from(!retrying)))
-                .context("backend transcript length exceeds u64")?;
-        let resume = if tools_enabled {
+        let submitted_transcript_messages = u64::try_from(
+            payloads.len()
+                + if retrying {
+                    0
+                } else {
+                    1 + accepted_steers.prompts.len()
+                },
+        )
+        .context("backend transcript length exceeds u64")?;
+        let resume = if tools_enabled && !fresh_session_retry {
             self.store.backend_session(&thread.id, backend_id)?
         } else {
             None
@@ -2597,7 +2608,7 @@ impl Engine {
                 .bind_vendor_thread(&thread.id, vendor_session_id, &thread.id)
                 .map_err(anyhow::Error::msg)?;
         }
-        let attempt_prompt = if retrying {
+        let mut attempt_prompt = if retrying {
             let continuation = "Another provider could not continue this turn. Continue the \
                 in-progress task from the transcript and current worktree. Do not repeat \
                 completed text, commands, or edits; inspect state when unsure.";
@@ -2612,6 +2623,14 @@ impl Engine {
             }
         };
 
+        let mut attachments = attachments.to_vec();
+        if fresh_session_retry {
+            // Failover already reads all durable messages, including steering.
+            if retrying {
+                accepted_steers.prompts.clear();
+            }
+            accepted_steers.replay(&mut attempt_prompt, &mut attachments);
+        }
         let concrete_model = route.concrete_selection_id();
         let mcp_bridge = tools_enabled
             .then(|| self.mcp_bridge_for(&concrete_model, &thread.id))
@@ -2652,7 +2671,7 @@ impl Engine {
             model: route.provider_model.clone(),
             model_options,
             prompt: attempt_prompt,
-            attachments: attachments.to_vec(),
+            attachments,
             instructions: (!instructions.is_empty()).then_some(instructions),
             permission,
             tool_free: strict_tool_free,
@@ -2910,6 +2929,7 @@ impl Engine {
                             cancel,
                             materialization_permit,
                             command,
+                            resumed_session.as_ref().map(|_| &mut *accepted_steers),
                         )
                         .await?;
                         consecutive_backend_events = 0;
@@ -3837,6 +3857,8 @@ mod tests {
     /// and serves fresh sessions normally. Records `(session, prompt)`.
     struct PrunedSessionBackend {
         turns: Arc<Mutex<Vec<PrunedSessionTurn>>>,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
     }
 
     /// The vendor session a turn asked to resume, and its prompt.
@@ -4105,6 +4127,14 @@ mod tests {
             unreachable!("routing test does not start a login")
         }
 
+        fn supports_steering(&self) -> bool {
+            true
+        }
+
+        async fn steer_turn(&self, _: BackendSteer) -> std::result::Result<(), BackendError> {
+            Ok(())
+        }
+
         async fn run_turn(
             &self,
             turn: BackendTurn,
@@ -4125,13 +4155,19 @@ mod tests {
                     }),
                 ],
             };
+            if events[0].is_err() {
+                self.started.notify_one();
+                let release = self.release.clone();
+                return Ok(Box::pin(futures::stream::once(async move {
+                    release.notified().await;
+                    events.into_iter().next().unwrap()
+                })));
+            }
             Ok(Box::pin(futures::stream::iter(events)))
         }
     }
 
-    /// Run one turn on a thread whose stored vendor session was pruned and
-    /// assert the turn recovers through a single fresh-session rerun.
-    async fn assert_pruned_vendor_session_recovers(suffix: &str, model: &str) {
+    async fn check_pruned_session(suffix: &str, model: &str, replaced: bool) {
         let data = tempfile::tempdir().unwrap();
         let worktree = data.path().join("worktrees").join(suffix);
         std::fs::create_dir_all(&worktree).unwrap();
@@ -4166,11 +4202,15 @@ mod tests {
             local_enabled: Some(false),
             ..Default::default()
         };
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
         let engine = Arc::new(
             Engine::new(store.clone(), data.path().into(), &config).with_backend(
                 "backend",
                 Arc::new(PrunedSessionBackend {
                     turns: turns.clone(),
+                    started: started.clone(),
+                    release: release.clone(),
                 }),
             ),
         );
@@ -4179,6 +4219,33 @@ mod tests {
         engine
             .send_message(&thread.id, "Newest question".into(), Vec::new())
             .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        if replaced {
+            store
+                .set_backend_session_at_watermark(&thread.id, "backend", "replacement", 2)
+                .unwrap();
+            release.notify_one();
+            wait_for_terminal_turn(&engine, &store, &thread, 1).await;
+            assert_eq!(turns.lock().unwrap().len(), 1);
+            assert_eq!(
+                store
+                    .backend_session(&thread.id, "backend")
+                    .unwrap()
+                    .unwrap()
+                    .0,
+                "replacement"
+            );
+            return;
+        }
+        for guidance in ["First steer", "Second steer"] {
+            engine
+                .steer_turn(&thread.id, guidance.into(), Vec::new())
+                .await
+                .unwrap();
+        }
+        release.notify_one();
         wait_for_terminal_turn(&engine, &store, &thread, 1).await;
 
         let events = store
@@ -4200,6 +4267,11 @@ mod tests {
             assert_eq!(turns[1].0, None);
             assert!(turns[1].1.contains("Earlier question"), "{turns:?}");
             assert!(turns[1].1.contains("Earlier answer"), "{turns:?}");
+            let retry = &turns[1].1;
+            assert_eq!(retry.matches("First steer").count(), 1);
+            assert_eq!(retry.matches("Second steer").count(), 1);
+            assert!(retry.find("Newest question").unwrap() < retry.find("First steer").unwrap());
+            assert!(retry.find("First steer").unwrap() < retry.find("Second steer").unwrap());
             assert_eq!(
                 turns[1].1.matches("Newest question").count(),
                 1,
@@ -4231,12 +4303,19 @@ mod tests {
 
     #[tokio::test]
     async fn automatic_route_recovers_from_a_pruned_vendor_session() {
-        assert_pruned_vendor_session_recovers("pruned_auto", "auto/shared").await;
+        check_pruned_session("pruned_auto", "auto/shared", false).await;
     }
 
     #[tokio::test]
     async fn pinned_backend_recovers_from_a_pruned_vendor_session() {
-        assert_pruned_vendor_session_recovers("pruned_pinned", "backend/shared").await;
+        check_pruned_session("pruned_pinned", "backend/shared", false).await;
+    }
+
+    #[tokio::test]
+    async fn pruned_vendor_session_retry_preserves_concurrent_replacement() {
+        for model in ["auto/shared", "backend/shared"] {
+            check_pruned_session("replaced", model, true).await;
+        }
     }
 
     #[async_trait::async_trait]
