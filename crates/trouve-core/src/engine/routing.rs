@@ -73,6 +73,10 @@ struct RouteAttemptFailure {
     kind: RouteFailureKind,
     message: String,
     safe_to_retry: bool,
+    /// The vendor rejected the resumed session before doing any work and the
+    /// stored session id has been forgotten: the same route can run again
+    /// as a fresh session without counting against its health.
+    retry_fresh_session: bool,
 }
 
 enum RouteAttemptResult {
@@ -533,6 +537,7 @@ fn native_attempt_failure(
         kind,
         message: format!("provider error: {error}"),
         safe_to_retry: !side_effect_started,
+        retry_fresh_session: false,
     }
 }
 
@@ -552,6 +557,7 @@ fn backend_attempt_failure(error: BackendError, side_effect_started: bool) -> Ro
         kind,
         message: format!("backend error: {error}"),
         safe_to_retry: !side_effect_started,
+        retry_fresh_session: false,
     }
 }
 
@@ -1687,27 +1693,62 @@ impl Engine {
                     .await
                 }
                 ModelExecutor::Backend(_) => {
-                    self.run_backend_route(
-                        &session,
-                        thread,
-                        turn,
-                        &mode,
-                        route,
-                        &backend_content,
-                        &backend_attachments,
-                        &history_before,
-                        &stored_model_options,
-                        retrying,
-                        permission,
-                        &mut github_repository,
-                        &mut accounting,
-                        tools_enabled,
-                        prompt.background,
-                        &mut steering.receiver,
-                        &steering.mutation_lane_state,
-                        &cancel,
-                    )
-                    .await
+                    // Freeze history before accepting steering. A fresh retry
+                    // replays guidance separately, outside the capped digest.
+                    let failover_history = retrying
+                        .then(|| self.store.messages(&thread.id))
+                        .transpose()?;
+                    let route_history = failover_history.as_deref().unwrap_or(&history_before);
+                    let mut fresh_session_retried = false;
+                    let mut accepted_steers = AcceptedSteers::default();
+                    loop {
+                        let result = self
+                            .run_backend_route(
+                                &session,
+                                thread,
+                                turn,
+                                &mode,
+                                route,
+                                &backend_content,
+                                &backend_attachments,
+                                route_history,
+                                &stored_model_options,
+                                retrying,
+                                fresh_session_retried,
+                                &mut accepted_steers,
+                                permission,
+                                &mut github_repository,
+                                &mut accounting,
+                                tools_enabled,
+                                prompt.background,
+                                &mut steering.receiver,
+                                &steering.mutation_lane_state,
+                                &cancel,
+                            )
+                            .await;
+                        // The stored vendor session is gone and has been
+                        // forgotten: rerun this route once as a fresh
+                        // session. It is the same attempt, not a failover,
+                        // so route health and affinity are untouched.
+                        if !fresh_session_retried
+                            && !cancel.is_cancelled()
+                            && matches!(
+                                &result,
+                                Ok(RouteAttemptResult::Failed(failure))
+                                    if failure.retry_fresh_session
+                            )
+                        {
+                            fresh_session_retried = true;
+                            tracing::warn!(
+                                thread_id = %thread.id,
+                                turn,
+                                provider = %route.provider_id,
+                                "vendor session no longer exists; retrying with a fresh session"
+                            );
+                            continue;
+                        }
+                        break result;
+                    }
                 }
             };
             active_attempt.lock().unwrap().take();
@@ -2510,9 +2551,11 @@ impl Engine {
         route: &ModelCandidate,
         initial_content: &str,
         attachments: &[trouve_agents::TurnAttachment],
-        history_before: &[serde_json::Value],
+        payloads: &[serde_json::Value],
         stored_model_options: &serde_json::Map<String, serde_json::Value>,
         retrying: bool,
+        fresh_session_retry: bool,
+        accepted_steers: &mut AcceptedSteers,
         permission: BackendPermission,
         github_repository: &mut Option<(String, String, String)>,
         accounting: &mut TurnAccounting,
@@ -2533,22 +2576,17 @@ impl Engine {
             backend_strict_tool_free_policy(tools_enabled, backend.supports_tool_free_turns());
         let scope = Scope::Thread(thread.id.clone());
         let backend_id = &route.provider_id;
-        let payloads = if retrying {
-            self.store.messages(&thread.id)?
-        } else {
-            history_before.to_vec()
-        };
         let submitted_transcript_messages =
-            u64::try_from(payloads.len().saturating_add(usize::from(!retrying)))
+            u64::try_from(payloads.len() + usize::from(!retrying) + accepted_steers.prompts.len())
                 .context("backend transcript length exceeds u64")?;
-        let resume = if tools_enabled {
+        let resume = if tools_enabled && !fresh_session_retry {
             self.store.backend_session(&thread.id, backend_id)?
         } else {
             None
         };
         let unseen = match &resume {
-            Some((_, seen)) => payloads.get(*seen as usize..).unwrap_or(&payloads),
-            None => &payloads,
+            Some((_, seen)) => payloads.get(*seen as usize..).unwrap_or(payloads),
+            None => payloads,
         };
         let handoff = {
             let messages: Vec<Message> = unseen
@@ -2558,13 +2596,14 @@ impl Engine {
             render_history_digest(&messages, resume.is_some())
         };
         let vendor_session = resume.map(|(id, _)| id);
+        let resumed_session = vendor_session.clone();
         let mut active_vendor_session = vendor_session.clone();
         if let Some(vendor_session_id) = active_vendor_session.as_deref() {
             self.bridged_tool_owners
                 .bind_vendor_thread(&thread.id, vendor_session_id, &thread.id)
                 .map_err(anyhow::Error::msg)?;
         }
-        let attempt_prompt = if retrying {
+        let mut attempt_prompt = if retrying {
             let continuation = "Another provider could not continue this turn. Continue the \
                 in-progress task from the transcript and current worktree. Do not repeat \
                 completed text, commands, or edits; inspect state when unsure.";
@@ -2579,6 +2618,11 @@ impl Engine {
             }
         };
 
+        let mut attachments = attachments.to_vec();
+        if fresh_session_retry {
+            // Include every steer exactly once, even on long failover turns.
+            accepted_steers.replay(&mut attempt_prompt, &mut attachments);
+        }
         let concrete_model = route.concrete_selection_id();
         let mcp_bridge = tools_enabled
             .then(|| self.mcp_bridge_for(&concrete_model, &thread.id))
@@ -2619,7 +2663,7 @@ impl Engine {
             model: route.provider_model.clone(),
             model_options,
             prompt: attempt_prompt,
-            attachments: attachments.to_vec(),
+            attachments,
             instructions: (!instructions.is_empty()).then_some(instructions),
             permission,
             tool_free: strict_tool_free,
@@ -2700,9 +2744,15 @@ impl Engine {
                 return Ok(RouteAttemptResult::Cancelled);
             }
             Err(error) => {
-                return Ok(RouteAttemptResult::Failed(backend_attempt_failure(
-                    error, false,
-                )));
+                let stale_session = matches!(error, BackendError::SessionNotFound(_));
+                let mut failure = backend_attempt_failure(error, false);
+                failure.retry_fresh_session = stale_session
+                    && self.forget_stale_backend_session(
+                        &thread.id,
+                        backend_id,
+                        resumed_session.as_deref(),
+                    )?;
+                return Ok(RouteAttemptResult::Failed(failure));
             }
         };
         // The vendor accepted the turn; another turn may begin its own
@@ -2754,11 +2804,15 @@ impl Engine {
         let mut pending_steer_lane = None;
         let mut pending_steer_permit = None;
         let mut consecutive_backend_events = 0usize;
+        let mut replay = resumed_session.as_ref().map(|_| accepted_steers);
         let event_loop_result: Result<()> = async {
           if let Some(error) = post_start_persistence_error {
               return Err(error);
           }
           loop {
+            if (side_effect_started || !text.is_empty()) && let Some(steers) = replay.take() {
+                *steers = AcceptedSteers::default();
+            }
             let flush_at = persist_deadline.unwrap_or_else(Instant::now);
             let steer_reserved = active_vendor_session.is_some()
                 && !cancel.is_cancelled()
@@ -2871,6 +2925,7 @@ impl Engine {
                             cancel,
                             materialization_permit,
                             command,
+                            replay.as_deref_mut(),
                         )
                         .await?;
                         consecutive_backend_events = 0;
@@ -3671,10 +3726,20 @@ impl Engine {
         }
 
         if let Some(error) = backend_error {
-            return Ok(RouteAttemptResult::Failed(backend_attempt_failure(
-                error,
-                side_effect_started,
-            )));
+            // A vendor that could not find the resumed session did no work.
+            // Forget the id so the caller can rerun this route fresh, with
+            // the whole transcript handed off, instead of failing over.
+            let stale_session = matches!(error, BackendError::SessionNotFound(_))
+                && !side_effect_started
+                && text.is_empty();
+            let mut failure = backend_attempt_failure(error, side_effect_started);
+            failure.retry_fresh_session = stale_session
+                && self.forget_stale_backend_session(
+                    &thread.id,
+                    backend_id,
+                    resumed_session.as_deref(),
+                )?;
+            return Ok(RouteAttemptResult::Failed(failure));
         }
 
         if cancel.is_cancelled() || backend_cancelled {
@@ -3783,6 +3848,17 @@ mod tests {
     struct CancellableStartupBackend {
         started: Arc<tokio::sync::Semaphore>,
     }
+
+    /// A vendor agent that has pruned every session it is asked to resume
+    /// and serves fresh sessions normally. Records `(session, prompt)`.
+    struct PrunedSessionBackend {
+        turns: Arc<Mutex<Vec<PrunedSessionTurn>>>,
+        started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    /// The vendor session a turn asked to resume, and its prompt.
+    type PrunedSessionTurn = (Option<String>, String);
 
     /// A vendor agent whose live turn waits for steering before it completes.
     struct SteerableRoutingBackend {
@@ -4017,6 +4093,254 @@ mod tests {
                     usage: Usage::default(),
                 },
             )])))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentBackend for PrunedSessionBackend {
+        fn id(&self) -> &str {
+            "backend"
+        }
+
+        fn shared_model_identity(&self, model: &str) -> Option<String> {
+            (model == "shared").then(|| model.to_string())
+        }
+
+        fn models(&self) -> Vec<trouve_protocol::ModelInfo> {
+            vec![catalog_model("backend/shared")]
+        }
+
+        fn status(&self) -> trouve_agents::BackendStatus {
+            trouve_agents::BackendStatus {
+                installed: true,
+                has_credentials: true,
+            }
+        }
+
+        async fn start_login(
+            &self,
+        ) -> std::result::Result<trouve_agents::BackendLogin, BackendError> {
+            unreachable!("routing test does not start a login")
+        }
+
+        fn supports_steering(&self) -> bool {
+            true
+        }
+
+        async fn steer_turn(&self, _: BackendSteer) -> std::result::Result<(), BackendError> {
+            Ok(())
+        }
+
+        async fn run_turn(
+            &self,
+            turn: BackendTurn,
+        ) -> std::result::Result<trouve_agents::BackendEventStream, BackendError> {
+            let resumed = turn.session.clone();
+            self.turns.lock().unwrap().push((turn.session, turn.prompt));
+            let events = match resumed {
+                Some(session) => vec![Err(BackendError::SessionNotFound(format!(
+                    "No conversation found with session ID: {session}"
+                )))],
+                None => vec![
+                    Ok(BackendEvent::SessionStarted {
+                        session_id: "fresh-session".into(),
+                    }),
+                    Ok(BackendEvent::TextDelta("Recovered answer.".into())),
+                    Ok(BackendEvent::Completed {
+                        usage: Usage::default(),
+                    }),
+                ],
+            };
+            if events[0].is_err() {
+                self.started.notify_one();
+                let release = self.release.clone();
+                return Ok(Box::pin(futures::stream::once(async move {
+                    release.notified().await;
+                    events.into_iter().next().unwrap()
+                })));
+            }
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    enum PrunedScenario {
+        Recover,
+        Replaced,
+        Failover,
+    }
+
+    async fn check_pruned_session(suffix: &str, model: &str, scenario: PrunedScenario) {
+        let failover = matches!(scenario, PrunedScenario::Failover);
+        let data = tempfile::tempdir().unwrap();
+        let worktree = data.path().join("worktrees").join(suffix);
+        std::fs::create_dir_all(&worktree).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let thread = model_thread(&store, &worktree, suffix, model);
+        for message in [
+            Message::User(format!(
+                "Earlier question{}",
+                "x".repeat(if failover { 8000 } else { 0 })
+            )),
+            Message::Assistant {
+                content: "Earlier answer".into(),
+                tool_calls: Vec::new(),
+                reasoning: Vec::new(),
+            },
+        ] {
+            store
+                .append_message(&thread.id, &serde_json::to_value(message).unwrap())
+                .unwrap();
+        }
+        store
+            .set_backend_session_at_watermark(&thread.id, "backend", "pruned-session", 2)
+            .unwrap();
+        let turns = Arc::new(Mutex::new(Vec::new()));
+        let config = Config {
+            providers: BTreeMap::from([(
+                "backend".into(),
+                crate::config::ProviderConfig {
+                    kind: "claude-cli".into(),
+                    tool_bridge: Some(true),
+                    ..Default::default()
+                },
+            )]),
+            provider_order: vec!["api".into(), "backend".into()],
+            local_enabled: Some(false),
+            ..Default::default()
+        };
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let api_calls = Arc::new(AtomicUsize::new(0));
+        let mut engine = Engine::new(store.clone(), data.path().into(), &config);
+        if failover {
+            engine = engine.with_provider(
+                "api",
+                Arc::new(FailingCatalogProvider {
+                    id: "api".into(),
+                    calls: api_calls.clone(),
+                }),
+            );
+        }
+        let engine = Arc::new(engine.with_backend(
+            "backend",
+            Arc::new(PrunedSessionBackend {
+                turns: turns.clone(),
+                started: started.clone(),
+                release: release.clone(),
+            }),
+        ));
+        engine.set_base_url("http://127.0.0.1:4000");
+
+        engine
+            .send_message(&thread.id, "Newest question".into(), Vec::new())
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        assert_eq!(api_calls.load(Ordering::SeqCst), usize::from(failover));
+        if matches!(scenario, PrunedScenario::Replaced) {
+            store
+                .set_backend_session_at_watermark(&thread.id, "backend", "replacement", 2)
+                .unwrap();
+            release.notify_one();
+            wait_for_terminal_turn(&engine, &store, &thread, 1).await;
+            assert_eq!(turns.lock().unwrap().len(), 1);
+            assert_eq!(
+                store
+                    .backend_session(&thread.id, "backend")
+                    .unwrap()
+                    .unwrap()
+                    .0,
+                "replacement"
+            );
+            return;
+        }
+        let second = format!(
+            "Second steer{}",
+            "y".repeat(if failover { 20000 } else { 0 })
+        );
+        for guidance in ["First steer", second.as_str()] {
+            engine
+                .steer_turn(&thread.id, guidance.into(), Vec::new())
+                .await
+                .unwrap();
+        }
+        release.notify_one();
+        wait_for_terminal_turn(&engine, &store, &thread, 1).await;
+
+        let events = store
+            .events_after(&Scope::Thread(thread.id.clone()), 0)
+            .unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.event, Event::TurnCompleted { turn: 1, .. })),
+            "events: {events:?}"
+        );
+        {
+            let turns = turns.lock().unwrap();
+            assert_eq!(turns.len(), 2, "{turns:?}");
+            assert_eq!(turns[0].0.as_deref(), Some("pruned-session"));
+            // The resumed attempt had seen the whole history already.
+            assert!(!turns[0].1.contains("Earlier question"), "{turns:?}");
+            // The fresh session is handed the transcript the vendor lost.
+            assert_eq!(turns[1].0, None);
+            assert!(turns[1].1.contains("Earlier question"), "{turns:?}");
+            assert!(turns[1].1.contains("Earlier answer"), "{turns:?}");
+            let retry = &turns[1].1;
+            assert!(retry.contains(&second));
+            assert_eq!(retry.matches("First steer").count(), 1);
+            assert_eq!(retry.matches("Second steer").count(), 1);
+            assert!(retry.find("Newest question").unwrap() < retry.find("First steer").unwrap());
+            assert!(retry.find("First steer").unwrap() < retry.find("Second steer").unwrap());
+            assert_eq!(
+                turns[1].1.matches("Newest question").count(),
+                1,
+                "{turns:?}"
+            );
+        }
+        let (session, _) = store
+            .backend_session(&thread.id, "backend")
+            .unwrap()
+            .expect("the fresh vendor session is stored");
+        assert_eq!(session, "fresh-session");
+        let users = store
+            .messages(&thread.id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|payload| serde_json::from_value::<Message>(payload).ok())
+            .filter(|message| matches!(message, Message::User(text) if text.contains("Newest question")))
+            .count();
+        assert_eq!(users, 1, "the rerun must not store the prompt twice");
+        assert!(
+            store
+                .route_health()
+                .unwrap()
+                .get(&("backend".into(), "shared".into()))
+                .is_none_or(|health| health.consecutive_failures == 0),
+            "a pruned vendor session is not a route failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn automatic_route_recovers_from_a_pruned_vendor_session() {
+        check_pruned_session("pruned_auto", "auto/shared", PrunedScenario::Recover).await;
+    }
+
+    #[tokio::test]
+    async fn pruned_vendor_session_replays_steering_outside_failover_digest() {
+        check_pruned_session("pruned_failover", "auto/shared", PrunedScenario::Failover).await;
+    }
+
+    #[tokio::test]
+    async fn pinned_backend_recovers_from_a_pruned_vendor_session() {
+        check_pruned_session("pruned_pinned", "backend/shared", PrunedScenario::Recover).await;
+    }
+
+    #[tokio::test]
+    async fn pruned_vendor_session_retry_preserves_concurrent_replacement() {
+        for model in ["auto/shared", "backend/shared"] {
+            check_pruned_session("replaced", model, PrunedScenario::Replaced).await;
         }
     }
 

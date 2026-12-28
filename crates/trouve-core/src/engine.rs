@@ -2655,6 +2655,22 @@ struct PendingTurnSteerer {
     mutation_lane_state: tokio::sync::watch::Sender<SteerMutationLaneState>,
 }
 
+#[derive(Default)]
+struct AcceptedSteers {
+    prompts: Vec<String>,
+    images: Vec<trouve_agents::TurnAttachment>,
+}
+
+impl AcceptedSteers {
+    fn replay(&mut self, prompt: &mut String, images: &mut Vec<trouve_agents::TurnAttachment>) {
+        for guidance in self.prompts.drain(..) {
+            prompt.push_str("\n\nAdditional user guidance:\n");
+            prompt.push_str(&guidance);
+        }
+        images.append(&mut self.images);
+    }
+}
+
 /// State carried into a follow-up vendor pass that runs inside the same
 /// trouve turn after awaited subagents finish.
 struct BackendTurnContinuation {
@@ -2662,6 +2678,12 @@ struct BackendTurnContinuation {
     /// Vendor passes already run after the first, checked against
     /// `MAX_SUBAGENT_CONTINUATIONS`.
     passes: usize,
+    /// Set when this pass reruns one whose resumed vendor session no longer
+    /// existed: the number of transcript messages that preceded the pass's
+    /// prompt. The prompt is already stored, so the rerun hands off exactly
+    /// that history to a fresh session and does not store the prompt again.
+    fresh_session_history: Option<usize>,
+    steers: AcceptedSteers,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -14179,6 +14201,7 @@ impl Engine {
         cancel: &tokio_util::sync::CancellationToken,
         materialization_permit: Option<SessionMutationPermit>,
         command: SteerTurnCommand,
+        replay: Option<&mut AcceptedSteers>,
     ) -> Result<()> {
         let scope = Scope::Thread(thread.id.clone());
         let SteerTurnCommand {
@@ -14249,7 +14272,7 @@ impl Engine {
                 bytes: file.bytes,
                 local_path: Some(file.absolute_path),
             })
-            .collect();
+            .collect::<Vec<_>>();
         let payload = match serde_json::to_value(Message::User(backend_prompt.clone())) {
             Ok(payload) => payload,
             Err(error) => {
@@ -14266,6 +14289,8 @@ impl Engine {
                 return Err(error);
             }
         };
+        let retained =
+            replay.map(|steers| (steers, backend_prompt.clone(), backend_attachments.clone()));
         let backend_result = backend
             .steer_turn(BackendSteer {
                 cancel: cancel.clone(),
@@ -14311,6 +14336,10 @@ impl Engine {
             }
             response.send(Err(message));
             return Err(error);
+        }
+        if let Some((steers, prompt, images)) = retained {
+            steers.prompts.push(prompt);
+            steers.images.extend(images);
         }
         attachment_cleanup.disarm();
         response.send(Ok(()));
@@ -17932,6 +17961,21 @@ impl Engine {
         Ok(())
     }
 
+    /// Only retry if we removed the exact session this attempt resumed.
+    /// A newer mapping belongs to another attempt.
+    fn forget_stale_backend_session(
+        &self,
+        thread_id: &str,
+        backend_id: &str,
+        resumed_session: Option<&str>,
+    ) -> Result<bool> {
+        let Some(session_id) = resumed_session else {
+            return Ok(false);
+        };
+        self.store
+            .clear_backend_session(thread_id, backend_id, session_id)
+    }
+
     /// Run one turn through an external agent backend. The vendor harness
     /// plans, calls tools, and edits the worktree; we persist its events,
     /// gate its approval requests through our permission layer, and keep the
@@ -17958,7 +18002,7 @@ impl Engine {
         provider_wait_ms: u64,
         mut steer_rx: Option<tokio::sync::mpsc::Receiver<SteerTurnCommand>>,
         steer_mutation_lane_state: tokio::sync::watch::Sender<SteerMutationLaneState>,
-        continuation: Option<BackendTurnContinuation>,
+        mut continuation: Option<BackendTurnContinuation>,
     ) -> Result<()> {
         let startup_started = Instant::now();
         let scope = Scope::Thread(thread.id.clone());
@@ -17966,6 +18010,9 @@ impl Engine {
         // (results of awaited subagents fed back to the model). The turn was
         // already admitted and its queued prompt consumed on the first pass.
         let is_continuation = continuation.is_some();
+        let fresh_session_history = continuation
+            .as_ref()
+            .and_then(|continuation| continuation.fresh_session_history);
         let mut model_options = self.store.thread_model_options(&thread.id)?;
         let model_catalog_started = Instant::now();
         let model_catalog = tokio::select! {
@@ -17996,9 +18043,16 @@ impl Engine {
         // A vendor session retains the tools it was created with. Restricted
         // repair turns therefore start fresh; their prompt carries the
         // malformed output explicitly, so they do not need vendor history.
-        let (resume, handoff) = if tools_enabled {
-            let resume = self.store.backend_session(&thread.id, backend_id)?;
-            let payloads = self.store.messages(&thread.id)?;
+        let (resume, handoff, history_len) = if tools_enabled {
+            let resume = if fresh_session_history.is_some() {
+                None
+            } else {
+                self.store.backend_session(&thread.id, backend_id)?
+            };
+            let mut payloads = self.store.messages(&thread.id)?;
+            if let Some(history_len) = fresh_session_history {
+                payloads.truncate(history_len);
+            }
             let unseen = match &resume {
                 // A compaction can shrink the transcript below the watermark;
                 // handing off the fresh summary again covers that.
@@ -18010,11 +18064,12 @@ impl Engine {
                 .filter_map(|p| serde_json::from_value(p.clone()).ok())
                 .collect();
             let handoff = render_history_digest(&messages, resume.is_some());
-            (resume, handoff)
+            (resume, handoff, payloads.len())
         } else {
-            (None, None)
+            (None, None, 0)
         };
         let vendor_session = resume.map(|(id, _)| id);
+        let resumed_session = vendor_session.clone();
         let mut active_vendor_session = vendor_session.clone();
         if let Some(vendor_session_id) = active_vendor_session.as_deref() {
             self.bridged_tool_owners
@@ -18035,8 +18090,11 @@ impl Engine {
             .iter()
             .map(|file| (file.attachment.clone(), file.relative_path.clone()))
             .collect::<Vec<_>>();
+        // Kept only for a fresh-session rerun, which starts from the same
+        // inputs as this pass.
+        let original_content = resumed_session.is_some().then(|| content.clone());
         let content = annotate_attachments(content, &prompt_files);
-        let turn_attachments: Vec<trouve_agents::TurnAttachment> = images
+        let mut turn_attachments: Vec<trouve_agents::TurnAttachment> = images
             .into_iter()
             .map(|file| trouve_agents::TurnAttachment {
                 name: file.attachment.name,
@@ -18045,10 +18103,12 @@ impl Engine {
                 local_path: Some(file.absolute_path),
             })
             .collect();
-        self.store.append_message(
-            &thread.id,
-            &serde_json::to_value(Message::User(content.clone()))?,
-        )?;
+        if fresh_session_history.is_none() {
+            self.store.append_message(
+                &thread.id,
+                &serde_json::to_value(Message::User(content.clone()))?,
+            )?;
+        }
         if !is_continuation && !self.store.finish_queued_prompt(queued_prompt_id)? {
             bail!("queued prompt {queued_prompt_id} vanished before turn start");
         }
@@ -18100,10 +18160,14 @@ impl Engine {
         };
         // The digest decorates only the prompt sent to the vendor; the
         // stored transcript keeps the user's words alone.
-        let prompt = match &handoff {
+        let mut prompt = match &handoff {
             Some(digest) => format!("{digest}\n\n{content}"),
             None => content,
         };
+        if let Some(pass) = &mut continuation {
+            pass.steers.replay(&mut prompt, &mut turn_attachments);
+        }
+        let mut accepted_steers = resumed_session.as_ref().map(|_| AcceptedSteers::default());
         let backend_turn = BackendTurn {
             cancel: cancel.clone(),
             thread_id: thread.id.clone(),
@@ -18248,6 +18312,9 @@ impl Engine {
         let mut consecutive_backend_events = 0usize;
         let mut first_substantive_event = true;
         loop {
+            if !text.is_empty() || !seen_tool_cards.is_empty() {
+                accepted_steers = None;
+            }
             let flush_at = persist_deadline.unwrap_or_else(Instant::now);
             let steer_reserved = active_vendor_session.is_some()
                 && !cancel.is_cancelled()
@@ -18360,6 +18427,7 @@ impl Engine {
                         &cancel,
                         materialization_permit,
                         command,
+                        accepted_steers.as_mut(),
                     )
                     .await?;
                     consecutive_backend_events = 0;
@@ -18464,6 +18532,56 @@ impl Engine {
                             &mut pending_steer,
                             "turn ended before steering could be applied",
                         );
+                        drop(pending_steer_lane.take());
+                        drop(pending_steer_permit.take());
+                        steer_mutation_lane_state.send_replace(SteerMutationLaneState::Idle);
+                        // A vendor that could not find the resumed session
+                        // did no work. Forget the id and rerun this pass
+                        // once as a fresh session, handing off the whole
+                        // transcript, instead of failing every later turn.
+                        if matches!(error, BackendError::SessionNotFound(_))
+                            && text.is_empty()
+                            && seen_tool_cards.is_empty()
+                            && let Some(original_content) = original_content
+                            && self.forget_stale_backend_session(
+                                &thread.id,
+                                backend_id,
+                                resumed_session.as_deref(),
+                            )?
+                        {
+                            tracing::warn!(
+                                thread_id = %thread.id,
+                                turn,
+                                backend = %backend_id,
+                                "vendor session no longer exists; retrying with a fresh session"
+                            );
+                            drop(stream);
+                            return Box::pin(self.run_backend_turn(
+                                session,
+                                thread,
+                                turn,
+                                mode,
+                                backend_id,
+                                backend,
+                                model_name,
+                                original_content,
+                                attachments,
+                                cancel,
+                                queued_prompt_id,
+                                tools_enabled,
+                                attach_background,
+                                provider_wait_ms,
+                                steer_rx,
+                                steer_mutation_lane_state,
+                                Some(BackendTurnContinuation {
+                                    usage: usage_total,
+                                    passes,
+                                    fresh_session_history: Some(history_len),
+                                    steers: accepted_steers.unwrap_or_default(),
+                                }),
+                            ))
+                            .await;
+                        }
                         return Err(anyhow!("backend stream error: {error}"));
                     }
                 },
@@ -19169,6 +19287,8 @@ impl Engine {
                     Some(BackendTurnContinuation {
                         usage: usage_total,
                         passes: passes + 1,
+                        fresh_session_history: None,
+                        steers: AcceptedSteers::default(),
                     }),
                 ))
                 .await;
