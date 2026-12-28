@@ -18312,6 +18312,9 @@ impl Engine {
         let mut consecutive_backend_events = 0usize;
         let mut first_substantive_event = true;
         loop {
+            if !text.is_empty() || !seen_tool_cards.is_empty() {
+                accepted_steers = None;
+            }
             let flush_at = persist_deadline.unwrap_or_else(Instant::now);
             let steer_reserved = active_vendor_session.is_some()
                 && !cancel.is_cancelled()
