@@ -12,7 +12,7 @@ sequentially.
 | --- | --- | --- |
 | [0001](0001-monorepo-cargo-workspace.md) | Single Cargo workspace monorepo | Superseded by 0012 |
 | [0002](0002-protocol-first-client-server-split.md) | Protocol-first client/server split (OpenAPI + SSE event log) | Accepted |
-| [0003](0003-worktree-per-session.md) | Git worktree per session; threads share the session worktree | Accepted |
+| [0003](0003-worktree-per-session.md) | Git worktree per session; threads share the session worktree | Partially superseded by 0059 |
 | [0004](0004-no-os-sandbox-permission-modes.md) | No OS sandbox in local mode; ToolExecutor chokepoint + permission modes | Accepted |
 | [0005](0005-split-ui-slint-native-plus-web.md) | Split UI: Slint native clients + separate web client | Superseded by 0023 |
 | [0006](0006-slint-royalty-free-license.md) | Slint under the Royalty-Free license | Superseded by 0028 |
@@ -46,7 +46,7 @@ sequentially.
 | [0034](0034-concurrent-session-turns.md) | Concurrent turns in a shared session worktree | Partially superseded by 0042 |
 | [0035](0035-bounded-recursive-subagent-trees.md) | Bounded recursive subagent trees | Accepted |
 | [0036](0036-exact-protocol-version-compatibility.md) | Exact protocol version compatibility | Accepted |
-| [0037](0037-capability-scoped-external-read-roots.md) | Capability-scoped external read roots | Accepted |
+| [0037](0037-capability-scoped-external-read-roots.md) | Capability-scoped external read roots | Amended by 0059 |
 | [0038](0038-process-wide-child-launch-synchronization.md) | Process-wide child-launch synchronization | Accepted |
 | [0039](0039-retire-servo-qualification-hosts.md) | Retire Servo qualification hosts | Accepted |
 | [0040](0040-durable-root-cause-history-for-code-review.md) | Durable root-cause history for code review | Accepted |
@@ -67,3 +67,4 @@ sequentially.
 | [0055](0055-downloaded-model-catalog-and-vendor-rosters.md) | Downloaded model catalog and vendor-refreshed rosters | Accepted (amends 0016, 0020; scoped amendment to 0050) |
 | [0056](0056-shared-lit-web-packages-and-review-ui.md) | Shared Lit web packages and review UI | Amended by 0057 |
 | [0057](0057-review-ui-on-the-desktop-design-system.md) | Review UI on the desktop design system | Accepted |
+| [0059](0059-workspace-directory-and-multi-repository-sessions.md) | One workspace directory; sessions own a set of repository worktrees | Accepted |

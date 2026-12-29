@@ -54,6 +54,9 @@ CREATE TABLE IF NOT EXISTS workspaces (
   path TEXT NOT NULL UNIQUE,
   closed INTEGER NOT NULL DEFAULT 0,
   review_registration_generation INTEGER NOT NULL DEFAULT 0,
+  -- 'repository': path is one git repository root. 'directory': path is the
+  -- workspace directory whose immediate children are repositories (ADR 0059).
+  kind TEXT NOT NULL DEFAULT 'repository',
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS sessions (
@@ -66,6 +69,19 @@ CREATE TABLE IF NOT EXISTS sessions (
   undo_pos INTEGER,           -- NULL = at latest checkpoint
   archived INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL
+);
+-- One row per repository worktree a session owns (ADR 0059). mount_path is
+-- the worktree's location relative to the session root; '' means the session
+-- root is itself the worktree (a single-repository session).
+CREATE TABLE IF NOT EXISTS session_repositories (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  mount_path TEXT NOT NULL,
+  repository_path TEXT NOT NULL,  -- source checkout the worktree is linked to
+  branch TEXT NOT NULL,
+  base_ref TEXT NOT NULL,
+  worktree_path TEXT NOT NULL,
+  attached_at TEXT NOT NULL,
+  PRIMARY KEY (session_id, mount_path)
 );
 CREATE TABLE IF NOT EXISTS session_create_requests (
   idempotency_key TEXT PRIMARY KEY,
@@ -131,6 +147,14 @@ CREATE TABLE IF NOT EXISTS checkpoints (
   created_at TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS checkpoints_session_seq ON checkpoints (session_id, seq);
+-- A checkpoint is a set of per-mount commits (ADR 0059). checkpoints.commit_hash
+-- keeps the commit of a single-repository session's only mount.
+CREATE TABLE IF NOT EXISTS checkpoint_commits (
+  checkpoint_id TEXT NOT NULL REFERENCES checkpoints(id) ON DELETE CASCADE,
+  mount_path TEXT NOT NULL,
+  commit_hash TEXT NOT NULL,
+  PRIMARY KEY (checkpoint_id, mount_path)
+);
 CREATE TABLE IF NOT EXISTS usage (
   thread_id TEXT NOT NULL REFERENCES threads(id),
   session_id TEXT NOT NULL REFERENCES sessions(id),
@@ -722,6 +746,8 @@ const USAGE_MODEL_COLUMN_MIGRATION: &str =
 
 const USAGE_MODEL_BACKFILL_MIGRATION: &str = "usage-model-backfill-v1";
 
+const SESSION_REPOSITORY_BACKFILL_MIGRATION: &str = "session-repositories-backfill-v1";
+
 const CARRIED_ANCHOR_TARGET_BACKFILL_MIGRATION: &str = "carried-anchor-target-backfill-v2";
 
 const ADVISORY_FINDING_STATUS_BACKFILL_MIGRATION: &str =
@@ -805,6 +831,7 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE session_create_requests ADD COLUMN request_fingerprint TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE workspaces ADD COLUMN closed INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE workspaces ADD COLUMN review_registration_generation INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE workspaces ADD COLUMN kind TEXT NOT NULL DEFAULT 'repository'",
     "ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE queued_prompts ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'",
     "ALTER TABLE queued_prompts ADD COLUMN claimed INTEGER NOT NULL DEFAULT 0",
@@ -1255,6 +1282,45 @@ fn backfill_code_review_advisory_finding_status(conn: &Connection) -> Result<()>
     Ok(())
 }
 
+/// Give every session created before ADR 0059 its single mount at path ''
+/// and every existing checkpoint its one per-mount commit. Sessions created
+/// afterwards write these rows with the session itself, so this runs once.
+fn backfill_session_repositories(conn: &Connection) -> Result<()> {
+    let transaction = write_transaction(conn)?;
+    let complete = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM data_migrations WHERE name = ?1)",
+        [SESSION_REPOSITORY_BACKFILL_MIGRATION],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if complete {
+        transaction.commit()?;
+        return Ok(());
+    }
+    transaction
+        .execute_batch(
+            "INSERT OR IGNORE INTO session_repositories
+               (session_id, mount_path, repository_path, branch, base_ref, worktree_path,
+                attached_at)
+             SELECT sessions.id, '', workspaces.path, sessions.branch, sessions.base_ref,
+                    sessions.worktree_path, sessions.created_at
+             FROM sessions
+             JOIN workspaces ON workspaces.id = sessions.workspace_id
+             WHERE workspaces.kind = 'repository';
+             INSERT OR IGNORE INTO checkpoint_commits (checkpoint_id, mount_path, commit_hash)
+             SELECT checkpoints.id, '', checkpoints.commit_hash
+             FROM checkpoints
+             WHERE checkpoints.commit_hash <> '';",
+        )
+        .context("session repository backfill failed")?;
+    transaction.execute(
+        "INSERT INTO data_migrations (name, completed_at)
+         VALUES (?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        [SESSION_REPOSITORY_BACKFILL_MIGRATION],
+    )?;
+    transaction.commit()?;
+    Ok(())
+}
+
 fn backfill_usage_models(conn: &Connection) -> Result<()> {
     let transaction = write_transaction(conn)?;
     let complete = transaction.query_row(
@@ -1332,6 +1398,7 @@ fn apply_migrations(conn: &mut Connection) -> Result<()> {
         }
     }
     backfill_usage_models(conn)?;
+    backfill_session_repositories(conn)?;
     backfill_code_review_carried_anchor_targets(conn)?;
     preserve_pre_authority_code_review_theme_transitions(conn)?;
     backfill_code_review_watermarks(conn)?;
@@ -4937,6 +5004,27 @@ pub struct RouteHealthRow {
     pub last_outcome_order: Option<i64>,
 }
 
+/// One repository worktree owned by a session (ADR 0059).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionMount {
+    pub session_id: String,
+    /// Location relative to the session root. Empty when the session root is
+    /// itself the worktree (a single-repository session).
+    pub mount_path: String,
+    /// Source checkout the worktree is linked to.
+    pub repository_path: String,
+    pub branch: String,
+    pub base_ref: String,
+    pub worktree_path: String,
+}
+
+impl SessionMount {
+    /// Whether the session root itself is this mount's worktree.
+    pub fn is_session_root(&self) -> bool {
+        self.mount_path.is_empty()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CheckpointRow {
     pub id: String,
@@ -5583,6 +5671,36 @@ fn insert_session_row(conn: &Connection, session: &Session) -> Result<()> {
             session.created_at.to_rfc3339()
         ],
     )?;
+    // A session in a single-repository workspace is one mount at the session
+    // root. Sessions in the workspace directory start with no mounts.
+    conn.execute(
+        "INSERT INTO session_repositories
+           (session_id, mount_path, repository_path, branch, base_ref, worktree_path, attached_at)
+         SELECT ?1, '', workspaces.path, ?3, ?4, ?5, ?6
+         FROM workspaces
+         WHERE workspaces.id = ?2 AND workspaces.kind = 'repository'",
+        params![
+            session.id,
+            session.workspace_id,
+            session.branch,
+            session.base_ref,
+            session.worktree_path,
+            session.created_at.to_rfc3339()
+        ],
+    )?;
+    Ok(())
+}
+
+/// Record a single-repository checkpoint's commit against its one mount.
+fn insert_root_checkpoint_commit(conn: &Connection, checkpoint: &CheckpointRow) -> Result<()> {
+    if checkpoint.commit_hash.is_empty() {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO checkpoint_commits (checkpoint_id, mount_path, commit_hash)
+         VALUES (?1, '', ?2)",
+        params![checkpoint.id, checkpoint.commit_hash],
+    )?;
     Ok(())
 }
 
@@ -5605,6 +5723,7 @@ fn insert_initial_checkpoint_row(
             created_at.to_rfc3339()
         ],
     )?;
+    insert_root_checkpoint_commit(conn, checkpoint)?;
     Ok(())
 }
 
@@ -5619,6 +5738,11 @@ fn append_checkpoint_row(
         |r| r.get(0),
     )?;
     if let Some(pos) = undo_pos {
+        conn.execute(
+            "DELETE FROM checkpoint_commits WHERE checkpoint_id IN
+             (SELECT id FROM checkpoints WHERE session_id = ?1 AND seq > ?2)",
+            params![row.session_id, pos],
+        )?;
         conn.execute(
             "DELETE FROM checkpoints WHERE session_id = ?1 AND seq > ?2",
             params![row.session_id, pos],
@@ -5642,6 +5766,7 @@ fn append_checkpoint_row(
             created_at.to_rfc3339()
         ],
     )?;
+    insert_root_checkpoint_commit(conn, row)?;
     Ok(())
 }
 
@@ -5665,6 +5790,13 @@ fn update_session_row(
         updated == 1,
         "session {id} no longer exists or its title no longer matches"
     );
+    // The session branch name is shared by every attached repository.
+    if let Some(branch) = branch {
+        conn.execute(
+            "UPDATE session_repositories SET branch = ?2 WHERE session_id = ?1",
+            params![id, branch],
+        )?;
+    }
     Ok(())
 }
 
@@ -5739,7 +5871,16 @@ fn delete_session_rows(conn: &Connection, id: &str) -> Result<()> {
         params![id],
     )?;
     conn.execute("DELETE FROM usage WHERE session_id = ?1", params![id])?;
+    conn.execute(
+        "DELETE FROM checkpoint_commits WHERE checkpoint_id IN
+         (SELECT id FROM checkpoints WHERE session_id = ?1)",
+        params![id],
+    )?;
     conn.execute("DELETE FROM checkpoints WHERE session_id = ?1", params![id])?;
+    conn.execute(
+        "DELETE FROM session_repositories WHERE session_id = ?1",
+        params![id],
+    )?;
     conn.execute(
         "DELETE FROM attachments WHERE thread_id IN
          (SELECT id FROM threads WHERE session_id = ?1)",
@@ -17910,6 +18051,41 @@ impl Store {
         .map_err(Into::into)
     }
 
+    /// Repository worktrees owned by a session, ordered by mount path. A
+    /// single-repository session has exactly one, at path `""`.
+    pub fn session_mounts(&self, session_id: &str) -> Result<Vec<SessionMount>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn.prepare(
+            "SELECT session_id, mount_path, repository_path, branch, base_ref, worktree_path
+             FROM session_repositories WHERE session_id = ?1 ORDER BY mount_path",
+        )?;
+        let rows = statement.query_map(params![session_id], |row| {
+            Ok(SessionMount {
+                session_id: row.get(0)?,
+                mount_path: row.get(1)?,
+                repository_path: row.get(2)?,
+                branch: row.get(3)?,
+                base_ref: row.get(4)?,
+                worktree_path: row.get(5)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Per-mount commits of one checkpoint as `(mount_path, commit)` pairs.
+    pub fn checkpoint_commits(&self, checkpoint_id: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn.prepare(
+            "SELECT mount_path, commit_hash FROM checkpoint_commits
+             WHERE checkpoint_id = ?1 ORDER BY mount_path",
+        )?;
+        let rows =
+            statement.query_map(params![checkpoint_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
     pub fn checkpoint_ids(&self, session_id: &str) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
         let mut statement =
@@ -21930,6 +22106,121 @@ mod tests {
                 &serde_json::Map::new(),
             )
             .unwrap();
+    }
+
+    fn checkpoint_row(id: &str, commit: &str) -> CheckpointRow {
+        CheckpointRow {
+            id: id.into(),
+            session_id: "se_q".into(),
+            thread_id: None,
+            turn: 0,
+            seq: 0,
+            commit_hash: commit.into(),
+        }
+    }
+
+    #[test]
+    fn single_repository_sessions_own_one_mount_at_the_session_root() {
+        let store = Store::open_in_memory().unwrap();
+        seed_thread(&store, "mount-thread");
+
+        let mounts = store.session_mounts("se_q").unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert!(mounts[0].is_session_root());
+        assert_eq!(mounts[0].repository_path, "/tmp/repo-mount-thread");
+        assert_eq!(mounts[0].worktree_path, "/tmp/wt");
+        assert_eq!(mounts[0].branch, "b");
+        assert_eq!(mounts[0].base_ref, "main");
+
+        store
+            .append_checkpoint(&checkpoint_row("cp_a", "aaa"))
+            .unwrap();
+        store
+            .append_checkpoint(&checkpoint_row("cp_b", "bbb"))
+            .unwrap();
+        assert_eq!(
+            store.checkpoint_commits("cp_b").unwrap(),
+            vec![(String::new(), "bbb".to_string())]
+        );
+
+        // Undoing to the first checkpoint and recording new work truncates
+        // the redo tail together with its per-mount commits.
+        store.set_undo_pos("se_q", Some(0)).unwrap();
+        store
+            .append_checkpoint(&checkpoint_row("cp_c", "ccc"))
+            .unwrap();
+        assert!(store.checkpoint_commits("cp_b").unwrap().is_empty());
+        assert_eq!(store.checkpoint_commits("cp_c").unwrap().len(), 1);
+
+        // The session branch name is shared by every mount.
+        update_session_row(
+            &store.conn.lock().unwrap(),
+            "se_q",
+            None,
+            Some("renamed"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(store.session_mounts("se_q").unwrap()[0].branch, "renamed");
+
+        store.delete_session("se_q").unwrap();
+        assert!(store.session_mounts("se_q").unwrap().is_empty());
+        assert!(store.checkpoint_commits("cp_a").unwrap().is_empty());
+        assert!(store.checkpoint_commits("cp_c").unwrap().is_empty());
+    }
+
+    #[test]
+    fn session_repository_backfill_runs_once_for_pre_existing_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session-repositories.db");
+        {
+            let store = Store::open(&path).unwrap();
+            seed_thread(&store, "legacy-thread");
+            store
+                .append_checkpoint(&checkpoint_row("cp_legacy", "abc"))
+                .unwrap();
+        }
+
+        // Rewind to the shape a database had before ADR 0059: sessions and
+        // checkpoints exist, but nothing describes their mounts.
+        let legacy = Connection::open(&path).unwrap();
+        legacy
+            .execute_batch(
+                "DELETE FROM checkpoint_commits;
+                 DELETE FROM session_repositories;",
+            )
+            .unwrap();
+        legacy
+            .execute(
+                "DELETE FROM data_migrations WHERE name = ?1",
+                [SESSION_REPOSITORY_BACKFILL_MIGRATION],
+            )
+            .unwrap();
+        drop(legacy);
+
+        {
+            let reopened = Store::open(&path).unwrap();
+            let mounts = reopened.session_mounts("se_q").unwrap();
+            assert_eq!(mounts.len(), 1);
+            assert!(mounts[0].is_session_root());
+            assert_eq!(mounts[0].repository_path, "/tmp/repo-legacy-thread");
+            assert_eq!(mounts[0].worktree_path, "/tmp/wt");
+            assert_eq!(
+                reopened.checkpoint_commits("cp_legacy").unwrap(),
+                vec![(String::new(), "abc".to_string())]
+            );
+        }
+
+        // With the marker committed, later opens must not re-derive mounts:
+        // a detached repository would otherwise reappear.
+        let completed = Connection::open(&path).unwrap();
+        completed
+            .execute("DELETE FROM session_repositories", [])
+            .unwrap();
+        drop(completed);
+        let reopened = Store::open(&path).unwrap();
+        assert!(reopened.session_mounts("se_q").unwrap().is_empty());
     }
 
     #[test]

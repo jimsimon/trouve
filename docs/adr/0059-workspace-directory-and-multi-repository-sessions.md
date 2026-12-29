@@ -1,0 +1,129 @@
+# ADR 0059: One workspace directory; sessions own a set of repository worktrees
+
+Status: Accepted (2026-12)
+
+Supersedes the workspace definition of
+[ADR 0003](0003-worktree-per-session.md). Amends
+[ADR 0037](0037-capability-scoped-external-read-roots.md) and the writable set
+of the proposed [ADR 0052](0052-owned-os-sandbox-for-shell-commands.md).
+
+Numbered 0059 because two unmerged branches already claim 0058.
+
+## Context
+
+ADR 0003 made a workspace a registered repository and gave every session one
+worktree on one branch. Navigation, session creation, checkpoints, diff, the
+pull-request tab, instruction discovery, and search all inherited that
+one-repository assumption. Requests that span repositories ("change the hosted
+review UI's font, publish a release, and deploy it to the site that hosts it")
+therefore needed one chat per repository and a human to carry context between
+them.
+
+## Decision
+
+### Workspace directory
+
+- A server has **one workspace directory** (for example `~/git`). Repositories
+  are the real directories that are its immediate children and contain a
+  `.git` entry. Symlinked children are ignored. A repository is identified by
+  its directory name.
+- `workspaces` rows gain a `kind`: `directory` for the workspace directory and
+  `repository` for a single repository root. `workspace_id` remains internal
+  plumbing on sessions, automations, and events. At most one open `directory`
+  workspace exists.
+- The repository catalog is a derived projection of the directory, not stored
+  state. Clients refetch it when a server-scope change event arrives.
+- `repository` workspaces remain permanently: the code-review service's managed
+  clones are single-repository by nature, and repositories registered before
+  this ADR that live outside the workspace directory stay usable for their
+  existing sessions but accept no new ones.
+
+### Session root and mounts
+
+- A session owns a **session root** directory and a set of **mounts**. Each
+  mount is a linked git worktree of one repository, placed at
+  `<session root>/<repository name>/` on the session's branch name. The same
+  branch name is used in every attached repository.
+- A single-repository session is one mount at path `""`: the session root is
+  the worktree. Every pre-existing session is backfilled into that shape, so
+  the engine has one code path.
+- Repositories are attached on demand; a new chat in the workspace directory
+  starts with no mounts. Attaching is a session-lifecycle operation available
+  to every persona, as session creation is.
+- The session root is the confinement root for tools, the shell working
+  directory, and vendor agent working directory. File-mutation tools reject
+  paths that are not inside a mount, so every change the agent makes through
+  them is visible in a repository diff. Shell commands may still write at the
+  session root; such files are not checkpointed.
+- The per-session mutation lane (ADRs 0030 and 0034) covers all of a session's
+  mounts. Git operations that touch a repository's shared state (fetch,
+  `worktree add`, branch rename) additionally serialize on a lock keyed by that
+  repository's common git directory, so concurrent chats on one repository do
+  not race.
+
+### Checkpoints
+
+- A checkpoint is a set of `(mount, commit)` pairs. Snapshots are taken per
+  dirty mount under the existing exclusive permit and recorded in one database
+  transaction; a crash before that transaction leaves only orphan refs, which
+  ADR 0003's design already tolerates.
+- Restoring to a checkpoint that predates a mount's attachment resets that
+  mount to its attach baseline. Fork and `spawn_session` fork every mount at
+  its checkpoint commit.
+
+### Cloning
+
+- Cloning is the one sanctioned write outside a session root. It goes through
+  `ToolExecutor`, requires approval, and may only create a new immediate child
+  of the workspace directory. It never modifies an existing checkout.
+
+### Search and confidentiality
+
+- Every repository in the workspace directory is indexed eagerly, and a
+  workspace-scope search covers all of them; there is no per-query budget.
+  Measured on the maintainer's workspace (8 repositories, 33k chunks), a
+  revalidate-and-search pass over every repository took 79 ms in parallel.
+- Workspace-scope search reads the user's checkouts, including uncommitted
+  work, and returns bounded snippets. Registering the workspace directory is
+  therefore a confidentiality grant for every repository under it. A
+  per-repository "exclude from search" setting is the control.
+- Unattached repositories are search-only. Reading a file requires attaching
+  the repository, after which the agent works from its own worktree rather
+  than the user's checkout.
+
+### Instructions
+
+- Instruction, skill, persona, and MCP discovery layer as: global, then the
+  workspace directory, then each attached repository. Unattached repositories
+  contribute nothing.
+
+## Consequences
+
+- Chats are decoupled from repositories. Several chats can work across the
+  same repositories concurrently, each in its own worktrees.
+- Invariant 4 becomes "sessions own a set of worktrees under one session
+  root". Mutation paths still never reach the user's checkouts.
+- A session has several diffs and may have several pull requests; clients
+  group both by repository.
+- Attaching a repository changes the system prompt, costing one prompt-cache
+  miss per attach.
+- Memory and per-query search cost grow linearly with the number of
+  repositories. The exclude setting is the only limit until measurements on a
+  large workspace justify another.
+- Protocol and storage formats change; the protocol version is bumped with the
+  phases that alter the wire shape.
+
+## Alternatives rejected
+
+- **Multiple workspace directories.** A task spanning two directories would be
+  impossible unless chats could span workspaces, at which point the boundary
+  means nothing. The real boundary is the server, which has its own
+  filesystem.
+- **Nested or symlinked repository discovery.** A fixed one-level layout makes
+  identity, clone destination, and the session-root layout unambiguous.
+  Symlinks would make the readable area larger than the registered directory.
+- **Editing the user's checkouts directly.** Rejected for the reasons in
+  ADR 0003; it would also prevent concurrent chats on one repository.
+- **A budgeted or lazily indexed workspace search.** Partial coverage has to be
+  reported and reasoned about by the model, and measured costs do not require
+  it.

@@ -1,6 +1,9 @@
 # ADR 0037: Capability-scoped external read roots
 
-Status: Accepted (2026-08)
+Status: Amended by 0059 (2026-12)
+
+ADR 0059 adds snippet-bounded workspace-scope search over repositories in the
+workspace directory; file reads remain confined as decided here.
 
 ## Context
 
