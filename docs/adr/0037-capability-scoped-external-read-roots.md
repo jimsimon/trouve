@@ -2,9 +2,6 @@
 
 Status: Amended by 0059 (2026-12)
 
-ADR 0059 adds snippet-bounded workspace-scope search over repositories in the
-workspace directory; file reads remain confined as decided here.
-
 ## Context
 
 Agent skills and plugin packages may live in user-scoped host directories

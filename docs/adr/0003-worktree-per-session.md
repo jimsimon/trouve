@@ -2,9 +2,6 @@
 
 Status: Partially superseded by 0059 (2026-12)
 
-ADR 0059 replaces the workspace definition and generalizes the session
-worktree to a set of repository worktrees under one session root.
-
 ## Context
 
 Concurrent agent sessions on one repository must not trample each other's
