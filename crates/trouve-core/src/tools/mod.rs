@@ -5,6 +5,7 @@
 //! Local mode uses [`LocalToolExecutor`]; cloud isolation later swaps in a
 //! container-backed implementation without touching the loop.
 
+mod clone;
 mod diff;
 mod edit_strategy;
 mod fs;
@@ -1156,6 +1157,22 @@ pub trait ToolExecutor: Send + Sync {
     ) -> Result<SessionWorktreeCreation, String> {
         Err("session worktree creation is unavailable in this executor".into())
     }
+    /// Clone a repository into the workspace directory as a new immediate
+    /// child and return its directory name (ADR 0059).
+    async fn clone_workspace_repository(
+        &self,
+        _request: &WorkspaceRepositoryClone,
+    ) -> Result<String, String> {
+        Err("repository cloning is unavailable in this executor".into())
+    }
+    /// Remove a detached repository's worktree. Its branch and checkpoint
+    /// refs stay in the repository.
+    async fn remove_session_repository_worktree(
+        &self,
+        _request: &SessionRepositoryDetach,
+    ) -> Result<(), String> {
+        Err("session repository detach is unavailable in this executor".into())
+    }
     /// Create the plain directory a multi-repository session mounts its
     /// repository worktrees in (ADR 0059). The path must not exist yet.
     async fn create_session_root(&self, _root: &Path) -> Result<(), String> {
@@ -1361,6 +1378,41 @@ pub struct SessionWorktreeCreate {
     pub base_ref: Option<String>,
     pub checkout_ref: Option<String>,
     pub fetch_latest: bool,
+    /// Re-attach onto a session branch that already exists in the
+    /// repository instead of creating it (ADR 0059).
+    pub reuse_branch: Option<SessionBranchReuse>,
+}
+
+/// How a re-attached repository recovers the session's earlier work.
+pub struct SessionBranchReuse {
+    /// Name the surviving branch still has when the session branch was
+    /// renamed while the repository was detached.
+    pub rename_from: Option<String>,
+    /// Checkpoint commit whose tree is restored into the new worktree, so
+    /// uncommitted work snapshotted at detach comes back.
+    pub restore_commit: Option<String>,
+}
+
+/// Whether a built-in tool is offered in this context. Cloning only makes
+/// sense for a chat in the workspace directory.
+fn built_in_applies(ctx: &ToolCtx, spec: &ToolSpec) -> bool {
+    spec.name != "clone_repository" || ctx.repository_mounts.is_some()
+}
+
+/// Clone a repository into the workspace directory on the user's behalf.
+pub struct WorkspaceRepositoryClone {
+    pub workspace_dir: PathBuf,
+    pub url: String,
+    pub name: Option<String>,
+    pub cancel: tokio_util::sync::CancellationToken,
+}
+
+/// Remove one repository worktree from a live multi-repository session.
+pub struct SessionRepositoryDetach {
+    pub managed_worktree_root: PathBuf,
+    pub worktree: PathBuf,
+    pub repository: PathBuf,
+    pub session_id: String,
 }
 
 type SessionWorktreeAction = Box<dyn FnOnce() -> Result<(), String> + Send + 'static>;
@@ -1946,6 +1998,7 @@ impl LocalToolExecutor {
             Arc::new(patch::ApplyPatchFallback),
             Arc::new(fs::ListDir),
             Arc::new(diff::GitDiff),
+            Arc::new(clone::CloneRepository),
             Arc::new(glob::Glob),
             Arc::new(shell::Shell::new(jobs.clone())),
             Arc::new(shell::ShellOutput { jobs: jobs.clone() }),
@@ -2757,6 +2810,7 @@ impl ToolExecutor for LocalToolExecutor {
         let mut specs = self
             .built_in_specs
             .iter()
+            .filter(|&spec| built_in_applies(ctx, spec))
             .cloned()
             .filter_map(|spec| edit_strategy::advertise(ctx.edit_strategy, spec))
             .collect::<Vec<_>>();
@@ -2778,6 +2832,7 @@ impl ToolExecutor for LocalToolExecutor {
     async fn native_specs(&self, ctx: &ToolCtx) -> Vec<ToolSpec> {
         self.built_in_specs
             .iter()
+            .filter(|&spec| built_in_applies(ctx, spec))
             .cloned()
             .filter_map(|spec| edit_strategy::advertise(ctx.edit_strategy, spec))
             .collect()
@@ -3173,7 +3228,27 @@ impl ToolExecutor for LocalToolExecutor {
                 self.evict_worktree(&request.worktree).await?;
                 ensure_cleanup_claim_owned(Some(&request.ownership_lost))?;
                 let ownership_lost = request.ownership_lost.clone();
+                // A repository the session detached has no worktree left,
+                // but its checkpoint refs are still in the repository.
+                let detached_repository = mount_name
+                    .is_some()
+                    .then(|| request.repository.clone())
+                    .filter(|repository| repository.is_dir());
+                let detached_session_id = session_id.clone();
                 return tokio::task::spawn_blocking(move || {
+                    if let Some(repository) = detached_repository {
+                        if let Err(error) = crate::git::delete_session_checkpoint_refs(
+                            &repository,
+                            &detached_session_id,
+                        ) {
+                            tracing::warn!(
+                                session_id = detached_session_id,
+                                %error,
+                                "could not remove checkpoint refs of a detached repository"
+                            );
+                        }
+                        let _ = crate::git::prune_worktrees(&repository);
+                    }
                     let cleanup = cleanup_attachments_secure_controlled(
                         &attachment_root,
                         &attachment_paths,
@@ -3876,6 +3951,10 @@ impl ToolExecutor for LocalToolExecutor {
         let selected_base = request.base_ref.clone();
         let checkout_ref = request.checkout_ref.clone();
         let fetch_latest = request.fetch_latest;
+        let reuse_branch = request
+            .reuse_branch
+            .as_ref()
+            .map(|reuse| (reuse.rename_from.clone(), reuse.restore_commit.clone()));
         tokio::task::spawn_blocking(move || -> anyhow::Result<SessionWorktreeCreation> {
             let selected_base = match selected_base {
                 Some(base) => base,
@@ -3883,6 +3962,64 @@ impl ToolExecutor for LocalToolExecutor {
             };
             if worktree.exists() {
                 anyhow::bail!("generated worktree path already exists: {}", worktree.display());
+            }
+            if let Some((rename_from, restore_commit)) = reuse_branch {
+                if !crate::git::local_branch_exists(&repository, &branch)?
+                    && let Some(previous) = rename_from.filter(|previous| *previous != branch)
+                    && crate::git::local_branch_exists(&repository, &previous)?
+                {
+                    crate::git::rename_branch(&repository, &previous, &branch)?;
+                }
+                if crate::git::local_branch_exists(&repository, &branch)? {
+                    if crate::git::checkpoint_ref_exists(&repository, &session_id, &checkpoint_id)? {
+                        anyhow::bail!(
+                            "generated session checkpoint ref already exists: {session_id}/{checkpoint_id}"
+                        );
+                    }
+                    crate::git::add_worktree_for_existing_branch(&repository, &worktree, &branch)?;
+                    let prepared = (|| -> anyhow::Result<String> {
+                        if let Some(commit) = &restore_commit {
+                            crate::git::restore(&worktree, commit)?;
+                        }
+                        crate::git::checkpoint(
+                            &worktree,
+                            &session_id,
+                            &checkpoint_id,
+                            "trouve: repository re-attached",
+                        )
+                    })();
+                    let checkpoint_commit = match prepared {
+                        Ok(commit) => commit,
+                        Err(error) => {
+                            // The branch predates this attempt; only the
+                            // worktree it just added is removed.
+                            let _ = crate::git::remove_worktree(&repository, &worktree);
+                            return Err(error).context("restoring re-attached repository");
+                        }
+                    };
+                    let rollback_repository = repository.clone();
+                    let rollback_worktree = worktree.clone();
+                    let rollback_session_id = session_id.clone();
+                    let rollback_checkpoint_id = checkpoint_id.clone();
+                    let rollback_commit = checkpoint_commit.clone();
+                    return Ok(SessionWorktreeCreation::guarded(
+                        selected_base,
+                        checkpoint_commit,
+                        move || {
+                            let anchor = crate::git::rollback_checkpoint_ref(
+                                &rollback_repository,
+                                &rollback_session_id,
+                                &rollback_checkpoint_id,
+                                &rollback_commit,
+                            );
+                            let removed =
+                                crate::git::remove_worktree(&rollback_repository, &rollback_worktree);
+                            anchor.and(removed).map_err(|error| format!("{error:#}"))
+                        },
+                        || Ok(()),
+                    ));
+                }
+                // The branch is gone (deleted by the user): attach afresh.
             }
             if crate::git::local_branch_exists(&repository, &branch)? {
                 anyhow::bail!("generated session branch already exists: {branch}");
@@ -3953,6 +4090,66 @@ impl ToolExecutor for LocalToolExecutor {
         .await
         .map_err(|error| format!("session worktree creation worker failed: {error}"))?
         .map_err(|error| format!("{error:#}"))
+    }
+
+    async fn clone_workspace_repository(
+        &self,
+        request: &WorkspaceRepositoryClone,
+    ) -> Result<String, String> {
+        let workspace_dir = request.workspace_dir.clone();
+        let url = request.url.clone();
+        let name = request.name.clone();
+        let cancel = request.cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            clone::clone_into_workspace(&workspace_dir, &url, name.as_deref(), &cancel)
+        })
+        .await
+        .map_err(|error| format!("clone worker failed: {error}"))?
+    }
+
+    async fn remove_session_repository_worktree(
+        &self,
+        request: &SessionRepositoryDetach,
+    ) -> Result<(), String> {
+        let session_root = request.managed_worktree_root.join(&request.session_id);
+        let name = request
+            .worktree
+            .strip_prefix(&session_root)
+            .ok()
+            .and_then(|relative| relative.to_str())
+            .filter(|name| crate::workspace::is_valid_repository_name(name))
+            .ok_or_else(|| {
+                format!(
+                    "{} is not a repository mounted in {}",
+                    request.worktree.display(),
+                    session_root.display()
+                )
+            })?
+            .to_string();
+        let (managed_root, worktree) =
+            canonical_managed_path(&request.managed_worktree_root, &request.worktree)?;
+        if worktree != managed_root.join(&request.session_id).join(&name) {
+            return Err(format!(
+                "detached repository worktree {} resolves outside its session",
+                worktree.display()
+            ));
+        }
+        let repository = request
+            .repository
+            .canonicalize()
+            .map_err(|error| format!("resolving detached repository: {error}"))?;
+        let worktree_common = crate::git::common_directory(&worktree)
+            .map_err(|error| format!("verifying detached worktree repository: {error:#}"))?;
+        let repository_common = crate::git::common_directory(&repository)
+            .map_err(|error| format!("verifying detached repository: {error:#}"))?;
+        if worktree_common != repository_common {
+            return Err("worktree is not associated with its recorded repository".into());
+        }
+        self.evict_worktree(&worktree).await?;
+        tokio::task::spawn_blocking(move || crate::git::remove_worktree(&repository, &worktree))
+            .await
+            .map_err(|error| format!("repository detach worker failed: {error}"))?
+            .map_err(|error| format!("{error:#}"))
     }
 
     async fn create_session_root(&self, root: &Path) -> Result<(), String> {

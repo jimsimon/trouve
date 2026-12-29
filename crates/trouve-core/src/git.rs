@@ -37,6 +37,8 @@ const SESSION_PUSH_GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const PROCESS_TREE_CLEANUP_RESERVE: Duration = Duration::from_secs(5);
 const MAX_GIT_STDERR_BYTES: usize = 64 * 1024;
 const REVIEW_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound for cloning one repository into the workspace directory.
+const CLONE_GIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MATERIALIZED_ATTACHMENTS_PREFIX: &str = ".trouve/attachments/";
 
 fn is_session_internal_path(path: &str) -> bool {
@@ -2312,6 +2314,78 @@ pub fn prune_worktrees(repo: &Path) -> Result<()> {
 
 /// Remove the session worktree. The branch is kept (the user may still want
 /// to merge or inspect it).
+/// Clone `url` into `destination`, which must not exist yet. The caller has
+/// validated `url` as a network source. Bounded and cancellable; git removes
+/// a partial clone itself when it fails.
+pub fn clone_repository(
+    url: &str,
+    destination: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let parent = destination
+        .parent()
+        .context("clone destination has no parent directory")?;
+    let operation = GitOperation::with_timeout(Some(cancel), CLONE_GIT_TIMEOUT, "repository clone");
+    run_git_bounded(
+        parent,
+        None,
+        &[
+            // A clone the server cannot authenticate must fail, not wait
+            // for a prompt nobody can answer.
+            "-c",
+            "credential.interactive=false",
+            "clone",
+            "--quiet",
+            "--",
+            url,
+            destination.to_str().context("non-utf8 clone destination")?,
+        ],
+        None,
+        64 * 1024,
+        &operation,
+    )?;
+    Ok(())
+}
+
+/// Check an existing branch out into a new linked worktree. A session that
+/// re-attaches a repository it detached reuses its surviving branch instead
+/// of creating one. Git refuses when the branch is checked out elsewhere.
+pub fn add_worktree_for_existing_branch(
+    repo: &Path,
+    worktree_path: &Path,
+    branch: &str,
+) -> Result<()> {
+    ensure_safe_ref(&format!("refs/heads/{branch}"))?;
+    if worktree_path.symlink_metadata().is_ok() {
+        bail!(
+            "refusing to replace pre-existing worktree path {}",
+            worktree_path.display()
+        );
+    }
+    if let Some(parent) = worktree_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            worktree_path.to_str().context("non-utf8 worktree path")?,
+            "--end-of-options",
+            branch,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Rename a branch that no worktree needs to be consulted for.
+pub fn rename_branch(repo: &Path, old_branch: &str, new_branch: &str) -> Result<()> {
+    ensure_safe_ref(&format!("refs/heads/{old_branch}"))?;
+    ensure_safe_ref(&format!("refs/heads/{new_branch}"))?;
+    git(repo, &["branch", "-m", old_branch, new_branch])?;
+    Ok(())
+}
+
 pub fn remove_worktree(repo: &Path, worktree_path: &Path) -> Result<()> {
     git(
         repo,

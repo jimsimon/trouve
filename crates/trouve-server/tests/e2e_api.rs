@@ -732,6 +732,181 @@ async fn native_provider_turn_applies_steering_at_the_next_safe_boundary() {
 }
 
 #[tokio::test]
+async fn workspace_directory_chats_attach_and_detach_repositories_over_http() {
+    let tmp = tempfile::tempdir().unwrap();
+    let directory = tmp.path().join("git");
+    for name in ["alpha", "beta"] {
+        let repo = directory.join(name);
+        std::fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+    }
+    let store = Store::open(&tmp.path().join("db/trouve.db")).unwrap();
+    let engine = Arc::new(
+        Engine::new(store, tmp.path().join("data"), &Config::default()).with_config_dir(None),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = trouve_server::build_router(engine);
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let base = format!("http://{addr}/v1");
+    let client = reqwest::Client::new();
+    let json = |response: reqwest::Response| async move {
+        let status = response.status();
+        let body: serde_json::Value = response.json().await.unwrap();
+        (status, body)
+    };
+
+    let (status, workspace) = json(
+        client
+            .post(format!("{base}/workspaces"))
+            .json(&serde_json::json!({"path": directory.to_str().unwrap(), "kind": "directory"}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(workspace["kind"], "directory");
+    let workspace_id = workspace["id"].as_str().unwrap();
+
+    let (_, listed) = json(
+        client
+            .get(format!(
+                "{base}/workspaces/{workspace_id}/repositories?query=alp"
+            ))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(listed["repositories"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["repositories"][0]["name"], "alpha");
+
+    // A chat in the workspace directory starts with no repository.
+    let (status, session) = json(
+        client
+            .post(format!("{base}/sessions"))
+            .json(
+                &serde_json::json!({"workspace_id": workspace_id, "title": "Across repositories"}),
+            )
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert!(session["repositories"].as_array().unwrap().is_empty());
+    let session_id = session["id"].as_str().unwrap();
+
+    for name in ["alpha", "beta"] {
+        let (status, attached) = json(
+            client
+                .post(format!("{base}/sessions/{session_id}/repositories"))
+                .json(&serde_json::json!({"name": name, "fetch_latest": false}))
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{attached}");
+        assert_eq!(attached["branch"], session["branch"]);
+    }
+    let (_, repositories) = json(
+        client
+            .get(format!("{base}/sessions/{session_id}/repositories"))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(repositories.as_array().unwrap().len(), 2);
+
+    // The diff manifest names each file's repository.
+    let root = std::path::PathBuf::from(session["worktree_path"].as_str().unwrap());
+    std::fs::write(root.join("beta").join("change.txt"), "changed").unwrap();
+    let (_, summary) = json(
+        client
+            .get(format!("{base}/sessions/{session_id}/diff/summary"))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(summary["files"][0]["path"], "beta/change.txt");
+    assert_eq!(summary["files"][0]["repository"], "beta");
+
+    // A pull-request mutation must name its repository when several are
+    // attached; an unknown repository is not found.
+    let create = serde_json::json!({"title": "Change", "body": "", "draft": false});
+    let response = client
+        .post(format!("{base}/sessions/{session_id}/pr"))
+        .json(&create)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let response = client
+        .post(format!("{base}/sessions/{session_id}/pr?repository=gamma"))
+        .json(&create)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Detaching keeps the work; attaching again restores it.
+    let response = client
+        .delete(format!("{base}/sessions/{session_id}/repositories/beta"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::NO_CONTENT);
+    assert!(!root.join("beta").exists());
+    let (status, _) = json(
+        client
+            .post(format!("{base}/sessions/{session_id}/repositories"))
+            .json(&serde_json::json!({"name": "beta", "fetch_latest": false}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(
+        std::fs::read_to_string(root.join("beta").join("change.txt")).unwrap(),
+        "changed"
+    );
+
+    // Per-repository search exclusion round-trips, and cloning refuses
+    // anything that is not a network source.
+    let (status, updated) = json(
+        client
+            .patch(format!(
+                "{base}/workspaces/{workspace_id}/repositories/alpha"
+            ))
+            .json(&serde_json::json!({"search_excluded": true}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(updated["search_excluded"], true);
+    let response = client
+        .post(format!("{base}/workspaces/{workspace_id}/repositories"))
+        .json(&serde_json::json!({"url": directory.join("alpha").to_str().unwrap()}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let response = client
+        .get(format!("{base}/workspaces/{workspace_id}/search?query=%20"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn workspace_close_hides_and_reregister_reopens() {
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("repo");

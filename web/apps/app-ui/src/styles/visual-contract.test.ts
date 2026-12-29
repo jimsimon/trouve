@@ -407,12 +407,13 @@ describe("Trouve visual contract", () => {
 
   it("keeps the primary inspection order and desktop-height contract", () => {
     expect(shell).toMatch(
-      /const INSPECTION_PANELS = \[\s*"info",\s*"diff",\s*"files",\s*"pr",\s*"terminal",/,
+      /const INSPECTION_PANELS = \[\s*"info",\s*"diff",\s*"files",\s*"repos",\s*"pr",\s*"terminal",/,
     );
     for (const [panel, icon, label] of [
       ["info", "circle-info", "Details"],
       ["diff", "code-compare", "Diff"],
       ["files", "file-lines", "Files"],
+      ["repos", "folder-tree", "Repositories"],
       ["pr", "code-pull-request", "Pull Requests"],
       ["terminal", "terminal", "Terminal"],
     ]) {

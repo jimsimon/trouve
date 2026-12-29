@@ -24,6 +24,24 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `POST /v1/sessions/{id}/repositories`, and `session.repository_attached`
   expose this to clients. Protocol compatibility advances to 9.12
   (additive). Existing single-repository sessions are unchanged.
+- **Workspace-wide search, cloning, and detach**: `search_workspace`
+  searches every repository in the workspace directory and ranks
+  repositories against each other; `clone_repository` (approval-gated) and
+  `list_repositories` with `include_remote` let an agent find and add a
+  repository that is not there yet; a repository can be excluded from
+  workspace search; and a repository can be detached from a chat without
+  losing its branch or uncommitted work. The app gains a Repositories tab
+  for all of it, repository chips in the session list, and a repository
+  choice when creating a pull request from a chat with several attached.
+  Protocol compatibility advances to 9.13 (additive).
+
+### Fixed
+
+- **Pull requests in chats with several repositories**: pull-request
+  endpoints and an agent's own `gh pr create` resolved "the session's
+  repository" to the session root, which is not a repository, so they failed
+  as soon as a second repository was attached. Each request now resolves the
+  repository it names, or the directory the command runs in.
 
 ## [4.13.0] - 2026-09-21
 

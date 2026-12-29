@@ -272,6 +272,22 @@ impl Engine {
 
         let worktree = PathBuf::from(&session.worktree_path).join(name);
         let checkpoint_id = new_id("cp");
+        // A repository this session detached earlier comes back on its
+        // surviving branch with the work snapshotted at detach. A fork
+        // (`checkout_ref`) always starts a fresh branch.
+        let detached = self
+            .store
+            .detached_session_mounts(session_id)?
+            .into_iter()
+            .find(|mount| mount.mount_path == name);
+        let reuse_branch = match (&detached, &checkout_ref) {
+            (Some(previous), None) => Some(crate::tools::SessionBranchReuse {
+                rename_from: Some(previous.branch.clone()),
+                restore_commit: self.store.latest_mount_commit(session_id, name)?,
+            }),
+            _ => None,
+        };
+        let base_ref = base_ref.or_else(|| detached.map(|previous| previous.base_ref));
         let mut creation = self
             .executor
             .create_session_worktree(&crate::tools::SessionWorktreeCreate {
@@ -283,6 +299,7 @@ impl Engine {
                 base_ref,
                 checkout_ref,
                 fetch_latest,
+                reuse_branch,
             })
             .await
             .map_err(|error| EngineError::BadRequest(format!("attaching {name}: {error}")))?;
@@ -359,6 +376,165 @@ impl Engine {
         Ok(attached)
     }
 
+    /// Detach a repository from a multi-repository session. Its work is
+    /// snapshotted into a checkpoint first and its branch stays in the
+    /// repository, so nothing is lost: attaching it again restores both.
+    pub async fn detach_session_repository(
+        &self,
+        session_id: &str,
+        name: &str,
+    ) -> Result<(), EngineError> {
+        let lifecycle = self.session_lock(session_id);
+        let _lifecycle = lifecycle.read().await;
+        let session = self.get_session(session_id)?;
+        if !self.session_is_multi_repository(&session)? {
+            return Err(EngineError::BadRequest(format!(
+                "session {session_id} belongs to a single repository; it cannot be detached"
+            )));
+        }
+        // Removing a worktree under a running turn would pull files out from
+        // under its tools and processes.
+        if self
+            .active_threads
+            .lock()
+            .unwrap()
+            .values()
+            .any(|active| active == session_id)
+        {
+            return Err(EngineError::Conflict(format!(
+                "session {session_id} has an active turn"
+            )));
+        }
+        let _mutation = self.tool_mutation_permit(session_id).await;
+        if self.deleting_sessions.lock().unwrap().contains(session_id) {
+            return Err(EngineError::Conflict(format!(
+                "session {session_id} is being deleted"
+            )));
+        }
+        let mount = self.session_mount(&session, Some(name))?;
+        let worktree = PathBuf::from(&mount.worktree_path);
+
+        // Snapshot the repository so uncommitted work survives the detach.
+        let checkpoint_id = new_id("cp");
+        let snapshot = self
+            .executor
+            .checkpoint_worktree(
+                &worktree,
+                session_id,
+                &checkpoint_id,
+                "trouve: repository detached",
+            )
+            .await
+            .map_err(|error| EngineError::Internal(anyhow!(error)))?;
+        let mut commits = self
+            .store
+            .current_checkpoint_commits(session_id)?
+            .into_iter()
+            .filter(|(mount_path, _)| mount_path != name)
+            .collect::<Vec<_>>();
+        commits.push((name.to_string(), snapshot.clone()));
+        let checkpoint = CheckpointRow {
+            id: checkpoint_id.clone(),
+            session_id: session_id.to_string(),
+            thread_id: None,
+            turn: 0,
+            seq: self.store.next_checkpoint_seq(session_id)?,
+            commit_hash: String::new(),
+            commits,
+        };
+        let recorded = self.store.detach_session_repository_with_events(
+            session_id,
+            name,
+            &checkpoint,
+            vec![
+                (
+                    Scope::Session(session_id.to_string()),
+                    Event::SessionRepositoryDetached {
+                        name: name.to_string(),
+                    },
+                ),
+                (
+                    Scope::Session(session_id.to_string()),
+                    Event::CheckpointCreated {
+                        checkpoint_id: checkpoint_id.clone(),
+                        thread_id: String::new(),
+                        turn: 0,
+                        commit: snapshot.clone(),
+                    },
+                ),
+                (
+                    Scope::Server,
+                    Event::SessionUpdated {
+                        session_id: session_id.to_string(),
+                        workspace_id: session.workspace_id.clone(),
+                    },
+                ),
+            ],
+        );
+        if let Err(error) = recorded {
+            if let Err(rollback) = self
+                .executor
+                .rollback_checkpoint_worktree_ref(&worktree, session_id, &checkpoint_id, &snapshot)
+                .await
+            {
+                tracing::warn!(session_id, %rollback, "failed to drop detach snapshot anchor");
+            }
+            return Err(error.into());
+        }
+        self.refresh_tool_repository_mounts(session_id)?;
+        // The repository is detached as far as the session is concerned. A
+        // worktree that cannot be removed now is reported; the session root
+        // cleanup at deletion removes whatever is left.
+        self.executor
+            .remove_session_repository_worktree(&crate::tools::SessionRepositoryDetach {
+                managed_worktree_root: self.data_dir.join("worktrees"),
+                worktree,
+                repository: PathBuf::from(&mount.repository_path),
+                session_id: session_id.to_string(),
+            })
+            .await
+            .map_err(|error| {
+                EngineError::Internal(anyhow!(
+                    "repository {name} was detached, but its worktree could not be removed: {error}"
+                ))
+            })
+    }
+
+    /// Rename the session branch in every repository worktree the session
+    /// owns. Each rename is idempotent, so a partially applied rename is
+    /// completed by replaying it.
+    pub(super) async fn rename_session_branch_everywhere(
+        &self,
+        session: &Session,
+        old_branch: &str,
+        new_branch: &str,
+    ) -> Result<(), String> {
+        let worktrees = if self
+            .session_is_multi_repository(session)
+            .map_err(|error| error.to_string())?
+        {
+            self.store
+                .session_mounts(&session.id)
+                .map_err(|error| format!("{error:#}"))?
+                .into_iter()
+                .map(|mount| PathBuf::from(mount.worktree_path))
+                .collect()
+        } else {
+            vec![PathBuf::from(&session.worktree_path)]
+        };
+        for worktree in worktrees {
+            self.executor
+                .rename_session_branch(&crate::tools::SessionBranchRename {
+                    managed_root: git::worktree_dir(&self.data_dir, ""),
+                    worktree,
+                    old_branch: old_branch.to_string(),
+                    new_branch: new_branch.to_string(),
+                })
+                .await?;
+        }
+        Ok(())
+    }
+
     /// The attached-repository list a tool context shares with the engine.
     /// `None` for a single-repository session, whose root is the repository.
     pub(super) fn tool_repository_mounts(
@@ -414,10 +590,14 @@ impl Engine {
         if self.store.workspace_kind(&session.workspace_id)? != Some(WorkspaceKind::Directory) {
             return Ok(Vec::new());
         }
-        Ok([list_repositories_spec(), attach_repository_spec()]
-            .into_iter()
-            .filter(|spec| personas::tool_allowed(mode, &spec.name))
-            .collect())
+        Ok([
+            list_repositories_spec(),
+            super::workspace_search::search_workspace_spec(),
+            attach_repository_spec(),
+        ]
+        .into_iter()
+        .filter(|spec| personas::tool_allowed(mode, &spec.name))
+        .collect())
     }
 
     /// Serve `list_repositories` and `attach_repository`. Errors become tool
@@ -456,7 +636,84 @@ impl Engine {
                     })
                 })
                 .collect::<Vec<_>>();
-            return Ok(serde_json::json!({ "repositories": repositories }));
+            let mut listing = serde_json::json!({ "repositories": repositories });
+            // Repositories the account can reach but that are not cloned
+            // yet, so the model can find one to clone.
+            if args
+                .get("include_remote")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+            {
+                match self
+                    .remote_repositories(&session.workspace_id, text("query"))
+                    .await
+                {
+                    Ok(remote) => {
+                        listing["not_cloned"] = remote
+                            .into_iter()
+                            .filter(|repository| repository.local_name.is_none())
+                            .take(30)
+                            .map(|repository| {
+                                serde_json::json!({
+                                    "name": repository.name_with_owner,
+                                    "clone_url": repository.clone_url,
+                                    "ssh_url": repository.ssh_url,
+                                    "private": repository.private,
+                                    "description": repository.description,
+                                })
+                            })
+                            .collect();
+                    }
+                    Err(error) => listing["remote_error"] = error.to_string().into(),
+                }
+            }
+            return Ok(listing);
+        }
+        if name == "search_workspace" {
+            let Some(query) = text("query") else {
+                bail!("missing required argument: query");
+            };
+            let count = |key: &str| {
+                args.get(key)
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|value| value as usize)
+            };
+            let results = self
+                .search_workspace(
+                    &session.workspace_id,
+                    WorkspaceSearchRequest {
+                        query: query.to_string(),
+                        repositories: args
+                            .get("repositories")
+                            .and_then(serde_json::Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                            .collect(),
+                        hits_per_repository: count("top_k"),
+                        repository_limit: count("max_repositories"),
+                        max_snippet_lines: None,
+                    },
+                )
+                .await
+                .map_err(|error| anyhow!(error.to_string()))?;
+            let attached = self.session_mount_names_from_store(&session.id)?;
+            let mut value = serde_json::to_value(&results)?;
+            if let Some(repositories) = value
+                .get_mut("repositories")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                for repository in repositories {
+                    let name = repository
+                        .get("repository")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    repository["attached"] = attached.contains(&name).into();
+                }
+            }
+            return Ok(value);
         }
         let Some(repository) = text("name") else {
             bail!("missing required argument: name");
@@ -522,8 +779,11 @@ impl Engine {
              The user's own checkouts are never modified.\n\n\
              Attached repositories: {attached}\n\n\
              - Call `list_repositories` (optionally with a `query`) to see the repositories \
-             available in the workspace directory, and `attach_repository` to bring one into \
-             this chat before reading or changing its files.\n\
+             available in the workspace directory, `search_workspace` to find which of them \
+             contains something, and `attach_repository` to bring one into this chat before \
+             reading or changing its files. A repository that is not in the workspace \
+             directory yet can be found with `list_repositories` (`include_remote`) and added \
+             with `clone_repository`.\n\
              - Paths are relative to the session root, so they start with the repository name \
              (`<repository>/src/main.rs`). Run git, build, and test commands from inside the \
              repository directory (`cd <repository> && ...`).\n\
@@ -609,6 +869,11 @@ pub fn list_repositories_spec() -> ToolSpec {
                 "query": {
                     "type": "string",
                     "description": "Optional case-insensitive terms; every term must match the repository name, remote, or README summary."
+                },
+                "include_remote": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Also list repositories the signed-in GitHub account can reach that are not cloned yet (`not_cloned`), for clone_repository."
                 }
             }
         }),
@@ -644,5 +909,361 @@ pub fn attach_repository_spec() -> ToolSpec {
             },
             "required": ["name"]
         }),
+    }
+}
+
+// --- pull requests across repositories ---------------------------------
+
+impl Engine {
+    /// A copy of `session` narrowed to one attached repository, so the
+    /// repository-scoped helpers (`session_checkout_path`, the GitHub
+    /// clients, pull-request evidence) operate on that repository's
+    /// worktree. A single-repository session is returned unchanged.
+    pub(super) fn session_scoped_to_repository(
+        &self,
+        session: &Session,
+        repository: &str,
+    ) -> Result<Session, EngineError> {
+        if !self.session_is_multi_repository(session)? {
+            return Ok(session.clone());
+        }
+        let mount = self.session_mount(session, Some(repository))?;
+        let mut scoped = session.clone();
+        scoped.repositories = vec![session_repository(&mount)];
+        Ok(scoped)
+    }
+
+    /// A copy of `session` narrowed to the attached repository whose `origin`
+    /// is `host/owner/repo`. `None` when no attached repository matches. A
+    /// single-repository session is returned unchanged, as before ADR 0059.
+    pub(super) fn session_scoped_to_github(
+        &self,
+        session: &Session,
+        host: &str,
+        owner: &str,
+        repo: &str,
+    ) -> Option<Session> {
+        if !self.session_is_multi_repository(session).ok()? {
+            return Some(session.clone());
+        }
+        let mounts = self.store.session_mounts(&session.id).ok()?;
+        let mount = mounts.iter().find(|mount| {
+            self.github_repository_for_checkout(Path::new(&mount.worktree_path))
+                .is_ok_and(|(mount_host, mount_owner, mount_repo)| {
+                    mount_host.eq_ignore_ascii_case(host)
+                        && mount_owner.eq_ignore_ascii_case(owner)
+                        && mount_repo.eq_ignore_ascii_case(repo)
+                })
+        })?;
+        let mut scoped = session.clone();
+        scoped.repositories = vec![session_repository(mount)];
+        Some(scoped)
+    }
+
+    /// [`Self::session_scoped_to_github`] for a pull request.
+    pub(super) fn session_scoped_to_pr(
+        &self,
+        session: &Session,
+        pr: &trouve_protocol::PrInfo,
+    ) -> Option<Session> {
+        let (owner, repo) = pr.repository.split_once('/')?;
+        self.session_scoped_to_github(session, &pr.host, owner, repo)
+    }
+
+    /// The repository-scoped sessions a pull-request listing covers: the
+    /// session itself, the one named repository, or every attached
+    /// repository of a multi-repository session.
+    pub(super) fn pr_target_sessions(
+        &self,
+        session_id: &str,
+        repository: Option<&str>,
+    ) -> Result<Vec<Session>, EngineError> {
+        let session = self.get_session(session_id)?;
+        if !self.session_is_multi_repository(&session)? {
+            return Ok(vec![session]);
+        }
+        match repository.filter(|name| !name.is_empty()) {
+            Some(name) => Ok(vec![self.session_scoped_to_repository(&session, name)?]),
+            None => self
+                .store
+                .session_mounts(session_id)?
+                .iter()
+                .map(|mount| self.session_scoped_to_repository(&session, &mount.mount_path))
+                .collect(),
+        }
+    }
+
+    /// The single repository a pull-request mutation applies to. A
+    /// multi-repository session with several attached must name one.
+    pub(super) fn pr_target_session(
+        &self,
+        session_id: &str,
+        repository: Option<&str>,
+    ) -> Result<Session, EngineError> {
+        let mut targets = self.pr_target_sessions(session_id, repository)?;
+        match targets.len() {
+            1 => Ok(targets.remove(0)),
+            0 => Err(EngineError::BadRequest(format!(
+                "session {session_id} has no repository attached"
+            ))),
+            _ => Err(EngineError::BadRequest(format!(
+                "session {session_id} has several repositories attached ({}); name one",
+                targets
+                    .iter()
+                    .filter_map(|target| target.repositories.first())
+                    .map(|repository| repository.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+        }
+    }
+
+    /// Workspace ids under which a pull request counts as this session's:
+    /// its own workspace, plus any single-repository workspace registered
+    /// for a checkout the session has attached.
+    pub(super) fn session_pr_workspace_ids(
+        session: &Session,
+        workspaces_by_path: &HashMap<String, String>,
+    ) -> HashSet<String> {
+        let mut ids = HashSet::from([session.workspace_id.clone()]);
+        ids.extend(
+            session
+                .repositories
+                .iter()
+                .filter_map(|repository| workspaces_by_path.get(&repository.repository_path))
+                .cloned(),
+        );
+        ids
+    }
+
+    /// The attached repository a pull-request-creating tool call targets,
+    /// with the session narrowed to it. `None` means the call is not
+    /// tracked as this session's pull request; it still runs.
+    ///
+    /// A single-repository session keeps its original behaviour, including
+    /// the error when its checkout has no usable GitHub remote. A
+    /// multi-repository session matches the call against every attached
+    /// repository and, when the call itself does not name one, uses the
+    /// repository directory the command runs in.
+    pub(super) fn pull_request_creation_target(
+        &self,
+        session: &Session,
+        tool: &str,
+        args: &serde_json::Value,
+    ) -> Result<Option<PullRequestCreationTarget>> {
+        if !self.session_is_multi_repository(session)? {
+            let repository = self
+                .github_repository_for_session(session)
+                .context("discovering repository for pull request creator")?;
+            let request = classify_pull_request_creation(tool, args, &repository.1, &repository.2);
+            return Ok(
+                (!matches!(request, PullRequestCreationRequest::Rejected)).then(|| {
+                    PullRequestCreationTarget {
+                        repository,
+                        request,
+                        session: session.clone(),
+                    }
+                }),
+            );
+        }
+        let mut candidates = Vec::new();
+        for mount in self.store.session_mounts(&session.id)? {
+            let Ok(repository) =
+                self.github_repository_for_checkout(Path::new(&mount.worktree_path))
+            else {
+                continue;
+            };
+            let request = classify_pull_request_creation(tool, args, &repository.1, &repository.2);
+            if !matches!(request, PullRequestCreationRequest::Rejected) {
+                candidates.push((mount, repository, request));
+            }
+        }
+        let chosen = match candidates.len() {
+            0 => None,
+            1 => candidates.pop(),
+            _ => {
+                let named = pull_request_command_repository(
+                    tool,
+                    args,
+                    candidates
+                        .iter()
+                        .map(|(mount, repository, _)| (mount.mount_path.as_str(), repository)),
+                );
+                match named {
+                    Some(name) => candidates
+                        .into_iter()
+                        .find(|(mount, _, _)| mount.mount_path == name),
+                    None => {
+                        tracing::warn!(
+                            session_id = %session.id,
+                            tool,
+                            "pull request creation does not name one attached repository; \
+                             it will not be associated with the session"
+                        );
+                        None
+                    }
+                }
+            }
+        };
+        Ok(chosen.map(|(mount, repository, request)| {
+            let mut scoped = session.clone();
+            scoped.repositories = vec![session_repository(&mount)];
+            PullRequestCreationTarget {
+                repository,
+                request,
+                session: scoped,
+            }
+        }))
+    }
+
+    /// Capture immutable pull-request ownership evidence from the attached
+    /// repository `repository` names.
+    pub(super) async fn capture_session_pr_head_for(
+        &self,
+        session: &Session,
+        repository: Option<&(String, String, String)>,
+    ) -> Option<(String, String)> {
+        let scoped = match repository {
+            Some((host, owner, repo)) => {
+                self.session_scoped_to_github(session, host, owner, repo)?
+            }
+            None => session.clone(),
+        };
+        Self::capture_session_pr_head(&scoped).await
+    }
+}
+
+/// Outcome of matching a pull-request-creating call to a repository.
+pub(super) struct PullRequestCreationTarget {
+    pub(super) repository: (String, String, String),
+    pub(super) request: PullRequestCreationRequest,
+    /// The session narrowed to the targeted repository.
+    pub(super) session: Session,
+}
+
+/// Which attached repository a command runs against, from the command
+/// itself. In order of authority: an explicit `--repo owner/name`, the last
+/// `cd`/`pushd` into a repository directory (the directory the command ends
+/// up in), a `-C <directory>`, then a working-directory argument. `None`
+/// when the call names no attached repository.
+fn pull_request_command_repository<'a>(
+    tool: &str,
+    args: &serde_json::Value,
+    candidates: impl Iterator<Item = (&'a str, &'a (String, String, String))>,
+) -> Option<String> {
+    let candidates = candidates.collect::<Vec<_>>();
+    fn unquote(text: &str) -> &str {
+        text.trim_matches(|c| c == '"' || c == '\'')
+    }
+    let directory_repository = |path: &str| {
+        let path = path.trim_matches(|c| c == '"' || c == '\'');
+        candidates
+            .iter()
+            .find(|(name, _)| path.split('/').any(|component| component == *name))
+            .map(|(name, _)| (*name).to_string())
+    };
+    let mut changed_directory = None;
+    let mut git_directory = None;
+    for command in shell_command_values(tool, args) {
+        let tokens = command
+            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
+            .filter(|token| !token.is_empty())
+            .collect::<Vec<_>>();
+        for (index, token) in tokens.iter().enumerate() {
+            let next = tokens.get(index + 1).copied().unwrap_or_default();
+            let explicit = match *token {
+                "--repo" | "-R" => Some(next),
+                _ => token.strip_prefix("--repo="),
+            };
+            if let Some(explicit) = explicit.map(unquote)
+                && let Some((name, _)) = candidates.iter().find(|(_, (_, owner, repo))| {
+                    explicit.eq_ignore_ascii_case(&format!("{owner}/{repo}"))
+                })
+            {
+                return Some((*name).to_string());
+            }
+            match *token {
+                "cd" | "pushd" => {
+                    if let Some(name) = directory_repository(next) {
+                        changed_directory = Some(name);
+                    }
+                }
+                "-C" => {
+                    if let Some(name) = directory_repository(next) {
+                        git_directory = Some(name);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    changed_directory.or(git_directory).or_else(|| {
+        [
+            "cwd",
+            "workdir",
+            "working_directory",
+            "working_dir",
+            "directory",
+        ]
+        .iter()
+        .filter_map(|key| args.get(*key).and_then(serde_json::Value::as_str))
+        .find_map(directory_repository)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pull_request_commands_name_their_repository() {
+        let alpha = (
+            "github.com".to_string(),
+            "acme".to_string(),
+            "alpha".to_string(),
+        );
+        let site = (
+            "github.com".to_string(),
+            "acme".to_string(),
+            "site.io".to_string(),
+        );
+        let candidates = || [("alpha", &alpha), ("site.io", &site)].into_iter();
+        let shell = |command: &str| serde_json::json!({ "command": command });
+        let target =
+            |args: serde_json::Value| pull_request_command_repository("shell", &args, candidates());
+
+        assert_eq!(
+            target(shell("cd alpha && gh pr create --fill")).as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(
+            target(shell("cd ./site.io/deploy; gh pr create")).as_deref(),
+            Some("site.io")
+        );
+        assert_eq!(
+            target(shell("git -C site.io push && gh pr create -R acme/site.io")).as_deref(),
+            Some("site.io")
+        );
+        assert_eq!(
+            target(shell("gh pr create --repo=ACME/alpha --fill")).as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(
+            target(serde_json::json!({ "command": "gh pr create", "cwd": "/root/se_1/alpha" }))
+                .as_deref(),
+            Some("alpha")
+        );
+        // The directory the command ends up in decides, an explicit
+        // repository overrides it, and an unnamed repository is not guessed.
+        assert_eq!(
+            target(shell("cd alpha && make && cd ../site.io && gh pr create")).as_deref(),
+            Some("site.io")
+        );
+        assert_eq!(
+            target(shell("cd alpha && gh pr create -R acme/site.io")).as_deref(),
+            Some("site.io")
+        );
+        assert_eq!(target(shell("gh pr create --fill")), None);
+        assert_eq!(target(shell("cd alphabet && gh pr create")), None);
     }
 }

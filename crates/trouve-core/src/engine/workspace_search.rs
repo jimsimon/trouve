@@ -1,0 +1,478 @@
+//! Workspace-wide search, cloning, and per-repository settings for the
+//! workspace directory (ADR 0059).
+//!
+//! Every repository that is not excluded is indexed eagerly and searched on
+//! every workspace query; there is no per-query budget. Indexes live in a
+//! dedicated cache that never evicts, so the search never displaces the
+//! indexes sessions are using for their own worktrees.
+
+use super::*;
+use trouve_protocol::{
+    CloneRepositoryRequest, RemoteRepository, UpdateWorkspaceRepositoryRequest,
+    WorkspaceRepository, WorkspaceSearchHit, WorkspaceSearchRepository, WorkspaceSearchResults,
+};
+
+/// Hits returned per repository unless the caller asks for more.
+const DEFAULT_HITS_PER_REPOSITORY: usize = 3;
+/// Repositories returned unless the caller asks for more. Every repository
+/// is still searched; this only bounds the response.
+const DEFAULT_REPOSITORY_LIMIT: usize = 8;
+const DEFAULT_SNIPPET_LINES: usize = 6;
+
+/// What one workspace search asks for.
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceSearchRequest {
+    pub query: String,
+    /// Restrict the search to these repositories. Empty searches all.
+    pub repositories: Vec<String>,
+    pub hits_per_repository: Option<usize>,
+    pub repository_limit: Option<usize>,
+    pub max_snippet_lines: Option<usize>,
+}
+
+impl Engine {
+    /// Search the user's checkouts of every repository in the workspace
+    /// directory and return bounded snippets grouped by repository, most
+    /// relevant repository first. Excluded repositories are never read.
+    pub async fn search_workspace(
+        &self,
+        workspace_id: &str,
+        request: WorkspaceSearchRequest,
+    ) -> Result<WorkspaceSearchResults, EngineError> {
+        let workspace = self.directory_workspace(workspace_id)?;
+        let query = request.query.trim().to_string();
+        if query.is_empty() {
+            return Err(EngineError::BadRequest("search query is empty".into()));
+        }
+        let directory = PathBuf::from(&workspace.path);
+        let names = {
+            let directory = directory.clone();
+            tokio::task::spawn_blocking(move || crate::workspace::repository_names(&directory))
+                .await
+                .map_err(|error| EngineError::Internal(anyhow!(error)))?
+                .map_err(|error| EngineError::Internal(anyhow!(error)))?
+        };
+        if let Some(unknown) = request
+            .repositories
+            .iter()
+            .find(|name| !names.contains(name))
+        {
+            return Err(EngineError::NotFound(format!(
+                "repository {unknown} in workspace directory {}",
+                workspace.path
+            )));
+        }
+        let excluded_names = self.store.search_excluded_repositories(&workspace.id)?;
+        let requested =
+            |name: &String| request.repositories.is_empty() || request.repositories.contains(name);
+        let (searched, excluded): (Vec<String>, Vec<String>) = names
+            .into_iter()
+            .filter(requested)
+            .partition(|name| !excluded_names.contains(name));
+
+        let hits = request
+            .hits_per_repository
+            .unwrap_or(DEFAULT_HITS_PER_REPOSITORY)
+            .clamp(1, 20);
+        let snippet_lines = request.max_snippet_lines.unwrap_or(DEFAULT_SNIPPET_LINES);
+        // Repositories are searched concurrently: the cache locks per
+        // repository, so the query costs about as much as its slowest one.
+        let runs = searched.iter().map(|name| {
+            let cache = self.workspace_index_cache.clone();
+            let repository = directory.join(name);
+            let name = name.clone();
+            let query = query.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    let output = trouve_search::mcp::call_tool(
+                        &cache,
+                        "search",
+                        &serde_json::json!({
+                            "query": query,
+                            "repo": repository.to_string_lossy(),
+                            "top_k": hits,
+                            "max_snippet_lines": snippet_lines,
+                            "include_relevance": true,
+                        }),
+                    );
+                    workspace_search_repository(
+                        &name,
+                        git::current_branch_name(&repository),
+                        output,
+                    )
+                })
+                .await
+                .unwrap_or_else(|error| WorkspaceSearchRepository {
+                    repository: String::new(),
+                    relevance: None,
+                    branch: None,
+                    hits: Vec::new(),
+                    error: Some(format!("search worker failed: {error}")),
+                })
+            }
+        });
+        let mut repositories = futures::future::join_all(runs)
+            .await
+            .into_iter()
+            .filter(|repository| !repository.hits.is_empty() || repository.error.is_some())
+            .collect::<Vec<_>>();
+        repositories.sort_by(|a, b| {
+            b.relevance
+                .partial_cmp(&a.relevance)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.repository.cmp(&b.repository))
+        });
+        repositories.truncate(
+            request
+                .repository_limit
+                .unwrap_or(DEFAULT_REPOSITORY_LIMIT)
+                .max(1),
+        );
+        Ok(WorkspaceSearchResults {
+            query,
+            repositories,
+            searched,
+            excluded,
+        })
+    }
+
+    /// Build and load the index of every repository that is not excluded, in
+    /// the background, so the first workspace search does not pay for it.
+    /// Repositories are built one at a time; an overlapping request is
+    /// dropped because the running pass already covers the directory.
+    pub(super) fn warm_workspace_indexes(&self, workspace: &Workspace) {
+        if !self.index_hooks {
+            return;
+        }
+        let excluded = match self.store.search_excluded_repositories(&workspace.id) {
+            Ok(excluded) => excluded,
+            Err(error) => {
+                tracing::debug!(%error, "skipping workspace index warm");
+                return;
+            }
+        };
+        if self
+            .workspace_index_warming
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let warming = self.workspace_index_warming.clone();
+        let cache = self.workspace_index_cache.clone();
+        let directory = PathBuf::from(&workspace.path);
+        let spawned = std::thread::Builder::new()
+            .name("trouve-workspace-index".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let names = crate::workspace::repository_names(&directory).unwrap_or_default();
+                let mut built = 0;
+                for name in names.iter().filter(|name| !excluded.contains(*name)) {
+                    let repository = directory.join(name);
+                    match trouve_search::mcp::call_tool(
+                        &cache,
+                        "search",
+                        &serde_json::json!({
+                            "query": "index",
+                            "repo": repository.to_string_lossy(),
+                            "top_k": 1,
+                            "max_snippet_lines": 0,
+                        }),
+                    ) {
+                        Ok(_) => built += 1,
+                        // Not fatal: an empty repository or a missing
+                        // embedding model surfaces on the first real search.
+                        Err(error) => tracing::debug!(
+                            "workspace index warm skipped for {}: {error}",
+                            repository.display()
+                        ),
+                    }
+                }
+                tracing::info!(
+                    "warmed {built} workspace repository indexes in {:.1?}",
+                    started.elapsed()
+                );
+                warming.store(false, std::sync::atomic::Ordering::Release);
+            });
+        if spawned.is_err() {
+            self.workspace_index_warming
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Clone a repository into the workspace directory. The caller is the
+    /// user acting through a client; agents use the approval-gated
+    /// `clone_repository` tool instead.
+    pub async fn clone_workspace_repository(
+        &self,
+        workspace_id: &str,
+        request: CloneRepositoryRequest,
+    ) -> Result<WorkspaceRepository, EngineError> {
+        let workspace = self.directory_workspace(workspace_id)?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _cancel_guard = cancel.clone().drop_guard();
+        let name = self
+            .executor
+            .clone_workspace_repository(&crate::tools::WorkspaceRepositoryClone {
+                workspace_dir: PathBuf::from(&workspace.path),
+                url: request.url,
+                name: request.name,
+                cancel,
+            })
+            .await
+            .map_err(EngineError::BadRequest)?;
+        // Announce the new repository and index it.
+        self.workspace_repositories(&workspace.id, None).await?;
+        self.described_workspace_repository(&workspace, &name)
+    }
+
+    /// Change one repository's workspace settings.
+    pub fn update_workspace_repository(
+        &self,
+        workspace_id: &str,
+        name: &str,
+        request: &UpdateWorkspaceRepositoryRequest,
+    ) -> Result<WorkspaceRepository, EngineError> {
+        let workspace = self.directory_workspace(workspace_id)?;
+        self.described_workspace_repository(&workspace, name)?;
+        if let Some(excluded) = request.search_excluded {
+            self.store
+                .set_repository_search_excluded(&workspace.id, name, excluded)?;
+            self.store.append_event(
+                Scope::Server,
+                Event::WorkspaceRepositoriesChanged {
+                    workspace_id: workspace.id.clone(),
+                },
+            )?;
+            if !excluded {
+                self.warm_workspace_indexes(&workspace);
+            }
+        }
+        self.described_workspace_repository(&workspace, name)
+    }
+
+    fn described_workspace_repository(
+        &self,
+        workspace: &Workspace,
+        name: &str,
+    ) -> Result<WorkspaceRepository, EngineError> {
+        let mut repository =
+            crate::workspace::describe_repository(Path::new(&workspace.path), name).ok_or_else(
+                || {
+                    EngineError::NotFound(format!(
+                        "repository {name} in workspace directory {}",
+                        workspace.path
+                    ))
+                },
+            )?;
+        repository.search_excluded = self
+            .store
+            .search_excluded_repositories(&workspace.id)?
+            .contains(name);
+        Ok(repository)
+    }
+
+    /// Repositories the signed-in GitHub accounts can reach, most recently
+    /// pushed first, each marked with its local clone when one exists in the
+    /// workspace directory. `query` narrows by owner/name and description.
+    pub async fn remote_repositories(
+        &self,
+        workspace_id: &str,
+        query: Option<&str>,
+    ) -> Result<Vec<RemoteRepository>, EngineError> {
+        let local = self.workspace_repositories(workspace_id, None).await?;
+        let accounts = self
+            .github_hosts()
+            .into_iter()
+            .filter_map(|(host, _)| self.github_token(&host).map(|token| (host, token)))
+            .collect::<Vec<_>>();
+        if accounts.is_empty() {
+            return Err(EngineError::BadRequest(
+                "no GitHub account is signed in; sign in under Settings → Integrations".into(),
+            ));
+        }
+        let terms = query
+            .unwrap_or_default()
+            .to_lowercase()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let mut repositories = Vec::new();
+        let mut failures = Vec::new();
+        for (host, token) in accounts {
+            let listed = async {
+                crate::github::GitHubAccount::new(&token, &host)?
+                    .repositories(100)
+                    .await
+            }
+            .await;
+            match listed {
+                Ok(listed) => repositories.extend(listed),
+                Err(error) => failures.push(format!("{host}: {error:#}")),
+            }
+        }
+        if repositories.is_empty()
+            && let Some(failure) = failures.first()
+        {
+            return Err(EngineError::Internal(anyhow!(
+                "listing GitHub repositories failed: {failure}"
+            )));
+        }
+        for repository in &mut repositories {
+            repository.local_name = local
+                .repositories
+                .iter()
+                .find(|candidate| {
+                    candidate.remote.as_ref().is_some_and(|remote| {
+                        remote.host.eq_ignore_ascii_case(&repository.host)
+                            && format!("{}/{}", remote.owner, remote.name)
+                                .eq_ignore_ascii_case(&repository.name_with_owner)
+                    })
+                })
+                .map(|candidate| candidate.name.clone());
+        }
+        repositories.retain(|repository| {
+            let haystack = format!(
+                "{} {}",
+                repository.name_with_owner,
+                repository.description.as_deref().unwrap_or_default()
+            )
+            .to_lowercase();
+            terms.iter().all(|term| haystack.contains(term))
+        });
+        Ok(repositories)
+    }
+}
+
+/// Turn one repository's raw search output into its protocol form, with
+/// paths prefixed by the repository name.
+fn workspace_search_repository(
+    name: &str,
+    branch: Option<String>,
+    output: Result<String, String>,
+) -> WorkspaceSearchRepository {
+    let mut repository = WorkspaceSearchRepository {
+        repository: name.to_string(),
+        relevance: None,
+        branch,
+        hits: Vec::new(),
+        error: None,
+    };
+    let text = match output {
+        Ok(text) => text,
+        Err(error) => {
+            repository.error = Some(error);
+            return repository;
+        }
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return repository;
+    };
+    repository.relevance = parsed.get("relevance").and_then(serde_json::Value::as_f64);
+    for result in parsed
+        .get("results")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(path) = result.get("file_path").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let line = |key: &str| {
+            result
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default() as u32
+        };
+        repository.hits.push(WorkspaceSearchHit {
+            file_path: format!("{name}/{path}"),
+            start_line: line("start_line"),
+            end_line: line("end_line"),
+            score: result
+                .get("score")
+                .and_then(serde_json::Value::as_f64)
+                .unwrap_or_default(),
+            content: result
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        });
+    }
+    repository
+}
+
+/// Spec for the engine-served `search_workspace` tool.
+pub fn search_workspace_spec() -> ToolSpec {
+    ToolSpec {
+        name: "search_workspace".into(),
+        description: "Semantic code search across every repository in the workspace directory, \
+                      attached or not. Use it to find which repository contains something \
+                      before attaching it. Returns short snippets grouped by repository, most \
+                      relevant repository first; paths start with the repository name. It reads \
+                      the user's current checkout of each repository, which can differ from \
+                      what you get after attaching: attach the repository and search again \
+                      before relying on a result."
+            .into(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Natural language or code query."
+                },
+                "repositories": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Only search these repositories. Default: every repository."
+                },
+                "top_k": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "default": 3,
+                    "description": "Results per repository."
+                },
+                "max_repositories": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 8,
+                    "description": "How many of the most relevant repositories to return. Every repository is searched regardless."
+                }
+            },
+            "required": ["query"]
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_output_is_prefixed_with_its_repository() {
+        let parsed = workspace_search_repository(
+            "site.io",
+            Some("main".into()),
+            Ok(serde_json::json!({
+                "query": "font",
+                "relevance": 0.62,
+                "results": [
+                    { "file_path": "src/theme.css", "start_line": 3, "end_line": 9,
+                      "score": 0.03, "content": "font-family: serif;" }
+                ]
+            })
+            .to_string()),
+        );
+        assert_eq!(parsed.relevance, Some(0.62));
+        assert_eq!(parsed.branch.as_deref(), Some("main"));
+        assert_eq!(parsed.hits[0].file_path, "site.io/src/theme.css");
+        assert_eq!((parsed.hits[0].start_line, parsed.hits[0].end_line), (3, 9));
+
+        let failed = workspace_search_repository("site.io", None, Err("no model".into()));
+        assert_eq!(failed.error.as_deref(), Some("no model"));
+        assert!(failed.hits.is_empty());
+        // Plain-text output (no results) is not a failure.
+        let empty = workspace_search_repository("site.io", None, Ok("No results found.".into()));
+        assert!(empty.hits.is_empty() && empty.error.is_none());
+    }
+}

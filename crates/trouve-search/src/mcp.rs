@@ -95,6 +95,7 @@ pub struct IndexCache {
     default_content: Vec<ContentType>,
     entries: Mutex<HashMap<CacheKey, Arc<RepoEntry>>>,
     shared_indexes: Mutex<HashMap<crate::index::IndexIdentity, Weak<TrouveIndex>>>,
+    max_entries: usize,
     max_heap_bytes: usize,
 }
 
@@ -114,7 +115,20 @@ impl IndexCache {
             default_content: normalized_content(&content),
             entries: Mutex::new(HashMap::new()),
             shared_indexes: Mutex::new(HashMap::new()),
+            max_entries: CACHE_MAX_SIZE,
             max_heap_bytes: CACHE_MAX_HEAP_BYTES,
+        }
+    }
+
+    /// A cache that never evicts. For embedders that deliberately keep a
+    /// known, bounded set of repositories loaded (for example every
+    /// repository of one workspace directory) and would rather hold them
+    /// than re-open them on every query.
+    pub fn unbounded(content: Vec<ContentType>) -> IndexCache {
+        IndexCache {
+            max_entries: usize::MAX,
+            max_heap_bytes: usize::MAX,
+            ..IndexCache::new(content)
         }
     }
 
@@ -149,7 +163,7 @@ impl IndexCache {
             *lock_unpoisoned(&entry.last_used) = Instant::now();
             return Ok((key, Arc::clone(entry)));
         }
-        if entries.len() >= CACHE_MAX_SIZE {
+        if entries.len() >= self.max_entries {
             // Evict the least-recently-used entry nobody is using. The map
             // owns one reference; more means an in-flight call, and evicting
             // under it would let the next call for that repo build a
@@ -193,7 +207,7 @@ impl IndexCache {
         let mut removed = false;
         loop {
             let heap_bytes = retained_heap_bytes(&entries);
-            if entries.len() <= CACHE_MAX_SIZE && heap_bytes <= self.max_heap_bytes {
+            if entries.len() <= self.max_entries && heap_bytes <= self.max_heap_bytes {
                 break;
             }
             let Some(lru) = entries
@@ -386,9 +400,25 @@ pub fn call_tool(cache: &IndexCache, name: &str, args: &Value) -> Result<String,
             let top_k = arg_top_k(args)?;
             let max_snippet_lines = arg_snippet_lines(args);
             let content = arg_content(cache, args)?;
+            // Scores are only comparable within one result list. A caller
+            // that searches several repositories asks for the best raw
+            // semantic similarity, which is comparable across indexes built
+            // with the same model, to order them.
+            let include_relevance = args
+                .get("include_relevance")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             cache.with_index(repo, &content, |index| {
                 let results = index.search(query, top_k, None, None, None, None, max_snippet_lines);
-                if results.is_empty() {
+                if include_relevance {
+                    let mut output = if results.is_empty() {
+                        json!({ "query": query, "results": [] })
+                    } else {
+                        format_results(query, &results, max_snippet_lines)
+                    };
+                    output["relevance"] = json!(index.best_semantic_similarity(query));
+                    output.to_string()
+                } else if results.is_empty() {
                     "No results found.".to_string()
                 } else {
                     format_results(query, &results, max_snippet_lines).to_string()
@@ -684,6 +714,7 @@ mod tests {
     fn concurrent_entries_trim_after_the_last_active_call() {
         const RETAINED_BYTES: usize = 128;
         let cache = Arc::new(IndexCache {
+            max_entries: CACHE_MAX_SIZE,
             default_content: vec![ContentType::Code],
             entries: Mutex::new(HashMap::new()),
             shared_indexes: Mutex::new(HashMap::new()),

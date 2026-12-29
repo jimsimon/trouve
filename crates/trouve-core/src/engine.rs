@@ -6,6 +6,8 @@
 
 mod repositories;
 mod routing;
+mod workspace_search;
+pub use workspace_search::WorkspaceSearchRequest;
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -59,8 +61,8 @@ use crate::store::{
 use crate::tools::{
     AttachmentMaterialization, AttachmentMaterializationFile, DeletedSessionCleanup,
     LocalToolExecutor, MaterializedAttachment, McpConfigMutation, McpConfigMutationOutcome,
-    McpConfigMutationRequest, SessionBranchRename, SessionMutationPermit, SessionRepositoryDiff,
-    SessionRepositoryPush, ToolCtx, ToolExecutor, ToolResult, edit_strategy_for_model,
+    McpConfigMutationRequest, SessionMutationPermit, SessionRepositoryDiff, SessionRepositoryPush,
+    ToolCtx, ToolExecutor, ToolResult, edit_strategy_for_model,
 };
 use crate::{context, git, new_id, personas};
 
@@ -3740,6 +3742,12 @@ pub struct Engine {
     /// every live tool context of that session so a repository attached
     /// mid-turn is immediately visible to later tool calls.
     session_mount_names: Mutex<HashMap<String, Arc<std::sync::RwLock<Vec<String>>>>>,
+    /// Indexes of the workspace directory's repositories. Separate from the
+    /// executor's session-worktree cache and never evicting, so workspace
+    /// searches cannot displace the indexes sessions are using.
+    workspace_index_cache: Arc<trouve_search::mcp::IndexCache>,
+    /// Set while a background pass is building workspace indexes.
+    workspace_index_warming: Arc<std::sync::atomic::AtomicBool>,
     /// Deduplicate expired repository-identity probes per workspace. Entries
     /// are weak so closed or inactive workspaces do not grow this registry.
     workspace_list_refresh_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
@@ -4388,6 +4396,10 @@ impl Engine {
             workspace_repository_names: Mutex::new(HashMap::new()),
             repository_git_locks: Mutex::new(HashMap::new()),
             session_mount_names: Mutex::new(HashMap::new()),
+            workspace_index_cache: Arc::new(trouve_search::mcp::IndexCache::unbounded(vec![
+                trouve_search::types::ContentType::Code,
+            ])),
+            workspace_index_warming: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             workspace_list_refresh_locks: Mutex::new(HashMap::new()),
             workspace_registration_lifecycles: Mutex::new(HashMap::new()),
             model_catalog,
@@ -9508,6 +9520,10 @@ impl Engine {
         if session.branch != pr.head {
             return false;
         }
+        // Evidence lives in the attached repository the PR belongs to.
+        let Some(session) = self.session_scoped_to_pr(&session, pr) else {
+            return false;
+        };
         let branch = session.branch.clone();
         let worktree = session_checkout_path(&session);
         tokio::task::spawn_blocking(move || {
@@ -9785,6 +9801,14 @@ impl Engine {
                 let Ok(Some(session)) = self.store.session(session_id) else {
                     return;
                 };
+                let Some(session) = self.session_scoped_to_github(
+                    &session,
+                    &intent.host,
+                    &intent.owner,
+                    &intent.repository,
+                ) else {
+                    return;
+                };
                 let Ok(permit) = tokio::time::timeout(
                     SESSION_PR_LEGACY_EVIDENCE_LOCK_TIMEOUT,
                     self.tool_mutation_permit(session_id),
@@ -9867,6 +9891,14 @@ impl Engine {
                         return;
                     }
                     let Ok(Some(session)) = self.store.session(session_id) else {
+                        return;
+                    };
+                    let Some(session) = self.session_scoped_to_github(
+                        &session,
+                        &intent.host,
+                        &intent.owner,
+                        &intent.repository,
+                    ) else {
                         return;
                     };
                     if intent.branch != session.branch {
@@ -10173,16 +10205,28 @@ impl Engine {
             .events_after(&Scope::Session(session_id.to_string()), 0)?
         {
             match envelope.event {
-                Event::SessionPrOpened { number, .. } => {
+                // A session with several repositories records pull requests
+                // from each; numbers are only unique within one repository.
+                Event::SessionPrOpened { number, url }
+                    if url.is_empty() || pr_url_names_repository(&url, host, owner, repo) =>
+                {
                     evidence.numbers.insert(number);
                     evidence.recorded_numbers.insert(number);
                 }
-                Event::CheckpointCreated { commit, .. } => {
+                Event::CheckpointCreated { commit, .. } if !commit.is_empty() => {
                     evidence.commit_ids.insert(commit.to_ascii_lowercase());
                 }
                 _ => {}
             }
         }
+        // Multi-repository checkpoints record one commit per repository
+        // instead of a single commit on the event.
+        evidence.commit_ids.extend(
+            self.store
+                .session_checkpoint_commit_ids(session_id)?
+                .into_iter()
+                .map(|commit| commit.to_ascii_lowercase()),
+        );
 
         for thread in self.store.list_threads(session_id)? {
             let events = self.store.events_after(&Scope::Thread(thread.id), 0)?;
@@ -10200,9 +10244,10 @@ impl Engine {
     pub async fn session_pr(
         &self,
         session_id: &str,
+        repository: Option<&str>,
     ) -> Result<Option<trouve_protocol::PrInfo>, EngineError> {
         Ok(self
-            .session_prs(session_id)
+            .session_prs(session_id, repository)
             .await?
             .into_iter()
             .find(|pr| pr.state == "open"))
@@ -10212,14 +10257,46 @@ impl Engine {
     ///
     /// This includes PRs from the worktree branch, explicitly referenced PRs,
     /// and open PRs whose head branch or commit appears in session activity.
+    ///
+    /// A multi-repository session lists the pull requests of the named
+    /// attached repository, or of every attached repository when none is
+    /// named; one without a usable GitHub remote is skipped in that case.
     pub async fn session_prs(
         &self,
         session_id: &str,
+        repository: Option<&str>,
     ) -> Result<Vec<trouve_protocol::PrInfo>, EngineError> {
-        let session = self.get_session(session_id)?;
-        let repository = self.github_repository_for_session(&session)?;
+        let mut targets = self.pr_target_sessions(session_id, repository)?;
+        if targets.len() == 1 {
+            return self.session_prs_in(&targets.remove(0)).await;
+        }
+        let mut prs = Vec::new();
+        for target in &targets {
+            match self.session_prs_in(target).await {
+                Ok(found) => prs.extend(found),
+                Err(error) => tracing::debug!(
+                    session_id,
+                    repository = target
+                        .repositories
+                        .first()
+                        .map(|repository| repository.name.as_str()),
+                    %error,
+                    "skipping attached repository without pull request access"
+                ),
+            }
+        }
+        Ok(prs)
+    }
+
+    /// Pull requests of the one repository `session` is scoped to.
+    async fn session_prs_in(
+        &self,
+        session: &Session,
+    ) -> Result<Vec<trouve_protocol::PrInfo>, EngineError> {
+        let session_id = session.id.as_str();
+        let repository = self.github_repository_for_session(session)?;
         let (host, owner, repo) = &repository;
-        let github = self.github_for_session(&session)?;
+        let github = self.github_for_session(session)?;
         let mut evidence = self.session_pr_evidence(session_id, host, owner, repo)?;
         let mut prs = github
             .prs_for_branch(&session.branch)
@@ -10296,13 +10373,14 @@ impl Engine {
     fn project_session_pr_candidates<'a>(
         candidates: impl IntoIterator<Item = &'a trouve_protocol::PrInfo>,
         session: &Session,
+        workspace_ids: &HashSet<String>,
         linked_urls: &HashSet<String>,
     ) -> Vec<trouve_protocol::PrInfo> {
         let mut seen = HashSet::new();
         let mut prs = candidates
             .into_iter()
             .filter(|pr| {
-                (pr.workspace_id == session.workspace_id && pr.head == session.branch)
+                (workspace_ids.contains(&pr.workspace_id) && pr.head == session.branch)
                     || linked_urls.contains(&pr.url.trim_end_matches('/').to_ascii_lowercase())
             })
             .filter(|pr| {
@@ -10317,7 +10395,7 @@ impl Engine {
         prs.sort_by_key(|pr| {
             let url = pr.url.trim_end_matches('/').to_ascii_lowercase();
             (
-                if pr.workspace_id == session.workspace_id && pr.head == session.branch {
+                if workspace_ids.contains(&pr.workspace_id) && pr.head == session.branch {
                     0
                 } else if linked_urls.contains(&url) {
                     1
@@ -10341,6 +10419,8 @@ impl Engine {
     ) -> Result<Vec<trouve_protocol::PrInfo>, EngineError> {
         let session = self.get_session(session_id)?;
         let linked_urls = self.recorded_session_pr_urls(session_id)?;
+        let workspace_ids =
+            Self::session_pr_workspace_ids(&session, &self.repository_workspaces_by_path()?);
         let mut candidates = Vec::new();
         for (host, _) in self.github_hosts() {
             let Some(snapshot) = self.store.latest_github_pr_snapshot(&host)? else {
@@ -10351,26 +10431,65 @@ impl Engine {
         Ok(Self::project_session_pr_candidates(
             &candidates,
             &session,
+            &workspace_ids,
             &linked_urls,
         ))
     }
 
+    /// Open single-repository workspaces by path. A pull request the
+    /// dashboard assigned to one of them still belongs to a
+    /// multi-repository session that has that checkout attached.
+    fn repository_workspaces_by_path(&self) -> Result<HashMap<String, String>, EngineError> {
+        Ok(self
+            .store
+            .list_workspaces_with_kind()?
+            .into_iter()
+            .filter(|(_, kind)| *kind == WorkspaceKind::Repository)
+            .map(|(workspace, _)| (workspace.path, workspace.id))
+            .collect())
+    }
+
+    /// One of the session's pull requests by number, with the session
+    /// narrowed to the attached repository the pull request belongs to.
+    /// Numbers are only unique within a repository, so a multi-repository
+    /// session with the same number in two repositories must name one.
     fn projected_session_pr(
         &self,
         session_id: &str,
         number: u64,
+        repository: Option<&str>,
     ) -> Result<(Session, trouve_protocol::PrInfo), EngineError> {
         let session = self.get_session(session_id)?;
-        let pr = self
+        let named = repository.filter(|name| !name.is_empty());
+        let mut matches = Vec::new();
+        for pr in self
             .projected_session_prs(session_id)?
             .into_iter()
-            .find(|pr| pr.number == number)
-            .ok_or_else(|| {
-                EngineError::NotFound(format!(
-                    "pull request #{number} is not associated with session {session_id}"
-                ))
-            })?;
-        Ok((session, pr))
+            .filter(|pr| pr.number == number)
+        {
+            let Some(scoped) = self.session_scoped_to_pr(&session, &pr) else {
+                continue;
+            };
+            // The selector is the attached repository's name, or the pull
+            // request's own `owner/name`.
+            if named.is_none_or(|name| {
+                pr.repository.eq_ignore_ascii_case(name)
+                    || scoped.repositories.first().is_none_or(|repository| {
+                        repository.name == name || repository.name.is_empty()
+                    })
+            }) {
+                matches.push((scoped, pr));
+            }
+        }
+        match matches.len() {
+            1 => Ok(matches.remove(0)),
+            0 => Err(EngineError::NotFound(format!(
+                "pull request #{number} is not associated with session {session_id}"
+            ))),
+            _ => Err(EngineError::BadRequest(format!(
+                "several attached repositories have a pull request #{number}; name the repository"
+            ))),
+        }
     }
 
     async fn cached_session_pr_detail(
@@ -10423,8 +10542,9 @@ impl Engine {
         session_id: &str,
         number: u64,
         section: Option<trouve_protocol::PrDetailSection>,
+        repository: Option<&str>,
     ) -> Result<trouve_protocol::PrDetail, EngineError> {
-        let (session, pr) = self.projected_session_pr(session_id, number)?;
+        let (session, pr) = self.projected_session_pr(session_id, number, repository)?;
         let sections = section.map_or_else(
             || {
                 HashSet::from([
@@ -10448,8 +10568,9 @@ impl Engine {
         session_id: &str,
         number: u64,
         path: &str,
+        repository: Option<&str>,
     ) -> Result<trouve_protocol::PrFileDiff, EngineError> {
-        let (session, pr) = self.projected_session_pr(session_id, number)?;
+        let (session, pr) = self.projected_session_pr(session_id, number, repository)?;
         let detail = self
             .cached_session_pr_detail(
                 &session,
@@ -10491,10 +10612,11 @@ impl Engine {
         session_id: &str,
         number: u64,
         action: &trouve_protocol::PrActionRequest,
+        repository: Option<&str>,
     ) -> Result<trouve_protocol::PrDetail, EngineError> {
         use trouve_protocol::{PrActionRequest as Action, PrDetailSection as Section};
 
-        let (session, pr) = self.projected_session_pr(session_id, number)?;
+        let (session, pr) = self.projected_session_pr(session_id, number, repository)?;
         if !self.session_pr_allows_mutation(session_id, &pr).await? {
             return Err(EngineError::BadRequest(format!(
                 "pull request #{number} is associated for navigation only"
@@ -10645,11 +10767,13 @@ impl Engine {
             .flat_map(|snapshot| snapshot.pull_requests.prs.iter())
             .collect::<Vec<_>>();
         let mut session_pull_requests = Vec::new();
+        let workspaces_by_path = self.repository_workspaces_by_path()?;
         for session in self.list_sessions(None)? {
             let linked_urls = self.recorded_session_pr_urls(&session.id)?;
             let prs = Self::project_session_pr_candidates(
                 account_prs.iter().copied(),
                 &session,
+                &Self::session_pr_workspace_ids(&session, &workspaces_by_path),
                 &linked_urls,
             );
             if !prs.is_empty() {
@@ -11174,13 +11298,11 @@ impl Engine {
         &self,
         session_id: &str,
         req: &trouve_protocol::CreatePrRequest,
+        repository: Option<&str>,
     ) -> Result<trouve_protocol::PrInfo, EngineError> {
         let _lifecycle = self.session_lock(session_id).read_owned().await;
         let _execution = self.tool_mutation_permit(session_id).await;
-        let session = self
-            .store
-            .session(session_id)?
-            .ok_or_else(|| EngineError::NotFound(format!("session {session_id}")))?;
+        let session = self.pr_target_session(session_id, repository)?;
         let github = self.github_for_session(&session)?;
         let cancel = tokio_util::sync::CancellationToken::new();
         let _cancel_guard = cancel.clone().drop_guard();
@@ -11218,11 +11340,12 @@ impl Engine {
         &self,
         session_id: &str,
         method: Option<&str>,
+        repository: Option<&str>,
     ) -> Result<(), EngineError> {
-        let session = self.get_session(session_id)?;
+        let session = self.pr_target_session(session_id, repository)?;
         let github = self.github_for_session(&session)?;
         let mut pr = None;
-        for candidate in self.session_prs(session_id).await? {
+        for candidate in self.session_prs_in(&session).await? {
             if candidate.state == "open"
                 && self
                     .session_pr_allows_mutation(session_id, &candidate)
@@ -12102,6 +12225,9 @@ impl Engine {
                 .unwrap()
                 .insert(item.id.clone(), names);
         }
+        if let Some(workspace) = self.store.workspace(&item.id)? {
+            self.warm_workspace_indexes(&workspace);
+        }
         Ok(item)
     }
 
@@ -12143,13 +12269,21 @@ impl Engine {
                         workspace.path
                     ))
                 })?;
-        self.note_workspace_repository_names(
+        let mut repositories = repositories;
+        let excluded = self.store.search_excluded_repositories(&workspace.id)?;
+        for repository in &mut repositories {
+            repository.search_excluded = excluded.contains(&repository.name);
+        }
+        if self.note_workspace_repository_names(
             &workspace.id,
             repositories
                 .iter()
                 .map(|repository| repository.name.clone())
                 .collect(),
-        )?;
+        )? {
+            // New in this process, or its repositories changed: index them.
+            self.warm_workspace_indexes(&workspace);
+        }
         let query = query.unwrap_or_default();
         Ok(WorkspaceRepositoryList {
             workspace_id: workspace.id,
@@ -12161,17 +12295,18 @@ impl Engine {
     }
 
     /// Record the repository names just observed; announce a change when
-    /// they differ from the previous observation.
+    /// they differ from the previous observation. Returns whether the set is
+    /// new to this process or changed, so the caller can index it.
     fn note_workspace_repository_names(
         &self,
         workspace_id: &str,
         names: Vec<String>,
-    ) -> Result<(), EngineError> {
-        let changed = {
+    ) -> Result<bool, EngineError> {
+        let (changed, first) = {
             let mut observed = self.workspace_repository_names.lock().unwrap();
             match observed.insert(workspace_id.to_string(), names.clone()) {
-                Some(previous) => previous != names,
-                None => false,
+                Some(previous) => (previous != names, false),
+                None => (false, true),
             }
         };
         if changed {
@@ -12182,7 +12317,7 @@ impl Engine {
                 },
             )?;
         }
-        Ok(())
+        Ok(changed || first)
     }
 
     pub(crate) fn register_review_workspace(
@@ -12542,16 +12677,37 @@ impl Engine {
     pub async fn refresh_github_prs(&self, force: bool) -> Result<(), EngineError> {
         let request_started = Instant::now();
         let terminal_since = chrono::Utc::now() - chrono::Duration::hours(24);
-        let workspaces = self.store.list_workspaces()?;
+        let workspaces = self.store.list_workspaces_with_kind()?;
         let workspace_repositories = tokio::task::spawn_blocking(move || {
-            workspaces
-                .into_iter()
-                .filter_map(|workspace| {
-                    let remote = git::remote_url(Path::new(&workspace.path), "origin")?;
-                    let (host, owner, repo) = crate::github::parse_remote(&remote)?;
-                    Some((host, format!("{owner}/{repo}"), workspace.id))
-                })
-                .collect::<Vec<_>>()
+            let identity = |path: &Path| {
+                let remote = git::remote_url(path, "origin")?;
+                let (host, owner, repo) = crate::github::parse_remote(&remote)?;
+                Some((host, format!("{owner}/{repo}")))
+            };
+            // A registered single-repository workspace owns its pull
+            // requests; repositories that only live in the workspace
+            // directory belong to that directory's workspace (ADR 0059).
+            let mut repositories = Vec::new();
+            let mut directories = Vec::new();
+            for (workspace, kind) in workspaces {
+                match kind {
+                    WorkspaceKind::Repository => {
+                        if let Some((host, repository)) = identity(Path::new(&workspace.path)) {
+                            repositories.push((host, repository, workspace.id));
+                        }
+                    }
+                    WorkspaceKind::Directory => directories.push(workspace),
+                }
+            }
+            for workspace in directories {
+                let directory = Path::new(&workspace.path);
+                for name in crate::workspace::repository_names(directory).unwrap_or_default() {
+                    if let Some((host, repository)) = identity(&directory.join(name)) {
+                        repositories.push((host, repository, workspace.id.clone()));
+                    }
+                }
+            }
+            repositories
         })
         .await
         .map_err(|error| EngineError::Internal(anyhow!(error)))?;
@@ -12973,6 +13129,7 @@ impl Engine {
             )));
         }
         let creation_request = crate::tools::SessionWorktreeCreate {
+            reuse_branch: None,
             repository: repo,
             worktree: worktree_path.clone(),
             session_id: session_id.clone(),
@@ -13287,13 +13444,6 @@ impl Engine {
         {
             return self.update_session(session_id, req);
         }
-        // A multi-repository session keeps its short branch name: the same
-        // name is checked out in every attached repository, and renaming it
-        // atomically across repositories is not supported (ADR 0059).
-        if self.session_is_multi_repository(&self.get_session(session_id)?)? {
-            return self.update_session(session_id, req);
-        }
-
         // Branch changes mutate the session worktree. Hold both the lifecycle
         // lease and the same exclusive execution lane used by agent tools so
         // deletion, restore, and active turns cannot race the rename.
@@ -13302,16 +13452,13 @@ impl Engine {
         let mut session = self.get_session(session_id)?;
         if let Some(pending) = self.store.session_branch_rename_intent(session_id)? {
             if should_replay_session_branch_rename(&pending, &session.title, title) {
-                let rename = SessionBranchRename {
-                    managed_root: git::worktree_dir(&self.data_dir, ""),
-                    worktree: PathBuf::from(&session.worktree_path),
-                    old_branch: pending.old_branch.clone(),
-                    new_branch: pending.new_branch.clone(),
-                };
-                self.executor
-                    .rename_session_branch(&rename)
-                    .await
-                    .map_err(|error| EngineError::Internal(anyhow!(error)))?;
+                self.rename_session_branch_everywhere(
+                    &session,
+                    &pending.old_branch,
+                    &pending.new_branch,
+                )
+                .await
+                .map_err(|error| EngineError::Internal(anyhow!(error)))?;
                 self.store.complete_session_branch_rename_with_event(
                     pending,
                     session.workspace_id.clone(),
@@ -13342,13 +13489,10 @@ impl Engine {
                 return Err(error);
             }
         };
-        let rename = SessionBranchRename {
-            managed_root: git::worktree_dir(&self.data_dir, ""),
-            worktree: PathBuf::from(&session.worktree_path),
-            old_branch: intent.old_branch.clone(),
-            new_branch: intent.new_branch.clone(),
-        };
-        if let Err(error) = self.executor.rename_session_branch(&rename).await {
+        if let Err(error) = self
+            .rename_session_branch_everywhere(&session, &intent.old_branch, &intent.new_branch)
+            .await
+        {
             // The title update is already durable. Keep the intent so startup
             // reconciliation can retry, and return the committed session
             // instead of reporting that the whole PATCH failed.
@@ -13382,13 +13526,10 @@ impl Engine {
                 let _ = self.store.clear_session_branch_rename_intent(&session_id);
                 continue;
             }
-            let rename = SessionBranchRename {
-                managed_root: git::worktree_dir(&self.data_dir, ""),
-                worktree: PathBuf::from(&session.worktree_path),
-                old_branch: intent.old_branch.clone(),
-                new_branch: intent.new_branch.clone(),
-            };
-            if let Err(error) = self.executor.rename_session_branch(&rename).await {
+            if let Err(error) = self
+                .rename_session_branch_everywhere(&session, &intent.old_branch, &intent.new_branch)
+                .await
+            {
                 tracing::warn!(session_id, %error, "session branch rename reconciliation deferred");
                 continue;
             }
@@ -13466,6 +13607,7 @@ impl Engine {
                 self.store
                     .session_mounts(id)?
                     .into_iter()
+                    .chain(self.store.detached_session_mounts(id)?)
                     .map(|mount| {
                         ArtifactCleanupJob::deleted_session(
                             id.to_string(),
@@ -18693,6 +18835,7 @@ impl Engine {
         // can plausibly create a pull request so ordinary turns do not pay
         // that process-startup cost.
         let mut github_repository: Option<(String, String, String)> = None;
+        let multi_repository = self.session_is_multi_repository(session)?;
         let mut vendor_threads = HashMap::<String, String>::new();
         if let Some(vendor_session_id) = active_vendor_session.as_ref() {
             vendor_threads.insert(vendor_session_id.clone(), thread.id.clone());
@@ -19040,19 +19183,18 @@ impl Engine {
                     let could_create = could_request_pull_request_creation(&tool, &args);
                     let mut creation_request = PullRequestCreationRequest::Rejected;
                     if could_create {
-                        if let Some((_, owner, repo)) = &github_repository {
+                        // A multi-repository session resolves the repository
+                        // for every creator: two calls can target two of them.
+                        if let Some((_, owner, repo)) =
+                            github_repository.as_ref().filter(|_| !multi_repository)
+                        {
                             creation_request =
                                 classify_pull_request_creation(&tool, &args, owner, repo);
-                        } else {
-                            let repository = self
-                                .github_repository_for_session(session)
-                                .context("discovering repository for pull request creator")?;
-                            let (_, owner, repo) = &repository;
-                            creation_request =
-                                classify_pull_request_creation(&tool, &args, owner, repo);
-                            if !matches!(creation_request, PullRequestCreationRequest::Rejected) {
-                                github_repository = Some(repository);
-                            }
+                        } else if let Some(target) =
+                            self.pull_request_creation_target(session, &tool, &args)?
+                        {
+                            creation_request = target.request;
+                            github_repository = Some(target.repository);
                         }
                     }
                     tool_calls.insert(
@@ -19359,7 +19501,11 @@ impl Engine {
                     // serialize execution that has already begun.
                     let evidence = if verification.is_some() {
                         let evidence = if backend_mutation_permits.contains_key(&call_id) {
-                            Self::capture_session_pr_head(session).await
+                            self.capture_session_pr_head_for(
+                                session,
+                                verification.as_ref().map(|(repository, ..)| repository),
+                            )
+                            .await
                         } else {
                             None
                         };
@@ -20147,6 +20293,7 @@ impl Engine {
                 | "search_transcript"
                 | "list_repositories"
                 | "attach_repository"
+                | "search_workspace"
         );
         if engine_served && !personas::tool_allowed(mode, &call.name) {
             return Ok((
@@ -20191,6 +20338,7 @@ impl Engine {
                 | "search_transcript"
                 | "list_repositories"
                 | "attach_repository"
+                | "search_workspace"
         ) {
             self.store
                 .append_events_async(
@@ -20214,7 +20362,7 @@ impl Engine {
                 self.handle_search_transcript(session, thread, &call.arguments)
             } else if matches!(
                 call.name.as_str(),
-                "list_repositories" | "attach_repository"
+                "list_repositories" | "attach_repository" | "search_workspace"
             ) {
                 self.handle_repository_tool(session, &call.name, &call.arguments)
                     .await
@@ -20424,13 +20572,7 @@ impl Engine {
         // result. Resolve them before taking the mutation lane so completion
         // only needs to extract returned PR numbers and snapshot HEAD.
         let pr_creation = if could_request_pull_request_creation(&call.name, &call.arguments) {
-            let repository = self
-                .github_repository_for_session(session)
-                .context("discovering repository for pull request creator")?;
-            let (_, owner, repo) = &repository;
-            let request = classify_pull_request_creation(&call.name, &call.arguments, owner, repo);
-            (!matches!(request, PullRequestCreationRequest::Rejected))
-                .then_some((repository, request))
+            self.pull_request_creation_target(session, &call.name, &call.arguments)?
         } else {
             None
         };
@@ -20529,7 +20671,11 @@ impl Engine {
                 Some(ExecutionPermit::Write { guard: Some(_) })
             );
             let verification = if matches!(outcome.status, ToolStatus::Ok)
-                && let Some((repository, request)) = pr_creation.as_ref()
+                && let Some(repositories::PullRequestCreationTarget {
+                    repository,
+                    request,
+                    session,
+                }) = pr_creation.as_ref()
             {
                 let (host, owner, repo) = repository;
                 let result_numbers = pr_numbers_in_value(&outcome.result, host, owner, repo);
@@ -23289,6 +23435,12 @@ pub fn ask_question_spec() -> ToolSpec {
 /// Spec for the engine-served `spawn_thread` tool (child agent, same
 /// session/worktree). Offered while the caller remains below the bounded
 /// recursive delegation depth.
+/// Whether a pull request URL belongs to `host/owner/repo`.
+fn pr_url_names_repository(url: &str, host: &str, owner: &str, repo: &str) -> bool {
+    url.to_ascii_lowercase()
+        .contains(&format!("{host}/{owner}/{repo}/pull/").to_ascii_lowercase())
+}
+
 pub fn spawn_thread_spec() -> ToolSpec {
     ToolSpec {
         name: "spawn_thread".into(),
@@ -26542,7 +26694,10 @@ mod tests {
             .into_iter()
             .map(|spec| spec.name)
             .collect::<Vec<_>>();
-        assert_eq!(tools, ["list_repositories", "attach_repository"]);
+        assert_eq!(
+            tools,
+            ["list_repositories", "search_workspace", "attach_repository"]
+        );
         let listed = engine
             .handle_repository_tool(&live, "list_repositories", &serde_json::json!({}))
             .await
@@ -26618,6 +26773,503 @@ mod tests {
             );
         }
         assert!(fork_root.join("alpha").exists(), "the fork is independent");
+    }
+
+    fn add_engine_test_origin(repository: &Path, remote: &str) {
+        let mut command = std::process::Command::new("git");
+        command
+            .arg("-C")
+            .arg(repository)
+            .args(["remote", "add", "origin", remote]);
+        assert!(
+            trouve_process::output(&mut command)
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_requests_target_the_attached_repository_a_command_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        for name in ["alpha", "beta"] {
+            init_engine_test_repo(&directory.join(name));
+            add_engine_test_origin(
+                &directory.join(name),
+                &format!("git@github.com:acme/{name}.git"),
+            );
+        }
+        let store = Store::open_in_memory().unwrap();
+        let config = Config {
+            local_enabled: Some(false),
+            ..Default::default()
+        };
+        let engine = Arc::new(
+            Engine::new(store.clone(), temp.path().join("data"), &config).with_config_dir(None),
+        );
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        let create = |repositories: &[&str]| CreateSessionRequest {
+            repositories: repositories.iter().map(|name| name.to_string()).collect(),
+            workspace_id: workspace.id.clone(),
+            idempotency_key: None,
+            title: None,
+            base_ref: None,
+            checkout_ref: None,
+            fetch_latest: false,
+        };
+        let session = engine
+            .create_session(create(&["alpha", "beta"]))
+            .await
+            .unwrap();
+        let shell = |command: &str| serde_json::json!({ "command": command });
+
+        // A creator that names no repository still runs; it is simply not
+        // tracked as this session's pull request.
+        assert!(
+            engine
+                .pull_request_creation_target(&session, "shell", &shell("gh pr create --fill"))
+                .unwrap()
+                .is_none()
+        );
+        let target = engine
+            .pull_request_creation_target(
+                &session,
+                "shell",
+                &shell("cd beta && git push -u origin HEAD && gh pr create --fill"),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            target.repository,
+            ("github.com".into(), "acme".into(), "beta".into())
+        );
+        assert_eq!(target.session.repositories.len(), 1);
+        assert_eq!(target.session.repositories[0].name, "beta");
+        // Ownership evidence is captured from that repository's worktree.
+        let (branch, head) = Engine::capture_session_pr_head(&target.session)
+            .await
+            .unwrap();
+        assert_eq!(branch, session.branch);
+        assert_eq!(
+            head,
+            git::checked_out_branch_head(&directory.join("beta"))
+                .unwrap()
+                .1
+        );
+
+        // Pull requests and verification intents resolve their repository
+        // by GitHub identity, case-insensitively.
+        let alpha = engine
+            .session_scoped_to_github(&session, "GitHub.com", "ACME", "Alpha")
+            .unwrap();
+        assert_eq!(alpha.repositories[0].name, "alpha");
+        assert!(
+            engine
+                .session_scoped_to_github(&session, "github.com", "acme", "gamma")
+                .is_none()
+        );
+
+        // Mutations need one repository: named when several are attached.
+        assert!(matches!(
+            engine.pr_target_session(&session.id, None),
+            Err(EngineError::BadRequest(_))
+        ));
+        assert_eq!(
+            engine
+                .pr_target_session(&session.id, Some("alpha"))
+                .unwrap()
+                .repositories[0]
+                .name,
+            "alpha"
+        );
+        assert!(matches!(
+            engine.pr_target_session(&session.id, Some("gamma")),
+            Err(EngineError::NotFound(_))
+        ));
+        assert_eq!(
+            engine.pr_target_sessions(&session.id, None).unwrap().len(),
+            2
+        );
+
+        // With exactly one attached, nothing needs naming and an unnamed
+        // creator is unambiguous.
+        let single = engine.create_session(create(&["alpha"])).await.unwrap();
+        assert_eq!(
+            engine
+                .pr_target_session(&single.id, None)
+                .unwrap()
+                .repositories[0]
+                .name,
+            "alpha"
+        );
+        let target = engine
+            .pull_request_creation_target(&single, "shell", &shell("gh pr create --fill"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(target.repository.2, "alpha");
+
+        // Recorded pull requests count only for the repository they name.
+        assert!(pr_url_names_repository(
+            "https://github.com/Acme/Beta/pull/7",
+            "github.com",
+            "acme",
+            "beta"
+        ));
+        assert!(!pr_url_names_repository(
+            "https://github.com/acme/alpha/pull/7",
+            "github.com",
+            "acme",
+            "beta"
+        ));
+    }
+
+    #[tokio::test]
+    async fn detached_repositories_keep_their_work_and_follow_branch_renames() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        init_engine_test_repo(&directory.join("alpha"));
+        init_engine_test_repo(&directory.join("beta"));
+        let store = Store::open_in_memory().unwrap();
+        let config = Config {
+            local_enabled: Some(false),
+            derive_branch_name_from_session_title: Some(true),
+            ..Default::default()
+        };
+        let engine = Arc::new(
+            Engine::new(store.clone(), temp.path().join("data"), &config).with_config_dir(None),
+        );
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        let session = engine
+            .create_session(CreateSessionRequest {
+                repositories: vec!["alpha".into(), "beta".into()],
+                workspace_id: workspace.id.clone(),
+                idempotency_key: None,
+                title: None,
+                base_ref: None,
+                checkout_ref: None,
+                fetch_latest: false,
+            })
+            .await
+            .unwrap();
+        let root = PathBuf::from(&session.worktree_path);
+        let short_branch = session.branch.clone();
+        let names = |session: &Session| {
+            session
+                .repositories
+                .iter()
+                .map(|repository| repository.name.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // Work that was never committed or checkpointed survives a detach.
+        std::fs::write(root.join("alpha").join("wip.txt"), "wip").unwrap();
+        engine
+            .detach_session_repository(&session.id, "alpha")
+            .await
+            .unwrap();
+        assert!(!root.join("alpha").exists());
+        assert_eq!(names(&engine.get_session(&session.id).unwrap()), ["beta"]);
+        assert!(
+            git::list_branches(&directory.join("alpha"))
+                .unwrap()
+                .contains(&short_branch),
+            "the branch stays in the repository"
+        );
+        assert!(!directory.join("alpha").join("wip.txt").exists());
+        assert!(matches!(
+            engine.detach_session_repository(&session.id, "alpha").await,
+            Err(EngineError::NotFound(_))
+        ));
+
+        // A title-derived rename applies to every attached repository; the
+        // detached one catches up when it is attached again.
+        let renamed = engine
+            .update_session_and_rename_branch(
+                &session.id,
+                &UpdateSessionRequest {
+                    title: Some("Change the font".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(renamed.branch.starts_with("trouve/change-the-font-"));
+        assert_eq!(renamed.repositories[0].branch, renamed.branch);
+        let beta_branches = git::list_branches(&directory.join("beta")).unwrap();
+        assert!(beta_branches.contains(&renamed.branch));
+        assert!(!beta_branches.contains(&short_branch));
+
+        let again = engine
+            .attach_session_repository(
+                &session.id,
+                trouve_protocol::AttachRepositoryRequest {
+                    name: "alpha".into(),
+                    base_ref: None,
+                    fetch_latest: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(again.branch, renamed.branch);
+        assert_eq!(
+            std::fs::read_to_string(root.join("alpha").join("wip.txt")).unwrap(),
+            "wip",
+            "the detach snapshot is restored"
+        );
+        let alpha_branches = git::list_branches(&directory.join("alpha")).unwrap();
+        assert!(alpha_branches.contains(&renamed.branch));
+        assert!(!alpha_branches.contains(&short_branch));
+        assert_eq!(
+            names(&engine.get_session(&session.id).unwrap()),
+            ["alpha", "beta"]
+        );
+
+        // Deleting the session also cleans a repository it had detached.
+        engine
+            .detach_session_repository(&session.id, "beta")
+            .await
+            .unwrap();
+        engine.delete_session(&session.id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while root.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("deleted session root was not removed");
+        for name in ["alpha", "beta"] {
+            let mut command = std::process::Command::new("git");
+            command.arg("-C").arg(directory.join(name)).args([
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/trouve/checkpoints/",
+            ]);
+            let refs =
+                String::from_utf8(trouve_process::output(&mut command).unwrap().stdout).unwrap();
+            assert!(
+                refs.trim().is_empty(),
+                "{name} kept checkpoint refs: {refs}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_repositories_can_be_excluded_from_search_and_cloning_is_confined() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        init_engine_test_repo(&directory.join("alpha"));
+        init_engine_test_repo(&directory.join("beta"));
+        let store = Store::open_in_memory().unwrap();
+        let engine = Arc::new(Engine::new(
+            store.clone(),
+            temp.path().join("data"),
+            &Config::default(),
+        ));
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+
+        let excluded = engine
+            .update_workspace_repository(
+                &workspace.id,
+                "beta",
+                &trouve_protocol::UpdateWorkspaceRepositoryRequest {
+                    search_excluded: Some(true),
+                },
+            )
+            .unwrap();
+        assert!(excluded.search_excluded);
+        let listed = engine
+            .workspace_repositories(&workspace.id, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            listed
+                .repositories
+                .iter()
+                .map(|repository| (repository.name.as_str(), repository.search_excluded))
+                .collect::<Vec<_>>(),
+            [("alpha", false), ("beta", true)]
+        );
+        assert!(
+            store
+                .events_after(&Scope::Server, 0)
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event.event, Event::WorkspaceRepositoriesChanged { .. }))
+        );
+        assert!(matches!(
+            engine.update_workspace_repository(
+                &workspace.id,
+                "gamma",
+                &trouve_protocol::UpdateWorkspaceRepositoryRequest::default(),
+            ),
+            Err(EngineError::NotFound(_))
+        ));
+
+        // Search validates its request before touching any index.
+        let search = |query: &str, repositories: &[&str]| WorkspaceSearchRequest {
+            query: query.into(),
+            repositories: repositories.iter().map(|name| name.to_string()).collect(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            engine
+                .search_workspace(&workspace.id, search("  ", &[]))
+                .await,
+            Err(EngineError::BadRequest(_))
+        ));
+        assert!(matches!(
+            engine
+                .search_workspace(&workspace.id, search("font", &["gamma"]))
+                .await,
+            Err(EngineError::NotFound(_))
+        ));
+        // An excluded repository is reported, never read, even when named.
+        let results = engine
+            .search_workspace(&workspace.id, search("font", &["beta"]))
+            .await
+            .unwrap();
+        assert!(results.searched.is_empty());
+        assert_eq!(results.excluded, ["beta"]);
+        assert!(results.repositories.is_empty());
+
+        // Cloning only accepts network sources and only creates a new
+        // immediate child of the workspace directory.
+        let clone = |url: &str, name: Option<&str>| trouve_protocol::CloneRepositoryRequest {
+            url: url.into(),
+            name: name.map(str::to_owned),
+        };
+        for (url, name) in [
+            (directory.join("alpha").to_str().unwrap().to_string(), None),
+            ("file:///etc".to_string(), None),
+            ("acme/alpha".to_string(), None),
+            ("acme/widgets".to_string(), Some("../escape")),
+            ("acme/widgets".to_string(), Some("beta")),
+        ] {
+            assert!(
+                matches!(
+                    engine
+                        .clone_workspace_repository(&workspace.id, clone(&url, name))
+                        .await,
+                    Err(EngineError::BadRequest(_))
+                ),
+                "{url} as {name:?}"
+            );
+        }
+        assert!(!temp.path().join("escape").exists());
+    }
+
+    /// Needs the embedding model, which the first search downloads.
+    #[tokio::test]
+    #[ignore = "loads the embedding model; run with TROUVE_E2E=1 -- --ignored"]
+    async fn workspace_search_ranks_the_repository_that_contains_the_code() {
+        if std::env::var("TROUVE_E2E").is_err() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        let commit_file = |repository: &str, path: &str, content: &str| {
+            let root = directory.join(repository);
+            if !root.exists() {
+                init_engine_test_repo(&root);
+            }
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, content).unwrap();
+            for args in [
+                vec!["add", "-A"],
+                vec![
+                    "-c",
+                    "user.name=trouve test",
+                    "-c",
+                    "user.email=trouve@example.invalid",
+                    "commit",
+                    "--quiet",
+                    "-m",
+                    "add",
+                ],
+            ] {
+                let mut command = std::process::Command::new("git");
+                command.arg("-C").arg(&root).args(args);
+                assert!(
+                    trouve_process::output(&mut command)
+                        .unwrap()
+                        .status
+                        .success()
+                );
+            }
+        };
+        commit_file(
+            "hooks",
+            "src/webhook.rs",
+            "/// Verify the HMAC signature GitHub sends with a webhook delivery.\npub fn verify_webhook_signature(secret: &[u8], body: &[u8], header: &str) -> bool {\n    let expected = hmac_sha256(secret, body);\n    constant_time_eq(&expected, header.as_bytes())\n}\n",
+        );
+        commit_file(
+            "site",
+            "src/theme.rs",
+            "/// Typography used by every page of the family site.\npub fn body_font_family() -> &'static str {\n    \"Times New Roman, serif\"\n}\n",
+        );
+        commit_file(
+            "secret",
+            "src/webhook.rs",
+            "pub fn verify_webhook_signature_internal() -> bool {\n    true\n}\n",
+        );
+        let cache = tempfile::tempdir().unwrap();
+        // SAFETY: this ignored test runs alone when requested explicitly.
+        unsafe { std::env::set_var("TROUVE_CACHE_LOCATION", cache.path()) };
+        let engine = Arc::new(Engine::new(
+            Store::open_in_memory().unwrap(),
+            temp.path().join("data"),
+            &Config::default(),
+        ));
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        engine
+            .update_workspace_repository(
+                &workspace.id,
+                "secret",
+                &trouve_protocol::UpdateWorkspaceRepositoryRequest {
+                    search_excluded: Some(true),
+                },
+            )
+            .unwrap();
+
+        let search = |query: &str| WorkspaceSearchRequest {
+            query: query.into(),
+            ..Default::default()
+        };
+        let results = engine
+            .search_workspace(&workspace.id, search("verify webhook signature"))
+            .await
+            .unwrap();
+        assert_eq!(results.searched, ["hooks", "site"]);
+        assert_eq!(results.excluded, ["secret"]);
+        assert_eq!(results.repositories[0].repository, "hooks", "{results:#?}");
+        assert_eq!(
+            results.repositories[0].hits[0].file_path,
+            "hooks/src/webhook.rs"
+        );
+        assert!(results.repositories[0].relevance.is_some());
+        assert_eq!(results.repositories[0].branch.as_deref(), Some("main"));
+        assert!(
+            results
+                .repositories
+                .iter()
+                .all(|repository| repository.repository != "secret")
+        );
+
+        let results = engine
+            .search_workspace(&workspace.id, search("page font family typography"))
+            .await
+            .unwrap();
+        assert_eq!(results.repositories[0].repository, "site", "{results:#?}");
     }
 
     #[tokio::test]

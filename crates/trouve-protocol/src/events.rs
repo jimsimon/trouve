@@ -496,6 +496,11 @@ pub enum Event {
     SessionRepositoryAttached {
         repository: crate::SessionRepository,
     },
+    /// A repository was detached from the session: its worktree is gone from
+    /// the session root. Its branch and a snapshot of its work remain in the
+    /// repository, so attaching it again restores them (ADR 0059).
+    #[serde(rename = "session.repository_detached")]
+    SessionRepositoryDetached { name: String },
     #[serde(rename = "checkpoint.restored")]
     CheckpointRestored {
         checkpoint_id: CheckpointId,

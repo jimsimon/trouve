@@ -408,7 +408,13 @@ pub use requests::*;
 // /v1/sessions/{id}/repositories`, `session.repository_attached`), and diff,
 // file, and pull-request endpoints accept a `repository` selector (additive,
 // ADR 0059).
-pub const PROTOCOL_VERSION: &str = "9.12";
+// 9.13: repositories can be detached (`DELETE
+// /v1/sessions/{id}/repositories/{name}`, `session.repository_detached`);
+// pull-request endpoints accept a `repository` selector; the workspace
+// directory gains search (`GET /v1/workspaces/{id}/search`), cloning (`POST
+// /v1/workspaces/{id}/repositories`), remote listing, and a per-repository
+// `search_excluded` setting (additive, ADR 0059).
+pub const PROTOCOL_VERSION: &str = "9.13";
 pub const EVENT_CURSOR_HEADER: &str = "x-trouve-event-cursor";
 pub const ERROR_CODE_SESSION_DIFF_TOO_LARGE: &str = "session_diff_too_large";
 pub const ERROR_CODE_GITHUB_REAUTHENTICATION_REQUIRED: &str = "github_reauthentication_required";

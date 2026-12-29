@@ -339,6 +339,12 @@ export class TrouveSessionList extends withSignalTracking(LitElement) {
                     ${this.showBranches
                       ? html`<small class="session-branch" title=${session.branch}>${session.branch}</small>`
                       : nothing}
+                    ${session.repositories.length === 0
+                      ? nothing
+                      : html`<small
+                          class="session-repositories"
+                          title=${`Repositories: ${session.repositories.join(", ")}`}
+                        >${session.repositories.map((name) => html`<span class="session-repository">${name}</span>`)}</small>`}
                     <span class="session-status-text visually-hidden">Status: ${sessionStatusText(session)}</span>
                   </span>
                   ${!this.showStatus || pullRequestBadge === undefined

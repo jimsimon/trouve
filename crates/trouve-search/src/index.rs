@@ -663,6 +663,18 @@ impl TrouveIndex {
         results
     }
 
+    /// Cosine similarity between the query and its nearest chunk. Unlike
+    /// search scores this is comparable across indexes built with the same
+    /// embedding model, so it can rank repositories against each other.
+    pub fn best_semantic_similarity(&self, query: &str) -> Option<f64> {
+        if self.chunks.is_empty() || query.trim().is_empty() {
+            return None;
+        }
+        search::search_semantic(query, &self.model, &self.dense, 1, None)
+            .first()
+            .map(|(_, similarity)| *similarity)
+    }
+
     /// Return chunks semantically similar to the given chunk.
     pub fn find_related(
         &self,

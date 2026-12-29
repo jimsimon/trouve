@@ -50,7 +50,7 @@ describe("session pull-request workspace", () => {
     expect(source).toContain('role="tabpanel"');
     expect(source).toContain("nextHorizontalTabIndex(event.key, index, tabs.length)");
     expect(source).toContain("rovingTabIndex(index, selectedIndex, tabs.length)");
-    expect(source).toContain("services.protocol.sessionPrDetail(sessionId, number, section)");
+    expect(source).toContain("services.protocol.sessionPrDetail(sessionId, number, section, repository)");
     expect(source).toContain("detailSectionForTab");
     expect(source).toContain(
       "this.#loadDetail(selected.number, detailSectionForTab(this.#activeTab))",
@@ -60,7 +60,7 @@ describe("session pull-request workspace", () => {
   it("loads only the selected changed file into the diff workspace", () => {
     expect(source).toContain('class="pr-file-tree"');
     expect(source).toContain('role="tree"');
-    expect(source).toContain("services.protocol.sessionPrFileDiff(sessionId, number, path)");
+    expect(source).toContain("services.protocol.sessionPrFileDiff(sessionId, number, path, repository)");
     expect(source).toContain("<trouve-diff-view");
     expect(source).toContain("void this.#selectFile(file.path)");
     expect(source).toContain("GitHub could not provide a bounded text preview");

@@ -61,6 +61,24 @@ them.
   repository's common git directory, so concurrent chats on one repository do
   not race.
 
+- Detaching a repository removes its worktree from the session root after
+  snapshotting its work into a checkpoint. The session branch and that
+  snapshot stay in the repository, so attaching the repository again restores
+  both; nothing is discarded. A detach is refused while the session has an
+  active turn.
+- A title-derived branch rename applies to every attached repository. Each
+  rename is idempotent, so a partially applied rename completes on replay; a
+  detached repository's branch is renamed when it is attached again.
+
+### Pull requests
+
+- Pull requests belong to one repository. Listing covers every attached
+  repository; mutations name one when several are attached.
+- A pull-request-creating tool call is matched to an attached repository by
+  the repository it names or, failing that, the repository directory the
+  command runs in. A call that names none still runs; it is simply not
+  recorded as the session's pull request.
+
 ### Checkpoints
 
 - A checkpoint is a set of `(mount, commit)` pairs. Snapshots are taken per
@@ -83,6 +101,10 @@ them.
   workspace-scope search covers all of them; there is no per-query budget.
   Measured on the maintainer's workspace (8 repositories, 33k chunks), a
   revalidate-and-search pass over every repository took 79 ms in parallel.
+- Repositories are ordered by the best raw semantic similarity between the
+  query and each index, which is comparable across indexes built with the
+  same model; rank scores are not. The response returns the most relevant
+  repositories and names every repository searched.
 - Workspace-scope search reads the user's checkouts, including uncommitted
   work, and returns bounded snippets. Registering the workspace directory is
   therefore a confidentiality grant for every repository under it. A

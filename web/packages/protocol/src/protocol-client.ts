@@ -37,6 +37,15 @@ export type ProtocolWorkspace = ProtocolComponents["schemas"]["WorkspaceListItem
 export type ProtocolRegisterWorkspaceRequest =
   ProtocolComponents["schemas"]["RegisterWorkspaceRequest"];
 export type ProtocolBranchList = ProtocolComponents["schemas"]["BranchList"];
+export type ProtocolWorkspaceRepository = ProtocolComponents["schemas"]["WorkspaceRepository"];
+export type ProtocolWorkspaceRepositoryList =
+  ProtocolComponents["schemas"]["WorkspaceRepositoryList"];
+export type ProtocolRemoteRepository = ProtocolComponents["schemas"]["RemoteRepository"];
+export type ProtocolWorkspaceSearchResults =
+  ProtocolComponents["schemas"]["WorkspaceSearchResults"];
+export type ProtocolWorkspaceSearchRepository =
+  ProtocolComponents["schemas"]["WorkspaceSearchRepository"];
+export type ProtocolSessionRepository = ProtocolComponents["schemas"]["SessionRepository"];
 export type ProtocolGithubPrList =
   ProtocolComponents["schemas"]["GithubPrList"];
 export type ProtocolPrInfo = ProtocolComponents["schemas"]["PrInfo"];
@@ -207,6 +216,12 @@ interface ProtocolValidators {
   readonly workspace: ValidateFunction;
   readonly workspaces: ValidateFunction;
   readonly branchList: ValidateFunction;
+  readonly workspaceRepositoryList: ValidateFunction;
+  readonly workspaceRepository: ValidateFunction;
+  readonly remoteRepositories: ValidateFunction;
+  readonly workspaceSearchResults: ValidateFunction;
+  readonly sessionRepository: ValidateFunction;
+  readonly sessionRepositories: ValidateFunction;
   readonly prInfo: ValidateFunction;
   readonly personas: ValidateFunction;
   readonly personaInfos: ValidateFunction;
@@ -298,6 +313,13 @@ const isThreadToolDetails = (value: unknown): value is ProtocolThreadToolDetails
     && Object.hasOwn(record, "args");
 };
 
+/** Query suffix selecting one attached repository of a multi-repository
+ * session; empty when none is named. */
+const repositoryQuery = (repository: string | undefined): string =>
+  repository === undefined || repository === ""
+    ? ""
+    : `?repository=${encodeURIComponent(repository)}`;
+
 let loadedValidators: Promise<ProtocolValidators> | undefined;
 
 /** Runtime schemas are sizeable generated code. Load them on the first
@@ -335,6 +357,12 @@ const validateResponse = async <T>(
     | "Workspace"
     | "Workspace[]"
     | "BranchList"
+    | "WorkspaceRepositoryList"
+    | "WorkspaceRepository"
+    | "RemoteRepository[]"
+    | "WorkspaceSearchResults"
+    | "SessionRepository"
+    | "SessionRepository[]"
     | "PrInfo"
     | "PrInfo[]"
     | "AgentPersona[]"
@@ -439,7 +467,7 @@ const MAX_PROTOCOL_ERROR_FIELD_LENGTH = 512;
 // unions. A newer schema can therefore add a value this bundle cannot decode
 // even when the server labels the change additive. Require the exact schema
 // version this client was generated and tested against.
-export const SUPPORTED_PROTOCOL_VERSION = "9.12";
+export const SUPPORTED_PROTOCOL_VERSION = "9.13";
 
 export const assertProtocolCompatibility = (version: string): void => {
   if (version !== SUPPORTED_PROTOCOL_VERSION) {
@@ -874,6 +902,120 @@ export class ProtocolClient {
     );
   }
 
+  /** Repositories that are immediate children of the workspace directory. */
+  workspaceRepositories(
+    workspaceId: string,
+    query?: string,
+  ): Promise<ProtocolWorkspaceRepositoryList> {
+    const search = query === undefined || query.trim() === ""
+      ? ""
+      : `?query=${encodeURIComponent(query.trim())}`;
+    return this.#validatedJson(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/repositories${search}`,
+      "workspace repositories",
+      "WorkspaceRepositoryList",
+      (loaded) => loaded.workspaceRepositoryList,
+    );
+  }
+
+  /** Clone a repository into the workspace directory as a new child. */
+  cloneWorkspaceRepository(
+    workspaceId: string,
+    request: { readonly url: string; readonly name?: string },
+  ): Promise<ProtocolWorkspaceRepository> {
+    return this.#validatedMutation(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/repositories`,
+      "clone repository",
+      "POST",
+      "WorkspaceRepository",
+      (loaded) => loaded.workspaceRepository,
+      request,
+    );
+  }
+
+  updateWorkspaceRepository(
+    workspaceId: string,
+    name: string,
+    request: { readonly search_excluded?: boolean },
+  ): Promise<ProtocolWorkspaceRepository> {
+    return this.#validatedMutation(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/repositories/${encodeURIComponent(name)}`,
+      "update repository settings",
+      "PATCH",
+      "WorkspaceRepository",
+      (loaded) => loaded.workspaceRepository,
+      request,
+    );
+  }
+
+  /** Repositories the signed-in GitHub accounts can reach, for cloning. */
+  remoteRepositories(
+    workspaceId: string,
+    query?: string,
+  ): Promise<readonly ProtocolRemoteRepository[]> {
+    const search = query === undefined || query.trim() === ""
+      ? ""
+      : `?query=${encodeURIComponent(query.trim())}`;
+    return this.#validatedJson(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/remote-repositories${search}`,
+      "remote repositories",
+      "RemoteRepository[]",
+      (loaded) => loaded.remoteRepositories,
+    );
+  }
+
+  /** Semantic search across every repository of the workspace directory. */
+  searchWorkspace(
+    workspaceId: string,
+    query: string,
+    signal?: AbortSignal,
+  ): Promise<ProtocolWorkspaceSearchResults> {
+    return this.#validatedJson(
+      `/v1/workspaces/${encodeURIComponent(workspaceId)}/search?query=${encodeURIComponent(query)}`,
+      "workspace search",
+      "WorkspaceSearchResults",
+      (loaded) => loaded.workspaceSearchResults,
+      signal === undefined ? {} : { signal },
+    );
+  }
+
+  sessionRepositories(sessionId: string): Promise<readonly ProtocolSessionRepository[]> {
+    return this.#validatedJson(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/repositories`,
+      "session repositories",
+      "SessionRepository[]",
+      (loaded) => loaded.sessionRepositories,
+    );
+  }
+
+  /** Attach a repository of the workspace directory to a session. */
+  attachSessionRepository(
+    sessionId: string,
+    request: {
+      readonly name: string;
+      readonly base_ref?: string;
+      readonly fetch_latest?: boolean;
+    },
+  ): Promise<ProtocolSessionRepository> {
+    return this.#validatedMutation(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/repositories`,
+      "attach repository",
+      "POST",
+      "SessionRepository",
+      (loaded) => loaded.sessionRepository,
+      request,
+    );
+  }
+
+  /** Detach a repository. Its branch and a snapshot of its work are kept. */
+  async detachSessionRepository(sessionId: string, name: string): Promise<void> {
+    await this.#mutation(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/repositories/${encodeURIComponent(name)}`,
+      "detach repository",
+      "DELETE",
+    );
+  }
+
   async refreshGithubPrs(force = false): Promise<void> {
     const query = force ? "?force=true" : "";
     await this.#mutation(`/v1/github/prs/refresh${query}`, "refresh pull requests", "POST");
@@ -882,9 +1024,10 @@ export class ProtocolClient {
   createSessionPr(
     sessionId: string,
     request: ProtocolCreatePrRequest,
+    repository?: string,
   ): Promise<ProtocolPrInfo> {
     return this.#validatedMutation(
-      `/v1/sessions/${encodeURIComponent(sessionId)}/pr`,
+      `/v1/sessions/${encodeURIComponent(sessionId)}/pr${repositoryQuery(repository)}`,
       "create pull request",
       "POST",
       "PrInfo",
@@ -897,6 +1040,7 @@ export class ProtocolClient {
     sessionId: string,
     number: number,
     section?: ProtocolPrDetailSection,
+    repository?: string,
   ): Promise<ProtocolPrDetail> {
     let response: Response;
     try {
@@ -904,6 +1048,9 @@ export class ProtocolClient {
         `/v1/sessions/${encodeURIComponent(sessionId)}/prs/${number}`,
       );
       if (section !== undefined) url.searchParams.set("section", section);
+      if (repository !== undefined && repository !== "") {
+        url.searchParams.set("repository", repository);
+      }
       response = await this.#fetch(url);
     } catch {
       throw new ProtocolClientError("request-failed", "pull request detail request failed");
@@ -918,11 +1065,15 @@ export class ProtocolClient {
     sessionId: string,
     number: number,
     path: string,
+    repository?: string,
   ): Promise<ProtocolPrFileDiff> {
     const url = this.#protocolUrl(
       `/v1/sessions/${encodeURIComponent(sessionId)}/prs/${number}/file`,
     );
     url.searchParams.set("path", path);
+    if (repository !== undefined && repository !== "") {
+      url.searchParams.set("repository", repository);
+    }
     let response: Response;
     try {
       response = await this.#fetch(url);
@@ -943,9 +1094,10 @@ export class ProtocolClient {
     sessionId: string,
     number: number,
     action: ProtocolPrActionRequest,
+    repository?: string,
   ): Promise<ProtocolPrDetail> {
     const response = await this.#mutation(
-      `/v1/sessions/${encodeURIComponent(sessionId)}/prs/${number}/actions`,
+      `/v1/sessions/${encodeURIComponent(sessionId)}/prs/${number}/actions${repositoryQuery(repository)}`,
       "update pull request",
       "POST",
       action,

@@ -82,7 +82,19 @@ CREATE TABLE IF NOT EXISTS session_repositories (
   base_ref TEXT NOT NULL,
   worktree_path TEXT NOT NULL,
   attached_at TEXT NOT NULL,
+  -- A detached repository keeps its row: its branch and checkpoint commits
+  -- survive in the repository so re-attaching restores the work, and
+  -- session deletion still cleans its checkpoint refs.
+  detached INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (session_id, mount_path)
+);
+-- Per-repository settings of the workspace directory (ADR 0059). Keyed by
+-- directory name; the repository catalog itself is derived from disk.
+CREATE TABLE IF NOT EXISTS workspace_repository_settings (
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  search_excluded INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (workspace_id, name)
 );
 CREATE TABLE IF NOT EXISTS session_create_requests (
   idempotency_key TEXT PRIMARY KEY,
@@ -833,6 +845,7 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE workspaces ADD COLUMN closed INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE workspaces ADD COLUMN review_registration_generation INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE workspaces ADD COLUMN kind TEXT NOT NULL DEFAULT 'repository'",
+    "ALTER TABLE session_repositories ADD COLUMN detached INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE queued_prompts ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'",
     "ALTER TABLE queued_prompts ADD COLUMN claimed INTEGER NOT NULL DEFAULT 0",
@@ -5371,6 +5384,13 @@ enum StoreMutation {
         mount: Box<SessionMount>,
         checkpoint: Box<CheckpointRow>,
     },
+    /// Mark a repository detached together with the checkpoint that
+    /// snapshots its work for a later re-attach.
+    DetachRepository {
+        session_id: String,
+        mount_path: String,
+        checkpoint: Box<CheckpointRow>,
+    },
     UpsertSessionPrVerificationIntents {
         intents: Vec<SessionPrVerificationIntent>,
     },
@@ -5736,10 +5756,18 @@ fn insert_session_mount_row(
     mount: &SessionMount,
     attached_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<()> {
+    // Re-attaching a detached repository revives its row.
     conn.execute(
         "INSERT INTO session_repositories
            (session_id, mount_path, repository_path, branch, base_ref, worktree_path, attached_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT (session_id, mount_path) DO UPDATE SET
+           repository_path = excluded.repository_path,
+           branch = excluded.branch,
+           base_ref = excluded.base_ref,
+           worktree_path = excluded.worktree_path,
+           attached_at = excluded.attached_at,
+           detached = 0",
         params![
             mount.session_id,
             mount.mount_path,
@@ -5839,10 +5867,12 @@ fn update_session_row(
         updated == 1,
         "session {id} no longer exists or its title no longer matches"
     );
-    // The session branch name is shared by every attached repository.
+    // The session branch name is shared by every attached repository. A
+    // detached repository keeps the name its branch actually has, so a later
+    // re-attach can find and rename it.
     if let Some(branch) = branch {
         conn.execute(
-            "UPDATE session_repositories SET branch = ?2 WHERE session_id = ?1",
+            "UPDATE session_repositories SET branch = ?2 WHERE session_id = ?1 AND detached = 0",
             params![id, branch],
         )?;
     }
@@ -6295,6 +6325,22 @@ fn apply_store_mutation(
         StoreMutation::AttachRepository { mount, checkpoint } => {
             insert_session_mount_row(conn, mount, timestamp)?;
             append_checkpoint_row(conn, checkpoint, timestamp)?;
+        }
+        StoreMutation::DetachRepository {
+            session_id,
+            mount_path,
+            checkpoint,
+        } => {
+            append_checkpoint_row(conn, checkpoint, timestamp)?;
+            let detached = conn.execute(
+                "UPDATE session_repositories SET detached = 1
+                 WHERE session_id = ?1 AND mount_path = ?2 AND detached = 0",
+                params![session_id, mount_path],
+            )?;
+            anyhow::ensure!(
+                detached == 1,
+                "repository {mount_path} is not attached to session {session_id}"
+            );
         }
         StoreMutation::UpsertSessionPrVerificationIntents { intents } => {
             upsert_session_pr_verification_intents(conn, intents)?;
@@ -8171,6 +8217,37 @@ impl Store {
                 workspace_kind_str(kind),
                 chrono::Utc::now().to_rfc3339()
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Repositories of a workspace directory excluded from workspace-wide
+    /// indexing and search.
+    pub fn search_excluded_repositories(
+        &self,
+        workspace_id: &str,
+    ) -> Result<std::collections::HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn.prepare(
+            "SELECT name FROM workspace_repository_settings
+             WHERE workspace_id = ?1 AND search_excluded != 0",
+        )?;
+        let rows = statement.query_map(params![workspace_id], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    }
+
+    pub fn set_repository_search_excluded(
+        &self,
+        workspace_id: &str,
+        name: &str,
+        excluded: bool,
+    ) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO workspace_repository_settings (workspace_id, name, search_excluded)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT (workspace_id, name) DO UPDATE SET
+               search_excluded = excluded.search_excluded",
+            params![workspace_id, name, excluded],
         )?;
         Ok(())
     }
@@ -18192,7 +18269,8 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let mut statement = conn.prepare(
             "SELECT session_id, mount_path, repository_path, branch, base_ref, worktree_path
-             FROM session_repositories WHERE session_id = ?1 ORDER BY mount_path",
+             FROM session_repositories
+             WHERE session_id = ?1 AND detached = 0 ORDER BY mount_path",
         )?;
         let rows = statement.query_map(params![session_id], |row| {
             Ok(SessionMount {
@@ -18225,13 +18303,76 @@ impl Store {
         )?)
     }
 
+    /// Repositories a session detached. Their branches and checkpoint
+    /// commits remain in the repositories until the session is deleted.
+    pub fn detached_session_mounts(&self, session_id: &str) -> Result<Vec<SessionMount>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn.prepare(
+            "SELECT session_id, mount_path, repository_path, branch, base_ref, worktree_path
+             FROM session_repositories
+             WHERE session_id = ?1 AND detached = 1 ORDER BY mount_path",
+        )?;
+        let rows = statement.query_map(params![session_id], |row| {
+            Ok(SessionMount {
+                session_id: row.get(0)?,
+                mount_path: row.get(1)?,
+                repository_path: row.get(2)?,
+                branch: row.get(3)?,
+                base_ref: row.get(4)?,
+                worktree_path: row.get(5)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Record a repository as detached, with the checkpoint snapshotting its
+    /// work and the lifecycle events, in one transaction.
+    pub(crate) fn detach_session_repository_with_events(
+        &self,
+        session_id: &str,
+        mount_path: &str,
+        checkpoint: &CheckpointRow,
+        events: Vec<(Scope, Event)>,
+    ) -> Result<Vec<EventEnvelope>> {
+        self.append_pending_events(serialize_lifecycle_events(
+            events,
+            StoreMutation::DetachRepository {
+                session_id: session_id.to_string(),
+                mount_path: mount_path.to_string(),
+                checkpoint: Box::new(checkpoint.clone()),
+            },
+        )?)
+    }
+
+    /// The newest checkpoint commit recorded for a mount: the state its
+    /// worktree had when it was last snapshotted, including at detach.
+    pub fn latest_mount_commit(
+        &self,
+        session_id: &str,
+        mount_path: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT checkpoint_commits.commit_hash
+             FROM checkpoint_commits
+             JOIN checkpoints ON checkpoints.id = checkpoint_commits.checkpoint_id
+             WHERE checkpoints.session_id = ?1 AND checkpoint_commits.mount_path = ?2
+             ORDER BY checkpoints.seq DESC LIMIT 1",
+            params![session_id, mount_path],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     /// Mounts of every session, for list views that show each chat's
     /// repositories without one query per session.
     pub fn all_session_mounts(&self) -> Result<Vec<SessionMount>> {
         let conn = self.conn.lock().unwrap();
         let mut statement = conn.prepare(
             "SELECT session_id, mount_path, repository_path, branch, base_ref, worktree_path
-             FROM session_repositories ORDER BY session_id, mount_path",
+             FROM session_repositories WHERE detached = 0 ORDER BY session_id, mount_path",
         )?;
         let rows = statement.query_map([], |row| {
             Ok(SessionMount {
@@ -18287,6 +18428,20 @@ impl Store {
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    /// Every per-mount checkpoint commit a session has recorded.
+    pub fn session_checkpoint_commit_ids(&self, session_id: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn.prepare(
+            "SELECT DISTINCT checkpoint_commits.commit_hash
+             FROM checkpoint_commits
+             JOIN checkpoints ON checkpoints.id = checkpoint_commits.checkpoint_id
+             WHERE checkpoints.session_id = ?1",
+        )?;
+        let rows = statement.query_map(params![session_id], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
     }
 
     /// Per-mount commits of one checkpoint as `(mount_path, commit)` pairs.
@@ -18391,7 +18546,7 @@ fn load_session_repositories(conn: &Connection, sessions: &mut [Session]) -> Res
     let mut statement = conn.prepare(
         "SELECT session_id, mount_path, repository_path, worktree_path, branch, base_ref
          FROM session_repositories
-         WHERE ?1 IS NULL OR session_id = ?1
+         WHERE detached = 0 AND (?1 IS NULL OR session_id = ?1)
          ORDER BY session_id, mount_path",
     )?;
     let mut by_session: HashMap<String, Vec<trouve_protocol::SessionRepository>> = HashMap::new();

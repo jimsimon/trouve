@@ -81,6 +81,7 @@ pub fn describe_repository(workspace_dir: &Path, name: &str) -> Option<Workspace
         path: path.to_string_lossy().into_owned(),
         origin_url,
         remote,
+        search_excluded: false,
     })
 }
 
@@ -90,6 +91,78 @@ pub fn discover(workspace_dir: &Path) -> std::io::Result<Vec<WorkspaceRepository
         .iter()
         .filter_map(|name| describe_repository(workspace_dir, name))
         .collect())
+}
+
+/// A validated clone source: the URL to hand to git and the directory name
+/// it implies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneSource {
+    pub url: String,
+    pub default_name: String,
+}
+
+/// Accept only network clone sources: `https://`, `ssh://`, the scp-like
+/// `user@host:path`, or a GitHub `owner/name` shorthand. Local paths,
+/// `file://`, and helper transports (`ext::`, `fd::`) are refused, so a
+/// clone can neither copy an arbitrary host directory into the workspace
+/// nor run a transport command.
+pub fn clone_source(input: &str) -> Result<CloneSource, String> {
+    let input = input.trim();
+    let allowed_path = |path: &str| {
+        !path.is_empty()
+            && path
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '~'))
+            && !path.split('/').any(|part| part == ".." || part.is_empty())
+    };
+    let allowed_host = |host: &str| {
+        !host.is_empty()
+            && !host.starts_with('-')
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '@' | '_'))
+    };
+    let url = if let Some(rest) = input
+        .strip_prefix("https://")
+        .or_else(|| input.strip_prefix("ssh://"))
+    {
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if !allowed_host(host) || !allowed_path(path.trim_end_matches('/')) {
+            return Err(format!("unsupported clone URL: {input}"));
+        }
+        input.trim_end_matches('/').to_string()
+    } else if let Some((user_host, path)) = input.split_once(':')
+        && user_host.contains('@')
+        && !user_host.contains('/')
+    {
+        if !allowed_host(user_host) || !allowed_path(path) {
+            return Err(format!("unsupported clone URL: {input}"));
+        }
+        input.to_string()
+    } else if let Some((owner, name)) = input.split_once('/')
+        && is_valid_repository_name(owner)
+        && is_valid_repository_name(name.trim_end_matches(".git"))
+    {
+        format!(
+            "https://github.com/{owner}/{}.git",
+            name.trim_end_matches(".git")
+        )
+    } else {
+        return Err(format!(
+            "unsupported clone source {input:?}; pass an https://, ssh://, or git@host:path URL, \
+             or a GitHub owner/name"
+        ));
+    };
+    let default_name = url
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(".git")
+        .to_string();
+    if !is_valid_repository_name(&default_name) {
+        return Err(format!("cannot derive a directory name from {input}"));
+    }
+    Ok(CloneSource { url, default_name })
 }
 
 /// First heading or non-empty line of the repository's README, bounded.
@@ -241,6 +314,51 @@ mod tests {
         assert!(matches_query(&described, "example/site"));
         assert!(matches_query(&described, "family"));
         assert!(!matches_query(&described, "family billing"));
+    }
+
+    #[test]
+    fn clone_sources_are_network_urls_or_github_shorthand() {
+        let source =
+            |input: &str| clone_source(input).map(|source| (source.url, source.default_name));
+        assert_eq!(
+            source("acme/site.io").unwrap(),
+            (
+                "https://github.com/acme/site.io.git".to_string(),
+                "site.io".to_string()
+            )
+        );
+        assert_eq!(
+            source("git@github.com:acme/widgets.git").unwrap(),
+            (
+                "git@github.com:acme/widgets.git".to_string(),
+                "widgets".to_string()
+            )
+        );
+        assert_eq!(
+            source("https://github.com/acme/widgets/").unwrap(),
+            (
+                "https://github.com/acme/widgets".to_string(),
+                "widgets".to_string()
+            )
+        );
+        assert_eq!(
+            source("ssh://git@example.com:2222/team/app.git").unwrap().1,
+            "app"
+        );
+        for refused in [
+            "",
+            "/home/me/.ssh",
+            "../other",
+            "file:///etc",
+            "ext::sh -c id",
+            "--upload-pack=id",
+            "-oProxyCommand=id@host:x",
+            "https://github.com/acme/../secret",
+            "https://github.com/acme/widgets;id",
+            "git@github.com:acme/widgets --upload-pack=id",
+        ] {
+            assert!(clone_source(refused).is_err(), "{refused:?}");
+        }
     }
 
     #[test]

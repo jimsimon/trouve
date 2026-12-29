@@ -14,6 +14,7 @@ const session = (id: string, workspaceId: string): SessionListItem => ({
   workspaceId,
   title: id,
   branch: "main",
+  repositories: [],
   archived: false,
   active: false,
   attention: "none",

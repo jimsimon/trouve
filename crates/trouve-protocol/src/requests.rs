@@ -251,6 +251,95 @@ pub struct WorkspaceRepository {
     /// matching.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Excluded from workspace-wide indexing and search. The repository can
+    /// still be listed and attached.
+    #[serde(default)]
+    pub search_excluded: bool,
+}
+
+/// Per-repository settings of the workspace directory. Omitted fields are
+/// unchanged.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct UpdateWorkspaceRepositoryRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_excluded: Option<bool>,
+}
+
+/// Clone a repository into the workspace directory as a new immediate child.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CloneRepositoryRequest {
+    /// `https://`, `ssh://`, or `git@host:path` URL, or a GitHub
+    /// `owner/name` shorthand.
+    pub url: String,
+    /// Directory name in the workspace directory (default: derived from the
+    /// URL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// A repository the signed-in GitHub account can reach, for cloning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RemoteRepository {
+    pub host: String,
+    /// `owner/name`.
+    pub name_with_owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub private: bool,
+    /// HTTPS clone URL.
+    pub clone_url: String,
+    pub ssh_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    /// Directory name of the local clone in the workspace directory, when
+    /// the repository is already there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_name: Option<String>,
+}
+
+/// One matching chunk of a workspace-wide search.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct WorkspaceSearchHit {
+    /// Path starting with the repository name, as a session with the
+    /// repository attached addresses it.
+    pub file_path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    /// Rank score, comparable only within one repository's hits.
+    pub score: f64,
+    /// Bounded source snippet.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content: String,
+}
+
+/// One repository's hits of a workspace-wide search.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct WorkspaceSearchRepository {
+    pub repository: String,
+    /// Best semantic similarity between the query and this repository;
+    /// repositories are ordered by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relevance: Option<f64>,
+    /// Branch checked out in the user's checkout that was searched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub hits: Vec<WorkspaceSearchHit>,
+    /// Set when this repository could not be searched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Result of searching every repository of the workspace directory. Every
+/// repository that is not excluded is searched; `repositories` lists those
+/// with hits, most relevant first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct WorkspaceSearchResults {
+    pub query: String,
+    pub repositories: Vec<WorkspaceSearchRepository>,
+    /// Names of every repository searched.
+    pub searched: Vec<String>,
+    /// Names left out because they are excluded from search.
+    pub excluded: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

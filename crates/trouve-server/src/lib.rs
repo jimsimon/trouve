@@ -54,6 +54,10 @@ use trouve_protocol::{
     UpsertPersonaRequest, UpsertProviderRequest, UsageSummary, WorkspaceKind, WorkspaceListItem,
     WorkspaceRepository, WorkspaceRepositoryList,
 };
+use trouve_protocol::{
+    CloneRepositoryRequest, RemoteRepository, UpdateWorkspaceRepositoryRequest,
+    WorkspaceSearchResults,
+};
 use utoipa::OpenApi;
 
 /// Select the process-wide Rustls backend before any HTTP client constructs
@@ -112,8 +116,13 @@ impl IntoResponse for ApiError {
         close_workspace,
         workspace_branches,
         workspace_repositories,
+        clone_workspace_repository,
+        update_workspace_repository,
+        remote_repositories,
+        search_workspace,
         list_session_repositories,
         attach_session_repository,
+        detach_session_repository,
         server_projection,
         refresh_github_prs,
         generate_title,
@@ -249,6 +258,12 @@ impl IntoResponse for ApiError {
         RepositoryRemote,
         SessionRepository,
         AttachRepositoryRequest,
+        CloneRepositoryRequest,
+        RemoteRepository,
+        UpdateWorkspaceRepositoryRequest,
+        WorkspaceSearchResults,
+        trouve_protocol::WorkspaceSearchRepository,
+        trouve_protocol::WorkspaceSearchHit,
         BranchList,
         CreateSessionRequest,
         Session,
@@ -567,8 +582,17 @@ pub fn build_router(engine: Arc<Engine>) -> Router {
         .route("/v1/workspaces/{id}/branches", get(workspace_branches))
         .route(
             "/v1/workspaces/{id}/repositories",
-            get(workspace_repositories),
+            get(workspace_repositories).post(clone_workspace_repository),
         )
+        .route(
+            "/v1/workspaces/{id}/repositories/{name}",
+            axum::routing::patch(update_workspace_repository),
+        )
+        .route(
+            "/v1/workspaces/{id}/remote-repositories",
+            get(remote_repositories),
+        )
+        .route("/v1/workspaces/{id}/search", get(search_workspace))
         .route("/v1/server-projection", get(server_projection))
         .route("/v1/github/prs/refresh", post(refresh_github_prs))
         .route("/v1/title", post(generate_title))
@@ -587,6 +611,10 @@ pub fn build_router(engine: Arc<Engine>) -> Router {
         .route(
             "/v1/sessions/{id}/repositories",
             get(list_session_repositories).post(attach_session_repository),
+        )
+        .route(
+            "/v1/sessions/{id}/repositories/{name}",
+            axum::routing::delete(detach_session_repository),
         )
         .route("/v1/sessions/{id}/undo", post(undo_session))
         .route("/v1/sessions/{id}/redo", post(redo_session))
@@ -1303,6 +1331,117 @@ async fn workspace_branches(
     Ok(Json(engine.workspace_branches(&id).await?))
 }
 
+#[utoipa::path(post, path = "/v1/workspaces/{id}/repositories", params(("id" = String, Path,)),
+    request_body = CloneRepositoryRequest,
+    responses(
+        (status = 200, body = WorkspaceRepository),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+    ))]
+async fn clone_workspace_repository(
+    State(engine): State<Arc<Engine>>,
+    Path(id): Path<String>,
+    Json(req): Json<CloneRepositoryRequest>,
+) -> Result<Json<WorkspaceRepository>, ApiError> {
+    Ok(Json(engine.clone_workspace_repository(&id, req).await?))
+}
+
+#[utoipa::path(patch, path = "/v1/workspaces/{id}/repositories/{name}",
+    params(("id" = String, Path,), ("name" = String, Path,)),
+    request_body = UpdateWorkspaceRepositoryRequest,
+    responses(
+        (status = 200, body = WorkspaceRepository),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+    ))]
+async fn update_workspace_repository(
+    State(engine): State<Arc<Engine>>,
+    Path((id, name)): Path<(String, String)>,
+    Json(req): Json<UpdateWorkspaceRepositoryRequest>,
+) -> Result<Json<WorkspaceRepository>, ApiError> {
+    let repository =
+        tokio::task::spawn_blocking(move || engine.update_workspace_repository(&id, &name, &req))
+            .await
+            .map_err(|error| {
+                ApiError(EngineError::Internal(anyhow::anyhow!(
+                    "repository settings worker failed: {error}"
+                )))
+            })??;
+    Ok(Json(repository))
+}
+
+#[utoipa::path(get, path = "/v1/workspaces/{id}/remote-repositories",
+    params(
+        ("id" = String, Path,),
+        ("query" = Option<String>, Query, description = "Match on owner/name and description"),
+    ),
+    responses(
+        (status = 200, body = [RemoteRepository]),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+    ))]
+async fn remote_repositories(
+    State(engine): State<Arc<Engine>>,
+    Path(id): Path<String>,
+    Query(query): Query<WorkspaceRepositoriesQuery>,
+) -> Result<Json<Vec<RemoteRepository>>, ApiError> {
+    Ok(Json(
+        engine
+            .remote_repositories(&id, query.query.as_deref())
+            .await?,
+    ))
+}
+
+#[derive(serde::Deserialize)]
+struct WorkspaceSearchQuery {
+    query: String,
+    /// Comma-separated repository names; omitted searches every repository.
+    repositories: Option<String>,
+    top_k: Option<usize>,
+    limit: Option<usize>,
+}
+
+#[utoipa::path(get, path = "/v1/workspaces/{id}/search",
+    params(
+        ("id" = String, Path,),
+        ("query" = String, Query, description = "Natural language or code query"),
+        ("repositories" = Option<String>, Query, description = "Comma-separated repository names to search; omitted searches every repository that is not excluded"),
+        ("top_k" = Option<usize>, Query, description = "Results per repository (default 3)"),
+        ("limit" = Option<usize>, Query, description = "Most relevant repositories to return (default 8)"),
+    ),
+    responses(
+        (status = 200, body = WorkspaceSearchResults),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+    ))]
+async fn search_workspace(
+    State(engine): State<Arc<Engine>>,
+    Path(id): Path<String>,
+    Query(query): Query<WorkspaceSearchQuery>,
+) -> Result<Json<WorkspaceSearchResults>, ApiError> {
+    Ok(Json(
+        engine
+            .search_workspace(
+                &id,
+                trouve_core::engine::WorkspaceSearchRequest {
+                    query: query.query,
+                    repositories: query
+                        .repositories
+                        .unwrap_or_default()
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                    hits_per_repository: query.top_k,
+                    repository_limit: query.limit,
+                    max_snippet_lines: None,
+                },
+            )
+            .await?,
+    ))
+}
+
 #[utoipa::path(get, path = "/v1/sessions/{id}/repositories", params(("id" = String, Path,)),
     responses((status = 200, body = [SessionRepository]), (status = 404, body = ErrorBody)))]
 async fn list_session_repositories(
@@ -1326,6 +1465,22 @@ async fn attach_session_repository(
     Json(req): Json<AttachRepositoryRequest>,
 ) -> Result<Json<SessionRepository>, ApiError> {
     Ok(Json(engine.attach_session_repository(&id, req).await?))
+}
+
+#[utoipa::path(delete, path = "/v1/sessions/{id}/repositories/{name}",
+    params(("id" = String, Path,), ("name" = String, Path,)),
+    responses(
+        (status = 204),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody, description = "The session has an active turn"),
+    ))]
+async fn detach_session_repository(
+    State(engine): State<Arc<Engine>>,
+    Path((id, name)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    engine.detach_session_repository(&id, &name).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(serde::Deserialize)]
@@ -2618,57 +2773,86 @@ async fn terminal_output(
     )
 }
 
-#[utoipa::path(get, path = "/v1/sessions/{id}/pr", params(("id" = String, Path,)),
+/// Selects one attached repository of a multi-repository session (ADR 0059).
+#[derive(Deserialize)]
+struct RepositoryQuery {
+    repository: Option<String>,
+}
+
+#[utoipa::path(get, path = "/v1/sessions/{id}/pr",
+    params(("id" = String, Path,), ("repository" = Option<String>, Query, description = "Attached repository to act on; required when the session has several attached and the request is otherwise ambiguous")),
     responses((status = 200, body = Option<PrInfo>), (status = 404, body = ErrorBody)))]
 async fn get_session_pr(
     State(engine): State<Arc<Engine>>,
     Path(id): Path<String>,
+    Query(query): Query<RepositoryQuery>,
 ) -> Result<Json<Option<PrInfo>>, ApiError> {
-    Ok(Json(engine.session_pr(&id).await?))
+    Ok(Json(
+        engine.session_pr(&id, query.repository.as_deref()).await?,
+    ))
 }
 
-#[utoipa::path(post, path = "/v1/sessions/{id}/pr", params(("id" = String, Path,)),
+#[utoipa::path(post, path = "/v1/sessions/{id}/pr",
+    params(("id" = String, Path,), ("repository" = Option<String>, Query, description = "Attached repository to act on; required when the session has several attached and the request is otherwise ambiguous")),
     request_body = CreatePrRequest,
     responses((status = 200, body = PrInfo), (status = 400, body = ErrorBody)))]
 async fn create_session_pr(
     State(engine): State<Arc<Engine>>,
     Path(id): Path<String>,
+    Query(query): Query<RepositoryQuery>,
     Json(req): Json<CreatePrRequest>,
 ) -> Result<Json<PrInfo>, ApiError> {
-    Ok(Json(engine.create_session_pr(&id, &req).await?))
+    Ok(Json(
+        engine
+            .create_session_pr(&id, &req, query.repository.as_deref())
+            .await?,
+    ))
 }
 
-#[utoipa::path(post, path = "/v1/sessions/{id}/pr/merge", params(("id" = String, Path,)),
+#[utoipa::path(post, path = "/v1/sessions/{id}/pr/merge",
+    params(("id" = String, Path,), ("repository" = Option<String>, Query, description = "Attached repository to act on; required when the session has several attached and the request is otherwise ambiguous")),
     request_body = MergePrRequest,
     responses((status = 204), (status = 400, body = ErrorBody)))]
 async fn merge_session_pr(
     State(engine): State<Arc<Engine>>,
     Path(id): Path<String>,
+    Query(query): Query<RepositoryQuery>,
     Json(req): Json<MergePrRequest>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    engine.merge_session_pr(&id, req.method.as_deref()).await?;
+    engine
+        .merge_session_pr(&id, req.method.as_deref(), query.repository.as_deref())
+        .await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
-#[utoipa::path(get, path = "/v1/sessions/{id}/prs", params(("id" = String, Path,)),
+#[utoipa::path(get, path = "/v1/sessions/{id}/prs",
+    params(
+        ("id" = String, Path,),
+        ("repository" = Option<String>, Query, description = "Attached repository to list; omitted lists every attached repository"),
+    ),
     responses((status = 200, body = [PrInfo]), (status = 400, body = ErrorBody)))]
 async fn list_session_prs(
     State(engine): State<Arc<Engine>>,
     Path(id): Path<String>,
+    Query(query): Query<RepositoryQuery>,
 ) -> Result<Json<Vec<PrInfo>>, ApiError> {
-    Ok(Json(engine.session_prs(&id).await?))
+    Ok(Json(
+        engine.session_prs(&id, query.repository.as_deref()).await?,
+    ))
 }
 
 #[derive(Deserialize)]
 struct PrDetailQuery {
     section: Option<PrDetailSection>,
+    repository: Option<String>,
 }
 
 #[utoipa::path(get, path = "/v1/sessions/{id}/prs/{number}",
     params(
         ("id" = String, Path,),
         ("number" = u64, Path,),
-        ("section" = Option<PrDetailSection>, Query, description = "Optional lazy PR-page section; omitted loads every section for older clients")
+        ("section" = Option<PrDetailSection>, Query, description = "Optional lazy PR-page section; omitted loads every section for older clients"),
+        ("repository" = Option<String>, Query, description = "Attached repository to act on; required when the session has several attached and the request is otherwise ambiguous")
     ),
     responses(
         (status = 200, body = PrDetail),
@@ -2682,20 +2866,24 @@ async fn get_session_pr_detail(
     Query(query): Query<PrDetailQuery>,
 ) -> Result<Json<PrDetail>, ApiError> {
     Ok(Json(
-        engine.session_pr_detail(&id, number, query.section).await?,
+        engine
+            .session_pr_detail(&id, number, query.section, query.repository.as_deref())
+            .await?,
     ))
 }
 
 #[derive(Deserialize)]
 struct PrFileQuery {
     path: String,
+    repository: Option<String>,
 }
 
 #[utoipa::path(get, path = "/v1/sessions/{id}/prs/{number}/file",
     params(
         ("id" = String, Path,),
         ("number" = u64, Path,),
-        ("path" = String, Query, description = "Exact changed-file path returned by PrDetail")
+        ("path" = String, Query, description = "Exact changed-file path returned by PrDetail"),
+        ("repository" = Option<String>, Query, description = "Attached repository to act on; required when the session has several attached and the request is otherwise ambiguous")
     ),
     responses(
         (status = 200, body = PrFileDiff),
@@ -2709,13 +2897,13 @@ async fn get_session_pr_file_diff(
 ) -> Result<Json<PrFileDiff>, ApiError> {
     Ok(Json(
         engine
-            .session_pr_file_diff(&id, number, &query.path)
+            .session_pr_file_diff(&id, number, &query.path, query.repository.as_deref())
             .await?,
     ))
 }
 
 #[utoipa::path(post, path = "/v1/sessions/{id}/prs/{number}/actions",
-    params(("id" = String, Path,), ("number" = u64, Path,)),
+    params(("id" = String, Path,), ("number" = u64, Path,), ("repository" = Option<String>, Query, description = "Attached repository to act on; required when the session has several attached and the request is otherwise ambiguous")),
     request_body = PrActionRequest,
     responses(
         (status = 200, body = PrDetail),
@@ -2725,9 +2913,14 @@ async fn get_session_pr_file_diff(
 async fn act_on_session_pr(
     State(engine): State<Arc<Engine>>,
     Path((id, number)): Path<(String, u64)>,
+    Query(query): Query<RepositoryQuery>,
     Json(action): Json<PrActionRequest>,
 ) -> Result<Json<PrDetail>, ApiError> {
-    Ok(Json(engine.act_on_session_pr(&id, number, &action).await?))
+    Ok(Json(
+        engine
+            .act_on_session_pr(&id, number, &action, query.repository.as_deref())
+            .await?,
+    ))
 }
 
 #[derive(Deserialize)]

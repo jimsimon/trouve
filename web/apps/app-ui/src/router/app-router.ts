@@ -1,6 +1,6 @@
 import { createSignal, type ReadonlySignal } from "@trouve-ai/ui-foundation/reactivity";
 
-export type InspectionPanel = "info" | "terminal" | "diff" | "files" | "pr";
+export type InspectionPanel = "info" | "terminal" | "diff" | "files" | "pr" | "repos";
 
 export type AppRoute =
   | { readonly kind: "inbox" }
@@ -30,7 +30,8 @@ const isInspectionPanel = (value: string): value is InspectionPanel =>
   value === "terminal" ||
   value === "diff" ||
   value === "files" ||
-  value === "pr";
+  value === "pr" ||
+  value === "repos";
 
 export const parseRoute = (pathname: string): AppRoute => {
   const parts = pathname.split("/").filter(Boolean);

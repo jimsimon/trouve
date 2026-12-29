@@ -7,7 +7,7 @@
       "name": "MIT",
       "identifier": "MIT"
     },
-    "version": "9.12"
+    "version": "9.13"
   },
   "paths": {
     "/v1/approvals": {
@@ -3365,6 +3365,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "repository",
+            "in": "query",
+            "description": "Attached repository to act on; required when the session has several attached and the request is otherwise ambiguous",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -3405,6 +3414,15 @@
             "name": "id",
             "in": "path",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repository",
+            "in": "query",
+            "description": "Attached repository to act on; required when the session has several attached and the request is otherwise ambiguous",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -3456,6 +3474,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "repository",
+            "in": "query",
+            "description": "Attached repository to act on; required when the session has several attached and the request is otherwise ambiguous",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -3494,6 +3521,15 @@
             "name": "id",
             "in": "path",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repository",
+            "in": "query",
+            "description": "Attached repository to list; omitted lists every attached repository",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -3556,6 +3592,15 @@
             "required": false,
             "schema": {
               "$ref": "#/components/schemas/PrDetailSection"
+            }
+          },
+          {
+            "name": "repository",
+            "in": "query",
+            "description": "Attached repository to act on; required when the session has several attached and the request is otherwise ambiguous",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           }
         ],
@@ -3624,6 +3669,15 @@
               "type": "integer",
               "format": "int64",
               "minimum": 0
+            }
+          },
+          {
+            "name": "repository",
+            "in": "query",
+            "description": "Attached repository to act on; required when the session has several attached and the request is otherwise ambiguous",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           }
         ],
@@ -3699,6 +3753,15 @@
             "in": "query",
             "description": "Exact changed-file path returned by PrDetail",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repository",
+            "in": "query",
+            "description": "Attached repository to act on; required when the session has several attached and the request is otherwise ambiguous",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -3865,6 +3928,65 @@
           },
           "409": {
             "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/repositories/{name}": {
+      "delete": {
+        "tags": [],
+        "operationId": "detach_session_repository",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The session has an active turn",
             "content": {
               "application/json": {
                 "schema": {
@@ -5210,6 +5332,66 @@
         }
       }
     },
+    "/v1/workspaces/{id}/remote-repositories": {
+      "get": {
+        "tags": [],
+        "operationId": "remote_repositories",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "query",
+            "in": "query",
+            "description": "Match on owner/name and description",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RemoteRepository"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/workspaces/{id}/repositories": {
       "get": {
         "tags": [],
@@ -5240,6 +5422,214 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/WorkspaceRepositoryList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "operationId": "clone_workspace_repository",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloneRepositoryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceRepository"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{id}/repositories/{name}": {
+      "patch": {
+        "tags": [],
+        "operationId": "update_workspace_repository",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateWorkspaceRepositoryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceRepository"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/workspaces/{id}/search": {
+      "get": {
+        "tags": [],
+        "operationId": "search_workspace",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "query",
+            "in": "query",
+            "description": "Natural language or code query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "repositories",
+            "in": "query",
+            "description": "Comma-separated repository names to search; omitted searches every repository that is not excluded",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "top_k",
+            "in": "query",
+            "description": "Results per repository (default 3)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Most relevant repositories to return (default 8)",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceSearchResults"
                 }
               }
             }
@@ -5805,6 +6195,26 @@
             "items": {
               "$ref": "#/components/schemas/CliInfo"
             }
+          }
+        }
+      },
+      "CloneRepositoryRequest": {
+        "type": "object",
+        "description": "Clone a repository into the workspace directory as a new immediate child.",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Directory name in the workspace directory (default: derived from the\nURL)."
+          },
+          "url": {
+            "type": "string",
+            "description": "`https://`, `ssh://`, or `git@host:path` URL, or a GitHub\n`owner/name` shorthand."
           }
         }
       },
@@ -9015,6 +9425,25 @@
                 "type": "string",
                 "enum": [
                   "session.repository_attached"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A repository was detached from the session: its worktree is gone from\nthe session root. Its branch and a snapshot of its work remain in the\nrepository, so attaching it again restores them (ADR 0059).",
+            "required": [
+              "name",
+              "type"
+            ],
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "session.repository_detached"
                 ]
               }
             }
@@ -12632,6 +13061,55 @@
           }
         }
       },
+      "RemoteRepository": {
+        "type": "object",
+        "description": "A repository the signed-in GitHub account can reach, for cloning.",
+        "required": [
+          "host",
+          "name_with_owner",
+          "private",
+          "clone_url",
+          "ssh_url"
+        ],
+        "properties": {
+          "clone_url": {
+            "type": "string",
+            "description": "HTTPS clone URL."
+          },
+          "default_branch": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "host": {
+            "type": "string"
+          },
+          "local_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Directory name of the local clone in the workspace directory, when\nthe repository is already there."
+          },
+          "name_with_owner": {
+            "type": "string",
+            "description": "`owner/name`."
+          },
+          "private": {
+            "type": "boolean"
+          },
+          "ssh_url": {
+            "type": "string"
+          }
+        }
+      },
       "ReorderQueueRequest": {
         "type": "object",
         "description": "Full desired order for a thread's queue (every queued prompt id, first\nto run first).",
@@ -14965,6 +15443,18 @@
           }
         }
       },
+      "UpdateWorkspaceRepositoryRequest": {
+        "type": "object",
+        "description": "Per-repository settings of the workspace directory. Omitted fields are\nunchanged.",
+        "properties": {
+          "search_excluded": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
       "UpsertAutomationRequest": {
         "type": "object",
         "description": "Create or update an automation (`POST /v1/automations`,\n`PUT /v1/automations/{id}`).",
@@ -15389,6 +15879,10 @@
                 "$ref": "#/components/schemas/RepositoryRemote"
               }
             ]
+          },
+          "search_excluded": {
+            "type": "boolean",
+            "description": "Excluded from workspace-wide indexing and search. The repository can\nstill be listed and attached."
           }
         }
       },
@@ -15407,6 +15901,117 @@
           },
           "workspace_id": {
             "$ref": "#/components/schemas/String"
+          }
+        }
+      },
+      "WorkspaceSearchHit": {
+        "type": "object",
+        "description": "One matching chunk of a workspace-wide search.",
+        "required": [
+          "file_path",
+          "start_line",
+          "end_line",
+          "score"
+        ],
+        "properties": {
+          "content": {
+            "type": "string",
+            "description": "Bounded source snippet."
+          },
+          "end_line": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "file_path": {
+            "type": "string",
+            "description": "Path starting with the repository name, as a session with the\nrepository attached addresses it."
+          },
+          "score": {
+            "type": "number",
+            "format": "double",
+            "description": "Rank score, comparable only within one repository's hits."
+          },
+          "start_line": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "WorkspaceSearchRepository": {
+        "type": "object",
+        "description": "One repository's hits of a workspace-wide search.",
+        "required": [
+          "repository",
+          "hits"
+        ],
+        "properties": {
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Branch checked out in the user's checkout that was searched."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Set when this repository could not be searched."
+          },
+          "hits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceSearchHit"
+            }
+          },
+          "relevance": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Best semantic similarity between the query and this repository;\nrepositories are ordered by it."
+          },
+          "repository": {
+            "type": "string"
+          }
+        }
+      },
+      "WorkspaceSearchResults": {
+        "type": "object",
+        "description": "Result of searching every repository of the workspace directory. Every\nrepository that is not excluded is searched; `repositories` lists those\nwith hits, most relevant first.",
+        "required": [
+          "query",
+          "repositories",
+          "searched",
+          "excluded"
+        ],
+        "properties": {
+          "excluded": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names left out because they are excluded from search."
+          },
+          "query": {
+            "type": "string"
+          },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceSearchRepository"
+            }
+          },
+          "searched": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Names of every repository searched."
           }
         }
       }

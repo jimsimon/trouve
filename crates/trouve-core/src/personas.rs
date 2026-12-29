@@ -155,6 +155,7 @@ pub fn builtin_personas() -> Vec<AgentPersona> {
                 // anyone's files (ADR 0059).
                 "list_repositories".into(),
                 "attach_repository".into(),
+                "search_workspace".into(),
             ],
             read_only: true,
             default_permission_mode: None,

@@ -2251,9 +2251,8 @@ impl Engine {
             // Engine-served read/question helpers are the only calls outside
             // ToolExecutor that are known not to change durable state.
             side_effect_started |= tool_calls.iter().any(|call| match call.name.as_str() {
-                "ask_question" | "search_transcript" | "spawn_output" | "list_repositories" => {
-                    false
-                }
+                "ask_question" | "search_transcript" | "spawn_output" | "list_repositories"
+                | "search_workspace" => false,
                 "spawn_thread" | "spawn_session" | "attach_repository" => true,
                 _ => self.executor.tool_mutates(&call.name) != Some(false),
             });
@@ -3080,19 +3079,19 @@ impl Engine {
                     let could_create = could_request_pull_request_creation(&tool, &args);
                     let mut creation_request = PullRequestCreationRequest::Rejected;
                     if could_create {
-                        if let Some((_, owner, repo)) = github_repository.as_ref() {
+                        // A multi-repository session resolves the repository
+                        // for every creator: two calls can target two of them.
+                        if let Some((_, owner, repo)) = github_repository
+                            .as_ref()
+                            .filter(|_| !self.session_is_multi_repository(session).unwrap_or(false))
+                        {
                             creation_request =
                                 classify_pull_request_creation(&tool, &args, owner, repo);
-                        } else {
-                            let repository = self
-                                .github_repository_for_session(session)
-                                .context("discovering repository for pull request creator")?;
-                            let (_, owner, repo) = &repository;
-                            creation_request =
-                                classify_pull_request_creation(&tool, &args, owner, repo);
-                            if !matches!(creation_request, PullRequestCreationRequest::Rejected) {
-                                *github_repository = Some(repository);
-                            }
+                        } else if let Some(target) =
+                            self.pull_request_creation_target(session, &tool, &args)?
+                        {
+                            creation_request = target.request;
+                            *github_repository = Some(target.repository);
                         }
                     }
                     tool_calls.insert(
@@ -3412,7 +3411,11 @@ impl Engine {
                     // lane until this post-execution attestation is captured.
                     let evidence = if verification.is_some() {
                         let evidence = if backend_mutation_permits.contains_key(&call_id) {
-                            Self::capture_session_pr_head(session).await
+                            self.capture_session_pr_head_for(
+                                session,
+                                verification.as_ref().map(|(repository, ..)| repository),
+                            )
+                            .await
                         } else {
                             None
                         };

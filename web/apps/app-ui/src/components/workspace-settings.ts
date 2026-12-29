@@ -195,6 +195,8 @@ export class TrouveWorkspaceSettings extends withSignalTracking(LitElement) {
     }
     input[aria-invalid="true"] { border-color: var(--trouve-err); }
     .field-note { color: var(--trouve-text-dim); font-size: 9px; }
+    .checkbox-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; color: var(--trouve-text-mid); font-size: 11px; }
+    .checkbox-row input { width: auto; min-height: auto; margin: 0; }
     .field-error { color: var(--trouve-err-soft); font-size: 10px; }
     @media (max-width: 620px) {
       .section-header { flex-direction: column; }

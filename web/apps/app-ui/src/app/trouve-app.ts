@@ -229,6 +229,7 @@ const INSPECTION_PANELS = [
   "info",
   "diff",
   "files",
+  "repos",
   "pr",
   "terminal",
 ] as const satisfies readonly InspectionPanel[];
@@ -244,6 +245,7 @@ const INSPECTION_PANEL_LABELS: Readonly<Record<
   info: { icon: "circle-info", label: "Details" },
   diff: { icon: "code-compare", label: "Diff" },
   files: { icon: "file-lines", label: "Files" },
+  repos: { icon: "folder-tree", label: "Repositories" },
   pr: { icon: "code-pull-request", label: "Pull Requests" },
   terminal: { icon: "terminal", label: "Terminal" },
 };
@@ -1332,6 +1334,7 @@ export class TrouveApp extends withSignalTracking(LitElement) {
         void import("../components/inspection-workspace.js");
       }
       if (inspection === "pr") void import("../components/session-pr-panel.js");
+      if (inspection === "repos") void import("../components/session-repositories-panel.js");
     }
     const sessions = readSignal(this.#store.sessions);
     const resume = readSignal(this.#resume.current);
@@ -3671,6 +3674,10 @@ export class TrouveApp extends withSignalTracking(LitElement) {
                 class="inspection-content"
                 panel=${selectedInspection}
               ></trouve-inspection-workspace>`
+            : route.kind === "session" && selectedInspection === "repos"
+            ? html`<trouve-session-repositories-panel
+                class="inspection-content"
+              ></trouve-session-repositories-panel>`
             : route.kind === "session" && selectedInspection === "pr"
             ? html`<trouve-session-pr-panel
                 class="inspection-content"

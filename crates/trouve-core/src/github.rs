@@ -1011,6 +1011,63 @@ struct GraphqlRateLimit {
     reset_at: DateTime<Utc>,
 }
 
+const VIEWER_REPOSITORIES_QUERY: &str = r#"
+query($first: Int!) {
+  viewer {
+    repositories(
+      first: $first,
+      affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER],
+      ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER],
+      orderBy: { field: PUSHED_AT, direction: DESC }
+    ) {
+      nodes {
+        nameWithOwner
+        description
+        isPrivate
+        url
+        sshUrl
+        defaultBranchRef { name }
+      }
+    }
+  }
+}
+"#;
+
+#[derive(Deserialize)]
+struct GraphqlViewerRepositoriesData {
+    viewer: GraphqlViewerRepositories,
+}
+
+#[derive(Deserialize)]
+struct GraphqlViewerRepositories {
+    repositories: GraphqlRepositoryNodes,
+}
+
+#[derive(Deserialize)]
+struct GraphqlRepositoryNodes {
+    #[serde(default)]
+    nodes: Vec<Option<GraphqlRepositoryNode>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphqlRepositoryNode {
+    name_with_owner: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    is_private: bool,
+    url: String,
+    ssh_url: String,
+    #[serde(default)]
+    default_branch_ref: Option<GraphqlBranchName>,
+}
+
+#[derive(Deserialize)]
+struct GraphqlBranchName {
+    name: String,
+}
+
 #[derive(Deserialize)]
 struct GraphqlViewerData {
     viewer: GraphqlActor,
@@ -3260,6 +3317,37 @@ impl GitHubAccount {
         cache: &mut GitHubDashboardCache,
     ) -> Result<(String, Vec<PrInfo>)> {
         self.graphql.dashboard_prs(terminal_since, cache).await
+    }
+
+    /// The account's most recently pushed repositories (owned, collaborated
+    /// on, or reachable through an organization), for cloning.
+    pub async fn repositories(&self, limit: u32) -> Result<Vec<trouve_protocol::RemoteRepository>> {
+        let response: GraphqlViewerRepositoriesData = self
+            .graphql
+            .client
+            .graphql(&serde_json::json!({
+                "query": VIEWER_REPOSITORIES_QUERY,
+                "variables": { "first": limit.clamp(1, 100) },
+            }))
+            .await
+            .context("listing GitHub repositories through GraphQL")?;
+        Ok(response
+            .viewer
+            .repositories
+            .nodes
+            .into_iter()
+            .flatten()
+            .map(|node| trouve_protocol::RemoteRepository {
+                host: self.graphql.host.clone(),
+                clone_url: format!("{}.git", node.url.trim_end_matches('/')),
+                name_with_owner: node.name_with_owner,
+                description: node.description.filter(|text| !text.trim().is_empty()),
+                private: node.is_private,
+                ssh_url: node.ssh_url,
+                default_branch: node.default_branch_ref.map(|branch| branch.name),
+                local_name: None,
+            })
+            .collect())
     }
 }
 

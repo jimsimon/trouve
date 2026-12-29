@@ -222,6 +222,7 @@ describe("pull request dashboard model", () => {
       id: "se_1",
       workspaceId: "ws_1",
       title: "Reviewed branch",
+      repositories: [],
       branch: "trouve/reviewed",
       archived: false,
       active: false,
