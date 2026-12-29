@@ -413,7 +413,7 @@ describe("Trouve visual contract", () => {
       ["info", "circle-info", "Details"],
       ["diff", "code-compare", "Diff"],
       ["files", "file-lines", "Files"],
-      ["repos", "folder-tree", "Repositories"],
+      ["repos", "folder-tree", "Repos"],
       ["pr", "code-pull-request", "Pull Requests"],
       ["terminal", "terminal", "Terminal"],
     ]) {

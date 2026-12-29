@@ -195,8 +195,6 @@ export class TrouveWorkspaceSettings extends withSignalTracking(LitElement) {
     }
     input[aria-invalid="true"] { border-color: var(--trouve-err); }
     .field-note { color: var(--trouve-text-dim); font-size: 9px; }
-    .checkbox-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; color: var(--trouve-text-mid); font-size: 11px; }
-    .checkbox-row input { width: auto; min-height: auto; margin: 0; }
     .field-error { color: var(--trouve-err-soft); font-size: 10px; }
     @media (max-width: 620px) {
       .section-header { flex-direction: column; }
@@ -332,23 +330,21 @@ export class TrouveWorkspaceSettings extends withSignalTracking(LitElement) {
           <form class="registration-form" novalidate @submit=${this.#registerWorkspace}>
             <div class="form-grid">
               <label for="workspace-path">
-                <span>${this.#draft.directory ? "Workspace directory on server host" : "Repository path on server host"}</span>
+                <span>Repository path on server host</span>
                 <input
                   id="workspace-path"
                   name="path"
                   required
                   autocomplete="off"
                   spellcheck="false"
-                  placeholder=${this.#draft.directory ? "/home/me/git" : "/srv/repos/project"}
+                  placeholder="/srv/repos/project"
                   .value=${this.#draft.path}
                   aria-invalid=${pathError === undefined ? "false" : "true"}
                   aria-describedby=${pathError === undefined ? "workspace-path-note" : "workspace-path-note workspace-path-error"}
                   ?disabled=${mutationBusy}
                   @input=${(event: Event) => this.#updateDraft({ path: (event.currentTarget as HTMLInputElement).value })}
                 />
-                <span class="field-note" id="workspace-path-note">${this.#draft.directory
-                  ? "The Git repositories directly inside this directory become available to every chat. Trouve can search all of them, including uncommitted work."
-                  : "Must point to a Git repository accessible to trouve-server."}</span>
+                <span class="field-note" id="workspace-path-note">Must point to a Git repository accessible to trouve-server.</span>
                 ${pathError === undefined ? nothing : html`<span class="field-error" id="workspace-path-error">${pathError}</span>`}
               </label>
               <label for="workspace-name">
@@ -366,17 +362,6 @@ export class TrouveWorkspaceSettings extends withSignalTracking(LitElement) {
                 <span class="field-note">Leave blank to use the repository folder name.</span>
               </label>
             </div>
-            <label class="checkbox-row" for="workspace-directory">
-              <input
-                id="workspace-directory"
-                name="directory"
-                type="checkbox"
-                .checked=${this.#draft.directory}
-                ?disabled=${mutationBusy}
-                @change=${(event: Event) => this.#updateDraft({ directory: (event.currentTarget as HTMLInputElement).checked })}
-              />
-              <span>This directory contains my repositories — let chats work across all of them</span>
-            </label>
             <div class="form-actions">
               ${directoryPickerAvailable
                 ? html`<button type="button" ?disabled=${mutationBusy} @click=${() => void this.#pickAndRegisterWorkspace()}>

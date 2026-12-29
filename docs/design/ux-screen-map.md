@@ -45,10 +45,10 @@ signal and the sort key of every session list.
   branch names. Desktop: column 1. Mobile: home screen.
 - **S2 Session detail** — active thread chat + thread tabs. Desktop:
   column 2. Mobile: full-screen view.
-- **S3 Inspection panel** — tabs: details, diff, files, Repositories, Pull
-  requests, terminal. Diff and Files paths start with the repository name in
+- **S3 Inspection panel** — tabs: Details, Diff, Files, Repos, Pull Requests,
+  Terminal. Diff and Files paths start with the repository name in
   a chat that works across several, so the tree groups them by repository.
-  The Repositories tab lists the workspace directory's repositories with
+  The Repos tab lists the workspace directory's repositories with
   attach and detach, per-repository inclusion in workspace search, a code
   search across every repository, and cloning by URL or from the signed-in
   GitHub account. The Pull requests tab covers every attached repository's
@@ -166,7 +166,9 @@ frontend ownership and rollback policy follow ADR 0028.
 1. **New session**: choose a workspace and write the initial prompt, optionally
    attaching files. In the workspace directory there is no base branch to
    choose: the chat starts with no repository and attaches them as it needs
-   them, from the Repositories tab or through the agent's own tools. In a
+   them, from the Repos tab or through the agent's own tools. Opening a
+   folder that holds repositories from the navigation's add-workspace action
+   registers it as the workspace directory. In a
    single-repository workspace → generate the session title from that prompt, with a
    bounded prompt-derived fallback if generation is unavailable → choose the
    base branch and whether to fetch its upstream before worktree creation →

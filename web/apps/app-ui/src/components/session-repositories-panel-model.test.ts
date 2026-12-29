@@ -20,7 +20,7 @@ describe("session repositories panel model", () => {
       [
         repository("alpha", { remote: { host: "github.com", owner: "acme", name: "alpha" } }),
         repository("site.io", { current_branch: "main", description: "Family site" }),
-        repository("beta", { search_excluded: true }),
+        repository("beta", { search_excluded: true, description: "Beta" }),
       ],
       [{
         name: "site.io",
@@ -39,6 +39,7 @@ describe("session repositories panel model", () => {
     });
     expect(rows[1]).toMatchObject({ attached: false, remote: "acme/alpha" });
     expect(rows[2]?.searchExcluded).toBe(true);
+    expect(rows[2]?.description).toBe("");
   });
 
   it("filters on name, remote, and description", () => {

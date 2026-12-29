@@ -190,8 +190,10 @@ pub struct RegisterWorkspaceRequest {
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// Defaults to `repository`. A server has at most one open `directory`
-    /// workspace.
+    /// When omitted the folder decides: a git repository root registers as
+    /// `repository`, and a folder whose immediate children include git
+    /// repositories registers as `directory`. A server has at most one open
+    /// `directory` workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<WorkspaceKind>,
 }

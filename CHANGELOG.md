@@ -30,8 +30,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `list_repositories` with `include_remote` let an agent find and add a
   repository that is not there yet; a repository can be excluded from
   workspace search; and a repository can be detached from a chat without
-  losing its branch or uncommitted work. The app gains a Repositories tab
-  for all of it, repository chips in the session list, and a repository
+  losing its branch or uncommitted work. Opening a folder that holds
+  repositories registers it as the workspace directory. The app gains a
+  Repos tab for all of it, repository chips in the session list, and a repository
   choice when creating a pull request from a chat with several attached.
   Protocol compatibility advances to 9.13 (additive).
 

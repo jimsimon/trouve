@@ -245,7 +245,7 @@ const INSPECTION_PANEL_LABELS: Readonly<Record<
   info: { icon: "circle-info", label: "Details" },
   diff: { icon: "code-compare", label: "Diff" },
   files: { icon: "file-lines", label: "Files" },
-  repos: { icon: "folder-tree", label: "Repositories" },
+  repos: { icon: "folder-tree", label: "Repos" },
   pr: { icon: "code-pull-request", label: "Pull Requests" },
   terminal: { icon: "terminal", label: "Terminal" },
 };
@@ -1566,7 +1566,7 @@ export class TrouveApp extends withSignalTracking(LitElement) {
       this.#shellNotice = `${workspace.name} is ready for new sessions.`;
     } catch {
       this.#shellNotice =
-        "Workspace could not be opened. Verify the selected repository and try again.";
+        "Workspace could not be opened. Choose a Git repository, or the folder that contains your repositories.";
     } finally {
       this.#workspacePickerPending = false;
       this.requestUpdate();

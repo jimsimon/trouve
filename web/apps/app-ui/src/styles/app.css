@@ -356,9 +356,9 @@ trouve-session-list[hidden] { display: none; }
 .thread-switcher-row-action:hover, .thread-switcher-row-action:focus-visible { color: var(--trouve-text-hi); background: var(--trouve-hover-strong); }
 .thread-switcher-row-action.active { color: var(--trouve-accent); }
 .thread-switcher-empty { margin: 0; padding: 9px 8px; color: var(--trouve-text-dim); font-size: 10px; }
-.inspection-tabs { height: 38px; display: flex; align-items: end; gap: 2px; padding: 0 8px; }
+.inspection-tabs { height: 38px; display: flex; align-items: end; gap: 0; padding: 0 4px; overflow-x: auto; scrollbar-width: none; }
 .inspection-tabs button, .thread-options button { border: 0; padding: 8px 10px 7px; color: var(--trouve-text-dim); background: transparent; }
-.inspection-tabs button { display: inline-flex; align-items: center; gap: 5px; }
+.inspection-tabs button { display: inline-flex; flex: none; align-items: center; gap: 4px; padding-inline: 5px; white-space: nowrap; }
 .inspection-tabs [aria-selected="true"] { color: var(--trouve-text-hi); border-bottom: 2px solid var(--trouve-accent); }
 .thread-options { display: flex; gap: 4px; padding: 6px 10px; border-top: 1px solid var(--trouve-rule); }
 .thread-options button { padding: 3px 8px; border-radius: var(--trouve-radius-sm); background: var(--trouve-control-bg); }

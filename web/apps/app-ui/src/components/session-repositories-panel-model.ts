@@ -31,7 +31,11 @@ export const repositoryRows = (
         remote: repository.remote == null
           ? ""
           : `${repository.remote.owner}/${repository.remote.name}`,
-        description: repository.description ?? "",
+        // A README that only repeats the repository's name says nothing.
+        description:
+          (repository.description ?? "").trim().toLowerCase() === repository.name.toLowerCase()
+            ? ""
+            : (repository.description ?? ""),
         branch: repository.current_branch ?? "",
         attached: mount !== undefined,
         sessionBranch: mount?.branch ?? "",

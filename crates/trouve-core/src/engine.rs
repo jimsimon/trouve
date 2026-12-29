@@ -12143,15 +12143,32 @@ impl Engine {
         Ok(item)
     }
 
-    /// Register a workspace of the requested kind. `None` keeps the original
-    /// single-repository registration.
+    /// Register a workspace of the requested kind. When the kind is omitted
+    /// it follows from the folder: a git repository root registers as one
+    /// repository, and a folder that holds repositories registers as the
+    /// workspace directory, so a client only has to let the user pick a
+    /// folder.
     pub fn register_workspace_of_kind(
         &self,
         path: &str,
         name: Option<String>,
         kind: Option<WorkspaceKind>,
     ) -> Result<WorkspaceListItem, EngineError> {
-        match kind.unwrap_or_default() {
+        let kind = match kind {
+            Some(kind) => kind,
+            None => {
+                let canonical = Self::canonical_workspace_registration_path(path)?;
+                let holds_repositories = canonical.join(".git").symlink_metadata().is_err()
+                    && crate::workspace::repository_names(&canonical)
+                        .is_ok_and(|names| !names.is_empty());
+                if holds_repositories {
+                    WorkspaceKind::Directory
+                } else {
+                    WorkspaceKind::Repository
+                }
+            }
+        };
+        match kind {
             WorkspaceKind::Repository => self.register_workspace(path, name),
             WorkspaceKind::Directory => self.register_workspace_directory(path, name),
         }
@@ -32011,6 +32028,29 @@ default_permission_mode = "ask"
         let listed = engine.list_workspaces().unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].kind, WorkspaceKind::Directory);
+
+        // Without an explicit kind the folder decides: one that holds
+        // repositories is the workspace directory, a repository is itself.
+        let detected = engine
+            .register_workspace_of_kind(directory.to_str().unwrap(), None, None)
+            .unwrap();
+        assert_eq!(
+            (detected.id.as_str(), detected.kind),
+            (workspace.id.as_str(), WorkspaceKind::Directory)
+        );
+        let nested = engine
+            .register_workspace_of_kind(directory.join("alpha").to_str().unwrap(), None, None)
+            .unwrap();
+        assert_eq!(nested.kind, WorkspaceKind::Repository);
+        engine.close_workspace(&nested.id).unwrap();
+        assert!(matches!(
+            engine.register_workspace_of_kind(
+                directory.join("notes").to_str().unwrap(),
+                None,
+                None
+            ),
+            Err(EngineError::BadRequest(_))
+        ));
 
         // Registering it again is idempotent; a second directory is refused.
         let again = engine

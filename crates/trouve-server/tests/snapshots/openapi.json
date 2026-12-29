@@ -13045,7 +13045,7 @@
               },
               {
                 "$ref": "#/components/schemas/WorkspaceKind",
-                "description": "Defaults to `repository`. A server has at most one open `directory`\nworkspace."
+                "description": "When omitted the folder decides: a git repository root registers as\n`repository`, and a folder whose immediate children include git\nrepositories registers as `directory`. A server has at most one open\n`directory` workspace."
               }
             ]
           },
