@@ -679,6 +679,11 @@ pub struct ToolCtx {
     /// Model-specific editing policy used for both tool advertisement and
     /// execution enforcement.
     pub edit_strategy: EditStrategy,
+    /// Names of the repositories mounted directly below `worktree` when it is
+    /// a multi-repository session root (ADR 0059). `None` means `worktree` is
+    /// itself the repository. The list is shared with the engine so a
+    /// repository attached mid-turn is visible to later tool calls.
+    pub repository_mounts: Option<Arc<std::sync::RwLock<Vec<String>>>>,
 }
 
 impl ToolCtx {
@@ -724,6 +729,96 @@ impl ToolCtx {
             bail!("path escapes the worktree: {path}");
         }
         Ok(joined)
+    }
+
+    /// Names of the repositories mounted below a multi-repository session
+    /// root; `None` when the worktree is itself the repository.
+    pub fn mounted_repositories(&self) -> Option<Vec<String>> {
+        self.repository_mounts.as_ref().map(|mounts| {
+            mounts
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        })
+    }
+
+    /// Resolve a model-supplied path for a file mutation. On top of
+    /// [`Self::resolve`], a multi-repository session only accepts paths
+    /// inside an attached repository, so every change made through the file
+    /// tools shows up in a repository diff and checkpoint.
+    pub fn resolve_write(&self, path: &str) -> Result<PathBuf> {
+        let joined = self.resolve(path)?;
+        let Some(mounts) = self.mounted_repositories() else {
+            return Ok(joined);
+        };
+        let mut components = Path::new(path)
+            .components()
+            .filter(|component| matches!(component, Component::Normal(_)));
+        let repository = components
+            .next()
+            .and_then(|component| component.as_os_str().to_str())
+            .filter(|name| mounts.iter().any(|mount| mount == name));
+        let (Some(repository), Some(_)) = (repository, components.next()) else {
+            if mounts.is_empty() {
+                bail!(
+                    "no repository is attached to this chat; attach one with attach_repository \
+                     before editing files: {path}"
+                );
+            }
+            bail!(
+                "files can only be changed inside an attached repository ({}); {path} is \
+                 outside them",
+                mounts.join(", ")
+            );
+        };
+        // A symlink inside the repository must not redirect the write to the
+        // session root or a sibling repository.
+        let root = match &self.canonical_worktree {
+            Some(root) => root.clone(),
+            None => self.worktree.canonicalize()?,
+        };
+        let mut existing = joined.clone();
+        while existing.symlink_metadata().is_err() {
+            if !existing.pop() {
+                bail!("path escapes the worktree: {path}");
+            }
+        }
+        if !existing.canonicalize()?.starts_with(root.join(repository)) {
+            bail!("path leaves repository {repository}: {path}");
+        }
+        Ok(joined)
+    }
+
+    /// The repository a repository-scoped tool operates on. With a single
+    /// repository the name may be omitted; a multi-repository session with
+    /// several attached requires one.
+    pub fn repository_dir(&self, repository: Option<&str>) -> Result<PathBuf> {
+        let repository = repository.filter(|name| !name.is_empty() && *name != ".");
+        let Some(mounts) = self.mounted_repositories() else {
+            return match repository {
+                None => Ok(self.worktree.clone()),
+                Some(name) => self.resolve(name),
+            };
+        };
+        match repository {
+            Some(name) if mounts.iter().any(|mount| mount == name) => Ok(self.worktree.join(name)),
+            Some(name) => bail!(
+                "repository {name} is not attached to this chat (attached: {})",
+                if mounts.is_empty() {
+                    "none".to_string()
+                } else {
+                    mounts.join(", ")
+                }
+            ),
+            None if mounts.len() == 1 => Ok(self.worktree.join(&mounts[0])),
+            None if mounts.is_empty() => {
+                bail!("no repository is attached to this chat; attach one with attach_repository")
+            }
+            None => bail!(
+                "several repositories are attached ({}); pass `repository`",
+                mounts.join(", ")
+            ),
+        }
     }
 
     /// Resolve a path for a read-only filesystem operation.
@@ -1060,6 +1155,16 @@ pub trait ToolExecutor: Send + Sync {
         _request: &SessionWorktreeCreate,
     ) -> Result<SessionWorktreeCreation, String> {
         Err("session worktree creation is unavailable in this executor".into())
+    }
+    /// Create the plain directory a multi-repository session mounts its
+    /// repository worktrees in (ADR 0059). The path must not exist yet.
+    async fn create_session_root(&self, _root: &Path) -> Result<(), String> {
+        Err("session root creation is unavailable in this executor".into())
+    }
+    /// Remove a session root that never became durable. Only an empty
+    /// directory is removed.
+    async fn remove_session_root(&self, _root: &Path) -> Result<(), String> {
+        Err("session root removal is unavailable in this executor".into())
     }
     async fn finalize_session_worktree(
         &self,
@@ -3009,13 +3114,34 @@ impl ToolExecutor for LocalToolExecutor {
         {
             return Err("deleted-session cleanup has an invalid session id".into());
         }
-        let expected = request.managed_worktree_root.join(&session_id);
-        if request.worktree != expected {
-            return Err(format!(
-                "deleted-session worktree {} is not its exact managed target {}",
-                request.worktree.display(),
-                expected.display()
-            ));
+        // The target is the session root, or one repository worktree mounted
+        // directly below it (ADR 0059). Nothing else is ever removed.
+        let session_root = request.managed_worktree_root.join(&session_id);
+        let mount_name = match request.worktree.strip_prefix(&session_root) {
+            Ok(relative) if relative.as_os_str().is_empty() => None,
+            Ok(relative) => match relative.to_str() {
+                Some(name) if crate::workspace::is_valid_repository_name(name) => {
+                    Some(name.to_string())
+                }
+                _ => {
+                    return Err(format!(
+                        "deleted-session worktree {} is not a repository mounted in {}",
+                        request.worktree.display(),
+                        session_root.display()
+                    ));
+                }
+            },
+            Err(_) => {
+                return Err(format!(
+                    "deleted-session worktree {} is not its exact managed target {}",
+                    request.worktree.display(),
+                    session_root.display()
+                ));
+            }
+        };
+        let plain_session_root = request.repository.as_os_str().is_empty();
+        if plain_session_root && mount_name.is_some() {
+            return Err("deleted-session repository mount is missing its repository".into());
         }
         let _managed_root = request
             .managed_worktree_root
@@ -3074,13 +3200,51 @@ impl ToolExecutor for LocalToolExecutor {
         }
         let (managed_root, worktree) =
             canonical_managed_path(&request.managed_worktree_root, &request.worktree)?;
-        let expected = managed_root.join(&session_id);
+        let expected = match &mount_name {
+            Some(name) => managed_root.join(&session_id).join(name),
+            None => managed_root.join(&session_id),
+        };
         if worktree != expected {
             return Err(format!(
                 "deleted-session worktree {} does not resolve to {}",
                 worktree.display(),
                 expected.display()
             ));
+        }
+        if plain_session_root {
+            // A multi-repository session root is a plain directory. Each
+            // mounted repository has its own cleanup job, which also drops
+            // that repository's worktree registration and checkpoint refs;
+            // removing the root first would strand those, so wait for them.
+            ensure_cleanup_claim_owned(Some(&request.ownership_lost))?;
+            self.evict_worktree(&worktree).await?;
+            ensure_cleanup_claim_owned(Some(&request.ownership_lost))?;
+            let ownership_lost = request.ownership_lost.clone();
+            return tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                if let Err(error) = cleanup_attachments_secure_controlled(
+                    &attachment_root,
+                    &attachment_paths,
+                    Some(&ownership_lost),
+                ) {
+                    tracing::warn!(session_id, %error, "some deleted-session attachments could not be cleaned");
+                }
+                ensure_cleanup_claim_owned(Some(&ownership_lost)).map_err(anyhow::Error::msg)?;
+                for entry in std::fs::read_dir(&worktree)? {
+                    let entry = entry?;
+                    if entry.path().join(".git").symlink_metadata().is_ok() {
+                        anyhow::bail!(
+                            "repository {} is still mounted in deleted session {session_id}",
+                            entry.file_name().to_string_lossy()
+                        );
+                    }
+                }
+                ensure_cleanup_claim_owned(Some(&ownership_lost)).map_err(anyhow::Error::msg)?;
+                std::fs::remove_dir_all(&worktree)?;
+                Ok(())
+            })
+            .await
+            .map_err(|error| format!("deleted session cleanup worker failed: {error}"))?
+            .map_err(|error| format!("{error:#}"));
         }
         let repository = request
             .repository
@@ -3791,6 +3955,29 @@ impl ToolExecutor for LocalToolExecutor {
         .map_err(|error| format!("{error:#}"))
     }
 
+    async fn create_session_root(&self, root: &Path) -> Result<(), String> {
+        let root = root.to_path_buf();
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            if let Some(parent) = root.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            // `create_dir` fails on an existing path, so a session never
+            // adopts a directory it did not make.
+            std::fs::create_dir(&root)
+        })
+        .await
+        .map_err(|error| format!("session root creation worker failed: {error}"))?
+        .map_err(|error| format!("creating session root: {error}"))
+    }
+
+    async fn remove_session_root(&self, root: &Path) -> Result<(), String> {
+        let root = root.to_path_buf();
+        tokio::task::spawn_blocking(move || std::fs::remove_dir(&root))
+            .await
+            .map_err(|error| format!("session root removal worker failed: {error}"))?
+            .map_err(|error| format!("removing session root: {error}"))
+    }
+
     async fn finalize_session_worktree(
         &self,
         creation: SessionWorktreeCreation,
@@ -4009,6 +4196,66 @@ mod tests {
         async fn execute(&self, _ctx: &ToolCtx, name: &str, _args: &Value) -> ToolResult {
             ToolResult::error(format!("unknown tool: {name}"))
         }
+    }
+
+    #[test]
+    fn multi_repository_roots_confine_writes_to_attached_repositories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("session");
+        std::fs::create_dir_all(root.join("alpha").join("src")).unwrap();
+        std::fs::create_dir_all(root.join("beta")).unwrap();
+        std::fs::write(root.join("notes.txt"), "root").unwrap();
+        let mounts = Arc::new(std::sync::RwLock::new(vec!["alpha".to_string()]));
+        let ctx = ToolCtx {
+            worktree: root.clone(),
+            repository_mounts: Some(mounts.clone()),
+            ..Default::default()
+        };
+
+        // Reads stay root-confined; writes need an attached repository.
+        assert!(ctx.resolve("notes.txt").is_ok());
+        assert!(ctx.resolve_write("alpha/src/new.rs").is_ok());
+        assert!(ctx.resolve_write("./alpha/README.md").is_ok());
+        for refused in [
+            "notes.txt",
+            "new.txt",
+            "alpha",
+            "beta/file.rs",
+            "gamma/file.rs",
+        ] {
+            assert!(ctx.resolve_write(refused).is_err(), "{refused}");
+        }
+        // A symlink inside the repository cannot redirect a write out of it.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&root, root.join("alpha").join("up")).unwrap();
+            assert!(ctx.resolve_write("alpha/up/notes.txt").is_err());
+            assert!(ctx.resolve_write("alpha/up/beta/file.rs").is_err());
+        }
+
+        // A repository attached mid-turn is visible to the same context.
+        mounts.write().unwrap().push("beta".to_string());
+        assert!(ctx.resolve_write("beta/file.rs").is_ok());
+
+        assert_eq!(ctx.repository_dir(Some("beta")).unwrap(), root.join("beta"));
+        assert!(ctx.repository_dir(Some("gamma")).is_err());
+        assert!(
+            ctx.repository_dir(None).is_err(),
+            "several attached: name one"
+        );
+        mounts.write().unwrap().truncate(1);
+        assert_eq!(ctx.repository_dir(None).unwrap(), root.join("alpha"));
+        mounts.write().unwrap().clear();
+        assert!(ctx.repository_dir(None).is_err());
+        assert!(ctx.resolve_write("alpha/src/new.rs").is_err());
+
+        // A single-repository worktree is unaffected.
+        let single = ToolCtx {
+            worktree: root.clone(),
+            ..Default::default()
+        };
+        assert!(single.resolve_write("notes.txt").is_ok());
+        assert_eq!(single.repository_dir(None).unwrap(), root);
     }
 
     #[test]

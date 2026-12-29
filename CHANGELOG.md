@@ -14,6 +14,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `GET /v1/workspaces/{id}/repositories` lists and filters the repositories
   found there, and `workspace.repositories_changed` announces changes.
   Protocol compatibility advances to 9.11 (additive).
+- **Chats across repositories**: a session created in the workspace
+  directory starts with no repository and attaches them on demand, each as
+  its own git worktree under the session root on the chat's branch. Agents
+  get `list_repositories` and `attach_repository`; checkpoints, undo, redo,
+  fork, and deletion cover every attached repository; the session diff
+  groups files by repository; searches fan out across attached repositories;
+  and file edits are confined to them. `Session.repositories`,
+  `POST /v1/sessions/{id}/repositories`, and `session.repository_attached`
+  expose this to clients. Protocol compatibility advances to 9.12
+  (additive). Existing single-repository sessions are unchanged.
 
 ## [4.13.0] - 2026-09-21
 

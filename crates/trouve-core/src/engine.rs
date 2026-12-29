@@ -4,6 +4,7 @@
 //! reported exclusively through the event log. Worktree mutations are
 //! serialized per session (threads share the session worktree, ADR 0003).
 
+mod repositories;
 mod routing;
 
 use std::collections::{HashMap, HashSet};
@@ -559,7 +560,9 @@ async fn execute_artifact_cleanup_job(
             if let Err(error) = store.complete_claimed_artifact_cleanup_job(&claim) {
                 tracing::warn!(job_id = %job.id, %error, "failed to retire artifact cleanup job");
             }
-            if index_hooks && let Some(repository) = repository_for_gc {
+            if index_hooks
+                && let Some(repository) = repository_for_gc.filter(|path| !path.is_empty())
+            {
                 crate::tools::gc_index_store_in_background(PathBuf::from(repository));
             }
         }
@@ -2805,6 +2808,34 @@ struct GlobalDefaults {
     thinking_level: Option<String>,
     permission_mode: trouve_protocol::PermissionMode,
 }
+/// Worktree a repository-scoped operation targets when no repository is
+/// named: the session's only repository. A single-repository session's root
+/// is that worktree; a multi-repository session with exactly one repository
+/// attached resolves to its mount (ADR 0059).
+fn session_checkout_path(session: &Session) -> PathBuf {
+    match session.repositories.as_slice() {
+        [only] => PathBuf::from(&only.worktree_path),
+        _ => PathBuf::from(&session.worktree_path),
+    }
+}
+
+/// Comparison base matching [`session_checkout_path`].
+fn session_checkout_base_ref(session: &Session) -> String {
+    match session.repositories.as_slice() {
+        [only] => only.base_ref.clone(),
+        _ => session.base_ref.clone(),
+    }
+}
+
+/// One repository a session-wide diff is computed over.
+struct SessionDiffTarget {
+    /// Repository name in a multi-repository session; `None` when the
+    /// session worktree is the repository.
+    repository: Option<String>,
+    worktree: PathBuf,
+    base_ref: String,
+}
+
 struct WorkspaceListCacheEntry {
     item: WorkspaceListItem,
     refreshed_at: Instant,
@@ -3702,6 +3733,13 @@ pub struct Engine {
     /// listing that differs appends `workspace.repositories_changed` so other
     /// clients refetch (ADR 0059).
     workspace_repository_names: Mutex<HashMap<String, Vec<String>>>,
+    /// One lock per repository for git operations that change its shared
+    /// state on behalf of any session (ADR 0059).
+    repository_git_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    /// Attached repository names per multi-repository session, shared with
+    /// every live tool context of that session so a repository attached
+    /// mid-turn is immediately visible to later tool calls.
+    session_mount_names: Mutex<HashMap<String, Arc<std::sync::RwLock<Vec<String>>>>>,
     /// Deduplicate expired repository-identity probes per workspace. Entries
     /// are weak so closed or inactive workspaces do not grow this registry.
     workspace_list_refresh_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
@@ -4348,6 +4386,8 @@ impl Engine {
             config_dir,
             workspace_list_cache: Mutex::new(HashMap::new()),
             workspace_repository_names: Mutex::new(HashMap::new()),
+            repository_git_locks: Mutex::new(HashMap::new()),
+            session_mount_names: Mutex::new(HashMap::new()),
             workspace_list_refresh_locks: Mutex::new(HashMap::new()),
             workspace_registration_lifecycles: Mutex::new(HashMap::new()),
             model_catalog,
@@ -4468,7 +4508,7 @@ impl Engine {
             if let Err(error) = self
                 .executor
                 .reconcile_checkpoint_worktree_refs(
-                    Path::new(&session.worktree_path),
+                    &session_checkout_path(&session),
                     &session.id,
                     &live,
                 )
@@ -4598,30 +4638,39 @@ impl Engine {
     }
 
     fn schedule_artifact_cleanup(&self, job: ArtifactCleanupJob) {
+        self.schedule_artifact_cleanups(vec![job]);
+    }
+
+    /// Run durable cleanup jobs one after another, in order. A deleted
+    /// multi-repository session relies on this: its repository mounts are
+    /// cleaned before the session root that contains them.
+    fn schedule_artifact_cleanups(&self, jobs: Vec<ArtifactCleanupJob>) {
         let store = self.store.clone();
         let executor = self.executor.clone();
         let attachment_root = self.data_dir.join("attachments");
         let managed_worktree_root = self.data_dir.join("worktrees");
         let index_hooks = self.index_hooks;
         let cleanup = async move {
-            match store.claim_artifact_cleanup_job(&job.id) {
-                Ok(Some(job)) => {
-                    execute_artifact_cleanup_job(
-                        store,
-                        executor,
-                        attachment_root,
-                        managed_worktree_root,
-                        job,
-                        index_hooks,
-                    )
-                    .await;
+            for job in jobs {
+                match store.claim_artifact_cleanup_job(&job.id) {
+                    Ok(Some(job)) => {
+                        execute_artifact_cleanup_job(
+                            store.clone(),
+                            executor.clone(),
+                            attachment_root.clone(),
+                            managed_worktree_root.clone(),
+                            job,
+                            index_hooks,
+                        )
+                        .await;
+                    }
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(
+                        job_id = %job.id,
+                        %error,
+                        "failed to claim immediate artifact cleanup"
+                    ),
                 }
-                Ok(None) => {}
-                Err(error) => tracing::warn!(
-                    job_id = %job.id,
-                    %error,
-                    "failed to claim immediate artifact cleanup"
-                ),
             }
         };
         match tokio::runtime::Handle::try_current() {
@@ -6904,6 +6953,7 @@ impl Engine {
         let automation = &snapshot.automation;
         let session = self
             .create_session(trouve_protocol::CreateSessionRequest {
+                repositories: Vec::new(),
                 workspace_id: automation.workspace_id.clone(),
                 idempotency_key: None,
                 title: Some(format!(
@@ -9321,7 +9371,7 @@ impl Engine {
         &self,
         session: &trouve_protocol::Session,
     ) -> Result<(String, String, String), EngineError> {
-        self.github_repository_for_checkout(&PathBuf::from(&session.worktree_path))
+        self.github_repository_for_checkout(&session_checkout_path(session))
     }
 
     /// GitHub repository named by any checkout's origin remote.
@@ -9348,7 +9398,7 @@ impl Engine {
         &self,
         session: &trouve_protocol::Session,
     ) -> Result<crate::github::GitHub, EngineError> {
-        self.github_for_checkout(&PathBuf::from(&session.worktree_path))
+        self.github_for_checkout(&session_checkout_path(session))
     }
 
     /// Authenticated GitHub client for any checkout's origin repository.
@@ -9459,7 +9509,7 @@ impl Engine {
             return false;
         }
         let branch = session.branch.clone();
-        let worktree = PathBuf::from(&session.worktree_path);
+        let worktree = session_checkout_path(&session);
         tokio::task::spawn_blocking(move || {
             crate::git::checked_out_branch_descends_from(&worktree, &branch, &commit, &commit)
         })
@@ -9472,7 +9522,7 @@ impl Engine {
     /// the immutable pair even if another turn later advances the branch.
     async fn capture_session_pr_head(session: &Session) -> Option<(String, String)> {
         for attempt in 0..3 {
-            let worktree = PathBuf::from(&session.worktree_path);
+            let worktree = session_checkout_path(session);
             if let Some(evidence) =
                 tokio::task::spawn_blocking(move || crate::git::checked_out_branch_head(&worktree))
                     .await
@@ -9663,7 +9713,7 @@ impl Engine {
         let Some(head_sha) = fetched.info.head_sha.clone() else {
             return false;
         };
-        let worktree = PathBuf::from(&session.worktree_path);
+        let worktree = session_checkout_path(session);
         let branch = intent.branch.clone();
         let ancestor = intent.head_sha.clone();
         tokio::task::spawn_blocking(move || {
@@ -11138,8 +11188,8 @@ impl Engine {
             .executor
             .push_session_branch(&SessionRepositoryPush {
                 managed_root: self.data_dir.join("worktrees"),
-                worktree: PathBuf::from(&session.worktree_path),
-                base_ref: session.base_ref.clone(),
+                worktree: session_checkout_path(&session),
+                base_ref: session_checkout_base_ref(&session),
                 requested_base: req.base.clone(),
                 branch: session.branch.clone(),
                 cancel,
@@ -11200,17 +11250,28 @@ impl Engine {
             .ok_or_else(|| EngineError::NotFound(format!("session {session_id}")))?;
         let cancel = tokio_util::sync::CancellationToken::new();
         let _cancel_guard = cancel.clone().drop_guard();
-        let request = SessionRepositoryDiff {
-            managed_root: self.data_dir.join("worktrees"),
-            worktree: PathBuf::from(&session.worktree_path),
-            base_ref: session.base_ref,
-            path: None,
-            cancel,
-        };
-        self.executor
-            .session_diff(&request)
-            .await
-            .map_err(session_diff_executor_error)
+        // A multi-repository session has one diff per attached repository;
+        // they are returned one after another.
+        let mut combined = String::new();
+        for target in self.session_diff_targets(&session)? {
+            let request = SessionRepositoryDiff {
+                managed_root: self.data_dir.join("worktrees"),
+                worktree: target.worktree,
+                base_ref: target.base_ref,
+                path: None,
+                cancel: cancel.clone(),
+            };
+            let diff = self
+                .executor
+                .session_diff(&request)
+                .await
+                .map_err(session_diff_executor_error)?;
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str(&diff);
+        }
+        Ok(combined)
     }
 
     /// Return only bounded changed-path metadata. Patch text is loaded through
@@ -11227,33 +11288,61 @@ impl Engine {
             .ok_or_else(|| EngineError::NotFound(format!("session {session_id}")))?;
         let cancel = tokio_util::sync::CancellationToken::new();
         let _cancel_guard = cancel.clone().drop_guard();
-        let request = SessionRepositoryDiff {
-            managed_root: self.data_dir.join("worktrees"),
-            worktree: PathBuf::from(&session.worktree_path),
-            base_ref: session.base_ref,
-            path: None,
-            cancel,
-        };
-        let stats = self
-            .executor
-            .session_diff_summary(&request)
-            .await
-            .map_err(session_diff_executor_error)?;
-        let additions = stats.iter().map(|file| file.additions).sum();
-        let deletions = stats.iter().map(|file| file.deletions).sum();
+        let mut files = Vec::new();
+        for target in self.session_diff_targets(&session)? {
+            let request = SessionRepositoryDiff {
+                managed_root: self.data_dir.join("worktrees"),
+                worktree: target.worktree,
+                base_ref: target.base_ref,
+                path: None,
+                cancel: cancel.clone(),
+            };
+            let stats = self
+                .executor
+                .session_diff_summary(&request)
+                .await
+                .map_err(session_diff_executor_error)?;
+            files.extend(stats.into_iter().map(|file| SessionDiffFileSummary {
+                path: match &target.repository {
+                    Some(repository) => format!("{repository}/{}", file.path),
+                    None => file.path,
+                },
+                additions: file.additions,
+                deletions: file.deletions,
+                binary: file.binary,
+                repository: target.repository.clone(),
+            }));
+        }
         Ok(SessionDiffSummary {
-            additions,
-            deletions,
-            files: stats
-                .into_iter()
-                .map(|file| SessionDiffFileSummary {
-                    path: file.path,
-                    additions: file.additions,
-                    deletions: file.deletions,
-                    binary: file.binary,
-                })
-                .collect(),
+            additions: files.iter().map(|file| file.additions).sum(),
+            deletions: files.iter().map(|file| file.deletions).sum(),
+            files,
         })
+    }
+
+    /// Repositories a session-wide diff covers: the session worktree itself,
+    /// or every repository mounted below a multi-repository session root.
+    fn session_diff_targets(
+        &self,
+        session: &Session,
+    ) -> Result<Vec<SessionDiffTarget>, EngineError> {
+        if !self.session_is_multi_repository(session)? {
+            return Ok(vec![SessionDiffTarget {
+                repository: None,
+                worktree: PathBuf::from(&session.worktree_path),
+                base_ref: session.base_ref.clone(),
+            }]);
+        }
+        Ok(self
+            .store
+            .session_mounts(&session.id)?
+            .into_iter()
+            .map(|mount| SessionDiffTarget {
+                repository: Some(mount.mount_path),
+                worktree: PathBuf::from(mount.worktree_path),
+                base_ref: mount.base_ref,
+            })
+            .collect())
     }
 
     /// Return a bounded unified patch for one worktree-relative changed path.
@@ -11288,11 +11377,29 @@ impl Engine {
         let selected_path = path.to_string();
         let cancel = tokio_util::sync::CancellationToken::new();
         let _cancel_guard = cancel.clone().drop_guard();
+        // In a multi-repository session the path names its repository first.
+        let (worktree, base_ref, repository_path) = if self.session_is_multi_repository(&session)? {
+            let (repository, rest) = path.split_once('/').ok_or_else(|| {
+                EngineError::BadRequest("diff path must start with an attached repository".into())
+            })?;
+            let mount = self.session_mount(&session, Some(repository))?;
+            (
+                PathBuf::from(mount.worktree_path),
+                mount.base_ref,
+                rest.to_string(),
+            )
+        } else {
+            (
+                PathBuf::from(&session.worktree_path),
+                session.base_ref.clone(),
+                selected_path.clone(),
+            )
+        };
         let request = SessionRepositoryDiff {
             managed_root: self.data_dir.join("worktrees"),
-            worktree: PathBuf::from(&session.worktree_path),
-            base_ref: session.base_ref,
-            path: Some(selected_path.clone()),
+            worktree,
+            base_ref,
+            path: Some(repository_path),
             cancel,
         };
         match self.executor.session_diff(&request).await {
@@ -12649,12 +12756,26 @@ impl Engine {
     fn session_create_request_fingerprint(
         req: &CreateSessionRequest,
     ) -> Result<String, EngineError> {
+        // Requests without pre-attached repositories keep the fingerprint
+        // shape persisted before ADR 0059, so retries across an upgrade still
+        // match their original request.
+        if req.repositories.is_empty() {
+            return serde_json::to_string(&(
+                &req.workspace_id,
+                &req.title,
+                &req.base_ref,
+                &req.checkout_ref,
+                req.fetch_latest,
+            ))
+            .map_err(|error| EngineError::Internal(error.into()));
+        }
         serde_json::to_string(&(
             &req.workspace_id,
             &req.title,
             &req.base_ref,
             &req.checkout_ref,
             req.fetch_latest,
+            &req.repositories,
         ))
         .map_err(|error| EngineError::Internal(error.into()))
     }
@@ -12668,11 +12789,6 @@ impl Engine {
             .store
             .workspace(workspace_id)?
             .ok_or_else(|| EngineError::NotFound(format!("workspace {workspace_id}")))?;
-        if self.store.workspace_kind(workspace_id)? == Some(WorkspaceKind::Directory) {
-            return Err(EngineError::BadRequest(
-                "sessions in the workspace directory are not available yet".into(),
-            ));
-        }
         if !adopt_registration {
             return self
                 .store
@@ -12828,6 +12944,22 @@ impl Engine {
         }
         let ws =
             self.workspace_for_session_creation(&req.workspace_id, adopt_workspace_registration)?;
+        if self.store.workspace_kind(&ws.id)? == Some(WorkspaceKind::Directory) {
+            if review_job_id.is_some() {
+                return Err(EngineError::BadRequest(
+                    "review sessions require a single-repository workspace".into(),
+                ));
+            }
+            // The idempotency guard stays held for the whole creation.
+            let _create_guard = create_guard;
+            return self
+                .create_directory_session(
+                    ws,
+                    req,
+                    idempotency_key.map(|key| (key, request_fingerprint)),
+                )
+                .await;
+        }
         let repo = PathBuf::from(&ws.path);
         let title = req.title.unwrap_or_else(|| "New Session".into());
         let session_id = new_id("se");
@@ -12879,6 +13011,7 @@ impl Engine {
         let base_ref = creation.base_ref.clone();
 
         let session = Session {
+            repositories: Vec::new(),
             id: session_id.clone(),
             workspace_id: ws.id.clone(),
             title,
@@ -12901,6 +13034,7 @@ impl Engine {
             turn: 0,
             seq: 0,
             commit_hash: commit.clone(),
+            commits: Vec::new(),
         };
 
         let inserted = self.store.insert_session_with_lifecycle(
@@ -13153,6 +13287,12 @@ impl Engine {
         {
             return self.update_session(session_id, req);
         }
+        // A multi-repository session keeps its short branch name: the same
+        // name is checked out in every attached repository, and renaming it
+        // atomically across repositories is not supported (ADR 0059).
+        if self.session_is_multi_repository(&self.get_session(session_id)?)? {
+            return self.update_session(session_id, req);
+        }
 
         // Branch changes mutate the session worktree. Hold both the lifecycle
         // lease and the same exclusive execution lane used by agent tools so
@@ -13318,15 +13458,40 @@ impl Engine {
             // filesystem work. A database error must leave the session and
             // its worktree consistently intact.
             let attachment_paths = self.store.session_attachment_paths(id)?;
+            // A multi-repository session root is a plain directory: it has
+            // no repository of its own, and every mounted repository gets
+            // its own cleanup job (ADR 0059).
+            let multi_repository = self.session_is_multi_repository(&session)?;
+            let mount_cleanups = if multi_repository {
+                self.store
+                    .session_mounts(id)?
+                    .into_iter()
+                    .map(|mount| {
+                        ArtifactCleanupJob::deleted_session(
+                            id.to_string(),
+                            mount.worktree_path,
+                            mount.repository_path,
+                            Vec::new(),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let cleanup_job = ArtifactCleanupJob::deleted_session(
                 id.to_string(),
                 session.worktree_path.clone(),
-                ws.path.clone(),
+                if multi_repository {
+                    String::new()
+                } else {
+                    ws.path.clone()
+                },
                 attachment_paths,
             );
             self.store.delete_session_with_event(
                 id,
                 cleanup_job.clone(),
+                mount_cleanups.clone(),
                 Event::SessionDeleted {
                     session_id: id.to_string(),
                     workspace_id: session.workspace_id.clone(),
@@ -13339,10 +13504,13 @@ impl Engine {
                 self.revoke_bridge_tickets(&thread_id);
                 self.bridged_tool_owners.clear_root(&thread_id);
             }
-            // The cleanup job was committed with the tombstone. Scheduling is
-            // best effort here; startup retries any intent left behind by an
-            // aborted request or process crash.
-            self.schedule_artifact_cleanup(cleanup_job);
+            // The cleanup jobs were committed with the tombstone. Scheduling
+            // is best effort here; startup retries any intent left behind by
+            // an aborted request or process crash. Mounts go first: the root
+            // job waits until none is left below it.
+            let mut cleanups = mount_cleanups;
+            cleanups.push(cleanup_job);
+            self.schedule_artifact_cleanups(cleanups);
             Ok(())
         }
         .await
@@ -14026,19 +14194,61 @@ impl Engine {
             )));
         }
 
-        let session = self
-            .create_session(CreateSessionRequest {
+        let title = format!(
+            "{} (fork after turn {})",
+            source_session.title, checkpoint.turn
+        );
+        let session = if self.session_is_multi_repository(&source_session)? {
+            // Fork every repository the checkpoint captured at its commit.
+            let commits = self.store.checkpoint_commits(&checkpoint.id)?;
+            let mounts = self.store.session_mounts(&source_session.id)?;
+            let fork = self
+                .create_session(CreateSessionRequest {
+                    repositories: Vec::new(),
+                    workspace_id: source_session.workspace_id.clone(),
+                    idempotency_key: None,
+                    title: Some(title),
+                    base_ref: None,
+                    checkout_ref: None,
+                    fetch_latest: false,
+                })
+                .await?;
+            for (name, commit) in commits {
+                let Some(mount) = mounts.iter().find(|mount| mount.mount_path == name) else {
+                    continue;
+                };
+                if let Err(error) = self
+                    .attach_session_repository_at(
+                        &fork.id,
+                        &name,
+                        Some(mount.base_ref.clone()),
+                        Some(commit),
+                        false,
+                    )
+                    .await
+                {
+                    if let Err(cleanup_error) = self.delete_session(&fork.id).await {
+                        tracing::warn!(
+                            session_id = %fork.id,
+                            "failed to clean up checkpoint fork after attaching {name} failed: {cleanup_error}"
+                        );
+                    }
+                    return Err(error);
+                }
+            }
+            self.get_session(&fork.id)?
+        } else {
+            self.create_session(CreateSessionRequest {
+                repositories: Vec::new(),
                 workspace_id: source_session.workspace_id,
                 idempotency_key: None,
-                title: Some(format!(
-                    "{} (fork after turn {})",
-                    source_session.title, checkpoint.turn
-                )),
+                title: Some(title),
                 base_ref: Some(source_session.base_ref),
                 checkout_ref: Some(checkpoint.commit_hash),
                 fetch_latest: false,
             })
-            .await?;
+            .await?
+        };
         let thread = match self.create_thread(CreateThreadRequest {
             session_id: session.id.clone(),
             title: Some(session.title.clone()),
@@ -14116,12 +14326,43 @@ impl Engine {
         latest: i64,
         direction: RestoreDirection,
     ) -> Result<(), EngineError> {
-        let wt = PathBuf::from(&session.worktree_path);
-        let commit = checkpoint.commit_hash.clone();
-        tokio::task::spawn_blocking(move || git::restore(&wt, &commit))
-            .await
-            .map_err(|e| EngineError::Internal(anyhow!(e)))?
-            .map_err(EngineError::Internal)?;
+        // Restore every mount to its commit in this checkpoint. A mount
+        // attached after the checkpoint was taken returns to its attach
+        // baseline (ADR 0059).
+        let recorded = self
+            .store
+            .checkpoint_commits(&checkpoint.id)?
+            .into_iter()
+            .collect::<HashMap<_, _>>();
+        let mut targets: Vec<(PathBuf, String)> = Vec::new();
+        for mount in self.store.session_mounts(&session.id)? {
+            let commit = match recorded.get(&mount.mount_path) {
+                Some(commit) => commit.clone(),
+                None if mount.is_session_root() && !checkpoint.commit_hash.is_empty() => {
+                    checkpoint.commit_hash.clone()
+                }
+                None => self
+                    .store
+                    .mount_baseline_commit(&session.id, &mount.mount_path)?
+                    .ok_or_else(|| {
+                        EngineError::Internal(anyhow!(
+                            "repository {} of session {} has no attach baseline",
+                            mount.mount_path,
+                            session.id
+                        ))
+                    })?,
+            };
+            targets.push((PathBuf::from(&mount.worktree_path), commit));
+        }
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            for (worktree, commit) in &targets {
+                git::restore(worktree, commit)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| EngineError::Internal(anyhow!(e)))?
+        .map_err(EngineError::Internal)?;
         self.store.set_undo_pos(
             &session.id,
             if checkpoint.seq == latest {
@@ -15936,6 +16177,7 @@ impl Engine {
             config_dir: self.config_dir.clone(),
             workspace_root: Some(PathBuf::from(&ws.path)),
             edit_strategy: edit_strategy_for_model(&thread.model),
+            repository_mounts: self.tool_repository_mounts(&session)?,
         };
 
         let all_modes = self.resolve_personas(Some(Path::new(&ws.path)))?;
@@ -16067,6 +16309,9 @@ impl Engine {
         if tools_enabled && personas::tool_allowed(&mode, "search_transcript") {
             specs.push(search_transcript_spec());
         }
+        if tools_enabled {
+            specs.extend(self.repository_tool_specs(&session, &mode)?);
+        }
         // Recursive spawn tools remain bounded by the durable tree depth and
         // also respect the mode policy, so restrictive/read-only personas that
         // do not list them cannot create child agents.
@@ -16084,6 +16329,10 @@ impl Engine {
 
         let mut system =
             context::system_prompt(&mode, self.config_dir.as_deref(), Path::new(&ws.path));
+        if let Some(section) = self.repository_prompt_section(&session, false)? {
+            system.push_str("\n\n");
+            system.push_str(&section);
+        }
         if background {
             // Context assembly intentionally layers trusted workspace
             // instructions after the persona. Repeat the immutable review
@@ -16758,7 +17007,7 @@ impl Engine {
         thread_id: &str,
         bridge_tools: bool,
     ) -> Result<Vec<ToolSpec>, EngineError> {
-        let (_, _, mode, ctx) = self.bridged_context(thread_id)?;
+        let (session, _, mode, ctx) = self.bridged_context(thread_id)?;
         let discovered = if bridge_tools {
             self.executor.specs(&ctx).await
         } else {
@@ -16783,6 +17032,7 @@ impl Engine {
         if personas::tool_allowed(&mode, "search_transcript") {
             specs.push(search_transcript_spec());
         }
+        specs.extend(self.repository_tool_specs(&session, &mode)?);
         // Recursive spawn tools use the same mode and depth policy as native
         // provider turns.
         if self.thread_can_spawn_subagents(thread_id)? {
@@ -17338,6 +17588,7 @@ impl Engine {
             config_dir: self.config_dir.clone(),
             workspace_root: Some(PathBuf::from(&ws.path)),
             edit_strategy: edit_strategy_for_model(&thread.model),
+            repository_mounts: self.tool_repository_mounts(&session)?,
         };
         Ok((session, thread, mode, ctx))
     }
@@ -18280,6 +18531,12 @@ impl Engine {
         // (MCP instructions alone are too weak a signal). Automated review
         // instead keeps its evidence-first instruction floor.
         let mut instructions = mode.system_prompt.trim().to_string();
+        if let Some(section) = self.repository_prompt_section(session, true)? {
+            if !instructions.is_empty() {
+                instructions.push_str("\n\n");
+            }
+            instructions.push_str(&section);
+        }
         append_vendor_rendering_guidance(&mut instructions, automated_review);
         append_vendor_search_guidance(&mut instructions, mcp_bridge.is_some(), automated_review);
         let full_tool_bridge = mcp_bridge
@@ -19888,6 +20145,8 @@ impl Engine {
                 | "spawn_session"
                 | "spawn_output"
                 | "search_transcript"
+                | "list_repositories"
+                | "attach_repository"
         );
         if engine_served && !personas::tool_allowed(mode, &call.name) {
             return Ok((
@@ -19926,7 +20185,12 @@ impl Engine {
         // tool results, never turn failures.
         if matches!(
             call.name.as_str(),
-            "spawn_thread" | "spawn_session" | "spawn_output" | "search_transcript"
+            "spawn_thread"
+                | "spawn_session"
+                | "spawn_output"
+                | "search_transcript"
+                | "list_repositories"
+                | "attach_repository"
         ) {
             self.store
                 .append_events_async(
@@ -19948,6 +20212,12 @@ impl Engine {
             let execution_started = std::time::Instant::now();
             let outcome = if call.name == "search_transcript" {
                 self.handle_search_transcript(session, thread, &call.arguments)
+            } else if matches!(
+                call.name.as_str(),
+                "list_repositories" | "attach_repository"
+            ) {
+                self.handle_repository_tool(session, &call.name, &call.arguments)
+                    .await
             } else {
                 self.handle_spawn_tool(session, thread, mode, &call.name, &call.arguments, cancel)
                     .await
@@ -20548,6 +20818,7 @@ impl Engine {
             };
             let child_session = self
                 .create_session(CreateSessionRequest {
+                    repositories: Vec::new(),
                     workspace_id: session.workspace_id.clone(),
                     idempotency_key: None,
                     title: Some(title),
@@ -21158,12 +21429,25 @@ impl Engine {
             _ = cancel.cancelled() => return Ok(None),
             guard = self.tool_mutation_permit(&session.id) => guard,
         };
-        let worktree = PathBuf::from(&session.worktree_path);
+        // A checkpoint is a set of per-mount commits (ADR 0059). Only dirty
+        // mounts get a new snapshot; clean ones carry their previous commit
+        // forward so every checkpoint describes all attached repositories.
+        let mounts = self.store.session_mounts(&session.id)?;
+        let single_root = mounts.len() == 1 && mounts[0].is_session_root();
         let dirty = {
-            let wt = worktree.clone();
-            tokio::task::spawn_blocking(move || git::has_changes(&wt)).await??
+            let worktrees = mounts
+                .iter()
+                .map(|mount| PathBuf::from(&mount.worktree_path))
+                .collect::<Vec<_>>();
+            tokio::task::spawn_blocking(move || -> Result<Vec<bool>> {
+                worktrees
+                    .iter()
+                    .map(|worktree| git::has_changes(worktree))
+                    .collect()
+            })
+            .await??
         };
-        if !dirty {
+        if !dirty.iter().any(|dirty| *dirty) {
             return Ok(None);
         }
         let seq = match retry_checkpoint_sqlite(
@@ -21188,13 +21472,48 @@ impl Engine {
             }
             Err(error) => return Err(error),
         };
+        let previous = if single_root {
+            HashMap::new()
+        } else {
+            self.store
+                .current_checkpoint_commits(&session.id)?
+                .into_iter()
+                .collect::<HashMap<_, _>>()
+        };
         let message = format!("trouve: turn {turn} of {}", thread.id);
         let checkpoint_id = new_id("cp");
-        let commit = self
-            .executor
-            .checkpoint_worktree(&worktree, &session.id, &checkpoint_id, &message)
-            .await
-            .map_err(anyhow::Error::msg)?;
+        // Snapshots taken by this attempt, for rollback if it cannot be
+        // recorded.
+        let mut created: Vec<(PathBuf, String)> = Vec::new();
+        let mut commits: Vec<(String, String)> = Vec::new();
+        for (mount, dirty) in mounts.iter().zip(&dirty) {
+            if *dirty {
+                let worktree = PathBuf::from(&mount.worktree_path);
+                match self
+                    .executor
+                    .checkpoint_worktree(&worktree, &session.id, &checkpoint_id, &message)
+                    .await
+                {
+                    Ok(commit) => {
+                        commits.push((mount.mount_path.clone(), commit.clone()));
+                        created.push((worktree, commit));
+                    }
+                    Err(error) => {
+                        self.rollback_checkpoint_snapshots(&session.id, &checkpoint_id, &created)
+                            .await
+                            .map_err(anyhow::Error::msg)?;
+                        return Err(anyhow::Error::msg(error));
+                    }
+                }
+            } else if let Some(commit) = previous.get(&mount.mount_path) {
+                commits.push((mount.mount_path.clone(), commit.clone()));
+            }
+        }
+        let commit = if single_root {
+            commits[0].1.clone()
+        } else {
+            String::new()
+        };
         let row = CheckpointRow {
             id: checkpoint_id.clone(),
             session_id: session.id.clone(),
@@ -21202,6 +21521,7 @@ impl Engine {
             turn,
             seq,
             commit_hash: commit.clone(),
+            commits: if single_root { Vec::new() } else { commits },
         };
         let checkpoint_event = Event::CheckpointCreated {
             checkpoint_id: checkpoint_id.clone(),
@@ -21225,25 +21545,13 @@ impl Engine {
         {
             Ok(Some(_)) => {}
             Ok(None) => {
-                self.executor
-                    .rollback_checkpoint_worktree_ref(
-                        &worktree,
-                        &session.id,
-                        &checkpoint_id,
-                        &row.commit_hash,
-                    )
+                self.rollback_checkpoint_snapshots(&session.id, &checkpoint_id, &created)
                     .await
                     .map_err(anyhow::Error::msg)?;
                 return Ok(None);
             }
             Err(error) if is_transient_sqlite_contention(&error) => {
-                self.executor
-                    .rollback_checkpoint_worktree_ref(
-                        &worktree,
-                        &session.id,
-                        &checkpoint_id,
-                        &row.commit_hash,
-                    )
+                self.rollback_checkpoint_snapshots(&session.id, &checkpoint_id, &created)
                     .await
                     .map_err(anyhow::Error::msg)?;
                 tracing::warn!(
@@ -21257,13 +21565,7 @@ impl Engine {
             }
             Err(error) => {
                 if let Err(rollback) = self
-                    .executor
-                    .rollback_checkpoint_worktree_ref(
-                        &worktree,
-                        &session.id,
-                        &checkpoint_id,
-                        &row.commit_hash,
-                    )
+                    .rollback_checkpoint_snapshots(&session.id, &checkpoint_id, &created)
                     .await
                 {
                     return Err(error.context(format!(
@@ -21274,18 +21576,49 @@ impl Engine {
             }
         }
         let live_checkpoint_ids = self.store.checkpoint_ids(&session.id)?;
-        if let Err(error) = self
-            .executor
-            .reconcile_checkpoint_worktree_refs(&worktree, &session.id, &live_checkpoint_ids)
-            .await
-        {
-            tracing::warn!(
-                session_id = %session.id,
-                %error,
-                "failed to reconcile checkpoint refs after persistence"
-            );
+        for mount in &mounts {
+            if let Err(error) = self
+                .executor
+                .reconcile_checkpoint_worktree_refs(
+                    Path::new(&mount.worktree_path),
+                    &session.id,
+                    &live_checkpoint_ids,
+                )
+                .await
+            {
+                tracing::warn!(
+                    session_id = %session.id,
+                    %error,
+                    "failed to reconcile checkpoint refs after persistence"
+                );
+            }
         }
         Ok(Some(checkpoint_id))
+    }
+
+    /// Drop the Git anchors of snapshots taken by a checkpoint attempt that
+    /// could not be recorded. Every snapshot is attempted; the first failure
+    /// is reported.
+    async fn rollback_checkpoint_snapshots(
+        &self,
+        session_id: &str,
+        checkpoint_id: &str,
+        created: &[(PathBuf, String)],
+    ) -> Result<(), String> {
+        let mut first_error = None;
+        for (worktree, commit) in created {
+            if let Err(error) = self
+                .executor
+                .rollback_checkpoint_worktree_ref(worktree, session_id, checkpoint_id, commit)
+                .await
+            {
+                first_error.get_or_insert(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
@@ -24014,6 +24347,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_persona_options".into(),
             workspace_id: workspace.id.clone(),
             title: "Persona options".into(),
@@ -25050,6 +25384,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_minimal_bridge".into(),
             workspace_id: workspace.id,
             title: "Minimal bridge".into(),
@@ -26028,6 +26363,264 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn directory_sessions_attach_checkpoint_restore_fork_and_delete_repositories() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        init_engine_test_repo(&directory.join("alpha"));
+        init_engine_test_repo(&directory.join("beta"));
+        let data_dir = temp.path().join("data");
+        let store = Store::open_in_memory().unwrap();
+        let config = Config {
+            local_enabled: Some(false),
+            ..Default::default()
+        };
+        let engine =
+            Arc::new(Engine::new(store.clone(), data_dir.clone(), &config).with_config_dir(None));
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+
+        // A chat starts in the workspace directory with one repository
+        // pre-attached; its root is a plain directory, not a worktree.
+        let session = engine
+            .create_session(CreateSessionRequest {
+                repositories: vec!["alpha".into()],
+                workspace_id: workspace.id.clone(),
+                idempotency_key: None,
+                title: Some("Cross repository".into()),
+                base_ref: None,
+                checkout_ref: None,
+                fetch_latest: false,
+            })
+            .await
+            .unwrap();
+        let root = PathBuf::from(&session.worktree_path);
+        assert_eq!(session.repositories.len(), 1);
+        assert_eq!(session.repositories[0].name, "alpha");
+        assert!(root.join("alpha").join(".git").exists());
+        assert!(!root.join(".git").exists());
+
+        let attach = |name: &str| trouve_protocol::AttachRepositoryRequest {
+            name: name.into(),
+            base_ref: None,
+            fetch_latest: false,
+        };
+        let beta = engine
+            .attach_session_repository(&session.id, attach("beta"))
+            .await
+            .unwrap();
+        assert_eq!(
+            beta.branch, session.branch,
+            "one branch name in every repository"
+        );
+        assert_eq!(beta.base_ref, "main");
+        assert!(
+            git::list_branches(&directory.join("beta"))
+                .unwrap()
+                .contains(&session.branch)
+        );
+        // Attaching again returns the existing mount; unknown and escaping
+        // names are refused.
+        let again = engine
+            .attach_session_repository(&session.id, attach("beta"))
+            .await
+            .unwrap();
+        assert_eq!(again, beta);
+        for name in ["gamma", "../alpha", ""] {
+            assert!(
+                matches!(
+                    engine
+                        .attach_session_repository(&session.id, attach(name))
+                        .await,
+                    Err(EngineError::NotFound(_))
+                ),
+                "{name:?}"
+            );
+        }
+        assert_eq!(
+            engine.get_session(&session.id).unwrap().repositories.len(),
+            2
+        );
+
+        let thread = engine
+            .create_thread(CreateThreadRequest {
+                session_id: session.id.clone(),
+                title: None,
+                mode: Some("code".into()),
+                model: Some("codex/gpt-5.6-sol".into()),
+                model_options: serde_json::Map::new(),
+                permission_mode: Some(trouve_protocol::PermissionMode::Yolo),
+            })
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let commits = |checkpoint: &str| {
+            store
+                .checkpoint_commits(checkpoint)
+                .unwrap()
+                .into_iter()
+                .collect::<HashMap<_, _>>()
+        };
+
+        // Nothing changed: no checkpoint.
+        assert!(
+            engine
+                .maybe_checkpoint(&session, &thread, 1, &cancel)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(root.join("alpha").join("a.txt"), "one").unwrap();
+        let first = engine
+            .maybe_checkpoint(&session, &thread, 1, &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::write(root.join("beta").join("b.txt"), "two").unwrap();
+        let second = engine
+            .maybe_checkpoint(&session, &thread, 2, &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        let (first_commits, second_commits) = (commits(&first), commits(&second));
+        // A clean mount carries its previous commit forward, so every
+        // checkpoint describes all attached repositories.
+        assert_eq!(first_commits.len(), 2);
+        assert_eq!(
+            Some(&first_commits["beta"]),
+            store
+                .mount_baseline_commit(&session.id, "beta")
+                .unwrap()
+                .as_ref()
+        );
+        assert_ne!(first_commits["beta"], second_commits["beta"]);
+        assert_eq!(second_commits.len(), 2);
+
+        // The session diff covers every repository, with paths that name
+        // their repository; one file's patch is addressed the same way.
+        let summary = engine.session_diff_summary(&session.id).await.unwrap();
+        let mut changed = summary
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.repository.as_deref()))
+            .collect::<Vec<_>>();
+        changed.sort();
+        assert_eq!(
+            changed,
+            [("alpha/a.txt", Some("alpha")), ("beta/b.txt", Some("beta"))]
+        );
+        let patch = engine
+            .session_file_diff(&session.id, "beta/b.txt")
+            .await
+            .unwrap();
+        assert_eq!(patch.path, "beta/b.txt");
+        assert!(patch.diff.contains("+two"), "{}", patch.diff);
+        assert!(
+            engine
+                .session_file_diff(&session.id, "gamma/b.txt")
+                .await
+                .is_err()
+        );
+
+        // Tool contexts know the attached repositories, and the prompt
+        // explains the layout and carries each repository's instructions.
+        let live = engine.get_session(&session.id).unwrap();
+        let mounts = engine.tool_repository_mounts(&live).unwrap().unwrap();
+        assert_eq!(*mounts.read().unwrap(), ["alpha", "beta"]);
+        std::fs::write(root.join("beta").join("AGENTS.md"), "BETA RULES").unwrap();
+        let section = engine
+            .repository_prompt_section(&live, false)
+            .unwrap()
+            .unwrap();
+        assert!(section.contains("Attached repositories: `alpha`, `beta`"));
+        assert!(section.contains("attach_repository"));
+        assert!(section.contains("BETA RULES"));
+        std::fs::remove_file(root.join("beta").join("AGENTS.md")).unwrap();
+        let mode = personas::builtin_personas().remove(0);
+        let tools = engine
+            .repository_tool_specs(&live, &mode)
+            .unwrap()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect::<Vec<_>>();
+        assert_eq!(tools, ["list_repositories", "attach_repository"]);
+        let listed = engine
+            .handle_repository_tool(&live, "list_repositories", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(listed["repositories"][0]["name"], "alpha");
+        assert_eq!(listed["repositories"][0]["attached"], true);
+
+        // Restoring moves every repository together.
+        engine.restore_checkpoint_by_id(&first).await.unwrap();
+        assert!(root.join("alpha").join("a.txt").exists());
+        assert!(!root.join("beta").join("b.txt").exists());
+        // The session-start checkpoint predates both attachments, so each
+        // repository returns to its attach baseline.
+        let start = store.checkpoint_at(&session.id, 0).unwrap().unwrap();
+        engine.restore_checkpoint_by_id(&start.id).await.unwrap();
+        assert!(!root.join("alpha").join("a.txt").exists());
+        assert!(root.join("alpha").join("README.md").exists());
+        engine.restore_checkpoint_by_id(&second).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("alpha").join("a.txt")).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("beta").join("b.txt")).unwrap(),
+            "two"
+        );
+
+        // A fork carries every repository at its checkpoint commit.
+        let fork = engine.fork_checkpoint(&second).await.unwrap();
+        let fork_root = PathBuf::from(&fork.session.worktree_path);
+        assert_eq!(fork.session.repositories.len(), 2);
+        assert_ne!(fork.session.branch, session.branch);
+        assert_eq!(
+            std::fs::read_to_string(fork_root.join("alpha").join("a.txt")).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fork_root.join("beta").join("b.txt")).unwrap(),
+            "two"
+        );
+
+        // The user's checkouts are never touched.
+        assert!(!directory.join("alpha").join("a.txt").exists());
+        assert!(!directory.join("beta").join("b.txt").exists());
+
+        // Deleting removes every worktree and then the session root; the
+        // branches survive in their repositories.
+        engine.delete_session(&session.id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while root.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("deleted multi-repository session root was not removed");
+        for name in ["alpha", "beta"] {
+            let repository = directory.join(name);
+            let mut command = std::process::Command::new("git");
+            command
+                .arg("-C")
+                .arg(&repository)
+                .args(["worktree", "list", "--porcelain"]);
+            let listed =
+                String::from_utf8(trouve_process::output(&mut command).unwrap().stdout).unwrap();
+            assert!(
+                !listed.contains(&session.id),
+                "{name} still registers the deleted session worktree: {listed}"
+            );
+            assert!(
+                git::list_branches(&repository)
+                    .unwrap()
+                    .contains(&session.branch)
+            );
+        }
+        assert!(fork_root.join("alpha").exists(), "the fork is independent");
+    }
+
+    #[tokio::test]
     async fn failed_session_creation_rolls_back_worktree_branch_and_database_rows() {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
@@ -26047,6 +26640,7 @@ mod tests {
 
         let error = engine
             .create_session(CreateSessionRequest {
+                repositories: Vec::new(),
                 workspace_id: workspace.id.clone(),
                 idempotency_key: None,
                 title: Some("Must roll back".into()),
@@ -26101,6 +26695,7 @@ mod tests {
 
     fn session_probe_request(workspace: &Workspace) -> CreateSessionRequest {
         CreateSessionRequest {
+            repositories: Vec::new(),
             workspace_id: workspace.id.clone(),
             idempotency_key: None,
             title: Some("Executor boundary".into()),
@@ -26184,6 +26779,7 @@ mod tests {
             .register_workspace(repository.to_str().unwrap(), None)
             .unwrap();
         let request = CreateSessionRequest {
+            repositories: Vec::new(),
             workspace_id: workspace.id.clone(),
             idempotency_key: Some("closed-workspace-replay".into()),
             title: Some("closed workspace replay".into()),
@@ -26455,6 +27051,7 @@ mod tests {
             path: temp.path().to_string_lossy().into_owned(),
         };
         let session = Session {
+            repositories: Vec::new(),
             id: "se_spawn_cancel".into(),
             workspace_id: workspace.id.clone(),
             title: "spawn cancel".into(),
@@ -26537,6 +27134,7 @@ mod tests {
             path: temp.path().to_string_lossy().into_owned(),
         };
         let session = Session {
+            repositories: Vec::new(),
             id: "se_cancel_cascade".into(),
             workspace_id: workspace.id.clone(),
             title: "cancel cascade".into(),
@@ -26639,6 +27237,7 @@ mod tests {
             path: temp.path().to_string_lossy().into_owned(),
         };
         let session = Session {
+            repositories: Vec::new(),
             id: format!("se_await_{tag}"),
             workspace_id: workspace.id.clone(),
             title: "await subagents".into(),
@@ -27164,6 +27763,7 @@ mod tests {
             path: temp.path().to_string_lossy().into_owned(),
         };
         let session = Session {
+            repositories: Vec::new(),
             id: "se_attachment_cleanup".into(),
             workspace_id: workspace.id.clone(),
             title: "attachments".into(),
@@ -27332,6 +27932,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_flaky_title".into(),
             workspace_id: workspace.id,
             title: "New Session".into(),
@@ -27421,6 +28022,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_routed_title".into(),
             workspace_id: workspace.id,
             title: "New Session".into(),
@@ -27481,6 +28083,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_title".into(),
             workspace_id: workspace.id,
             title: "New Session".into(),
@@ -27664,6 +28267,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_fast_accept".into(),
             workspace_id: workspace.id.clone(),
             title: "Fast acceptance".into(),
@@ -27737,6 +28341,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_fast_queue".into(),
             workspace_id: workspace.id.clone(),
             title: "Fast queue".into(),
@@ -27815,6 +28420,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_cancel_question".into(),
             workspace_id: workspace.id.clone(),
             title: "Cancel question".into(),
@@ -27914,6 +28520,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_collaborator".into(),
             workspace_id: workspace.id.clone(),
             title: "Native collaborators".into(),
@@ -29131,6 +29738,7 @@ default_permission_mode = "ask"
     #[test]
     fn pr_verification_nominations_are_bounded_per_creator_call() {
         let session = Session {
+            repositories: Vec::new(),
             id: "se_bounded_prs".into(),
             workspace_id: "ws".into(),
             title: "Bounded PRs".into(),
@@ -29691,6 +30299,7 @@ default_permission_mode = "ask"
             })
             .unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_projection".into(),
             workspace_id: "ws_projection".into(),
             title: "Projection".into(),
@@ -31232,6 +31841,7 @@ default_permission_mode = "ask"
         let session = engine
             .create_review_session(
                 CreateSessionRequest {
+                    repositories: Vec::new(),
                     workspace_id: workspace.id.clone(),
                     idempotency_key: None,
                     title: Some("provisional review".into()),
@@ -31292,6 +31902,7 @@ default_permission_mode = "ask"
         let error = engine
             .create_review_session(
                 CreateSessionRequest {
+                    repositories: Vec::new(),
                     workspace_id: workspace.id,
                     idempotency_key: None,
                     title: Some("cancelled review session".into()),
@@ -31380,6 +31991,7 @@ default_permission_mode = "ask"
         let error = engine
             .create_review_session(
                 CreateSessionRequest {
+                    repositories: Vec::new(),
                     workspace_id: workspace.id,
                     idempotency_key: None,
                     title: Some("racing review cancellation".into()),
@@ -31519,6 +32131,7 @@ default_permission_mode = "ask"
             .unwrap();
         let session = engine
             .create_session(CreateSessionRequest {
+                repositories: Vec::new(),
                 workspace_id: workspace.id.clone(),
                 idempotency_key: None,
                 title: Some("independent work".into()),
@@ -31953,6 +32566,7 @@ default_permission_mode = "ask"
             .unwrap();
         let workspace_id = workspace.id.clone();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_terminal_archive".into(),
             workspace_id: workspace_id.clone(),
             title: "terminal archive".into(),
@@ -32161,6 +32775,7 @@ default_permission_mode = "ask"
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_todo".into(),
             workspace_id: workspace.id.clone(),
             title: "todo".into(),
@@ -33800,6 +34415,7 @@ default_permission_mode = "ask"
             &Config::default(),
         ));
         let session = Session {
+            repositories: Vec::new(),
             id: "se_no_tools_approval".into(),
             workspace_id: "ws_no_tools_approval".into(),
             title: "No-tools approval".into(),
@@ -33869,6 +34485,7 @@ default_permission_mode = "ask"
             &Config::default(),
         ));
         let session = Session {
+            repositories: Vec::new(),
             id: "se_vendor_lane".into(),
             workspace_id: "ws_vendor_lane".into(),
             title: "Vendor lane".into(),
@@ -33934,6 +34551,7 @@ default_permission_mode = "ask"
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_cancel_tool".into(),
             workspace_id: workspace.id.clone(),
             title: "Cancel tool".into(),
@@ -34110,6 +34728,7 @@ default_permission_mode = "ask"
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_parallel_tools".into(),
             workspace_id: workspace.id.clone(),
             title: "Parallel tools".into(),

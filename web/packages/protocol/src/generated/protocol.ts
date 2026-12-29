@@ -1331,6 +1331,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sessions/{id}/repositories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_session_repositories"];
+        put?: never;
+        post: operations["attach_session_repository"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sessions/{id}/terminal": {
         parameters: {
             query?: never;
@@ -1858,6 +1874,21 @@ export interface components {
          * @enum {string}
          */
         ApprovalDecision: "approve" | "always_approve" | "deny";
+        /** @description Attach a repository of the workspace directory to a session. */
+        AttachRepositoryRequest: {
+            /**
+             * @description Ref the session branch starts from in this repository (default: the
+             *     repository's checked-out HEAD).
+             */
+            base_ref?: string | null;
+            /**
+             * @description Fetch the base branch's upstream first and start from its latest
+             *     remote commit.
+             */
+            fetch_latest?: boolean;
+            /** @description Repository directory name in the workspace directory. */
+            name: string;
+        };
         /**
          * @description A stored transcript attachment. Bytes are served at
          *     `GET /v1/attachments/{id}`.
@@ -2961,6 +2992,13 @@ export interface components {
              */
             idempotency_key?: string | null;
             /**
+             * @description Repositories of the workspace directory to attach before the first
+             *     turn. Only meaningful for a `directory` workspace, where a chat
+             *     otherwise starts with none attached; each is attached from its default
+             *     base with `fetch_latest` applied (ADR 0059).
+             */
+            repositories?: string[];
+            /**
              * @description Human-readable title. When title-derived branch naming is enabled,
              *     this is also used to derive the branch slug.
              */
@@ -3239,6 +3277,10 @@ export interface components {
             turn: number;
             /** @enum {string} */
             type: "checkpoint.created";
+        } | {
+            repository: components["schemas"]["SessionRepository"];
+            /** @enum {string} */
+            type: "session.repository_attached";
         } | {
             checkpoint_id: components["schemas"]["String"];
             direction: components["schemas"]["RestoreDirection"];
@@ -4656,6 +4698,10 @@ export interface components {
              *     worktree and history.
              */
             archived?: boolean;
+            /**
+             * @description Comparison base of a single-repository session. Empty when the
+             *     session's repositories each carry their own (see `repositories`).
+             */
             base_ref: string;
             /**
              * @description Branch dedicated to this session. New sessions start as
@@ -4666,9 +4712,18 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             id: components["schemas"]["String"];
+            /**
+             * @description Repository worktrees the session owns. A single-repository session
+             *     has exactly one, named `""`.
+             */
+            repositories?: components["schemas"]["SessionRepository"][];
             title: string;
             workspace_id: components["schemas"]["String"];
-            /** @description Absolute path of the session worktree. */
+            /**
+             * @description Absolute path of the session root: the session worktree for a
+             *     single-repository session, otherwise the directory holding one
+             *     worktree per attached repository.
+             */
             worktree_path: string;
         };
         /**
@@ -4688,7 +4743,16 @@ export interface components {
             binary: boolean;
             /** Format: int64 */
             deletions: number;
+            /**
+             * @description Session-root-relative path. In a session with repositories mounted
+             *     below its root this starts with the repository name.
+             */
             path: string;
+            /**
+             * @description Repository the file belongs to in a multi-repository session; absent
+             *     for a single-repository session (ADR 0059).
+             */
+            repository?: string | null;
         };
         /**
          * @description Lightweight changed-file manifest for a session. File patch content is
@@ -4735,6 +4799,21 @@ export interface components {
         SessionPrProjection: {
             prs: components["schemas"]["PrInfo"][];
             session_id: components["schemas"]["String"];
+        };
+        /** @description One repository worktree owned by a session (ADR 0059). */
+        SessionRepository: {
+            base_ref: string;
+            branch: string;
+            /**
+             * @description Repository name: its directory under both the workspace directory and
+             *     the session root. Empty for a single-repository session, whose root
+             *     is itself the worktree.
+             */
+            name: string;
+            /** @description The user's checkout the worktree is linked to. */
+            repository_path: string;
+            /** @description Absolute path of this repository's worktree in the session. */
+            worktree_path: string;
         };
         /**
          * @description Atomic session-summary snapshot plus the server-scope cursor after which a
@@ -8506,6 +8585,84 @@ export interface operations {
                 content?: never;
             };
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_session_repositories: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionRepository"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    attach_session_repository: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AttachRepositoryRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionRepository"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

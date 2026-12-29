@@ -28,11 +28,11 @@ use tokio_stream::wrappers::ReceiverStream;
 use trouve_core::Engine;
 use trouve_core::engine::EngineError;
 use trouve_protocol::{
-    AddLocalModelRequest, AgentPersona, Automation, BranchList, CliInfo, CliInstallStatus, CliList,
-    CodeReviewDashboard, CodeReviewJob, CodeReviewJobDetail, CodeReviewJobList,
-    CodeReviewRepository, CodeReviewSettings, CodeReviewStats, CodeReviewStatsRange,
-    CodeReviewTask, CompleteLoginRequest, ConfigureGithubAppRequest, CreatePrRequest,
-    CreateSessionRequest, CreateThreadRequest, DirEntry,
+    AddLocalModelRequest, AgentPersona, AttachRepositoryRequest, Automation, BranchList, CliInfo,
+    CliInstallStatus, CliList, CodeReviewDashboard, CodeReviewJob, CodeReviewJobDetail,
+    CodeReviewJobList, CodeReviewRepository, CodeReviewSettings, CodeReviewStats,
+    CodeReviewStatsRange, CodeReviewTask, CompleteLoginRequest, ConfigureGithubAppRequest,
+    CreatePrRequest, CreateSessionRequest, CreateThreadRequest, DirEntry,
     ERROR_CODE_GITHUB_REAUTHENTICATION_REQUIRED, ERROR_CODE_SESSION_DIFF_TOO_LARGE,
     EVENT_CURSOR_HEADER, ErrorBody, FileContent, ForkCheckpointResponse, GenerateTitleRequest,
     GeneratedTitle, GithubAppStatus, GithubIntegration, GithubPrList, KnownProvider,
@@ -43,16 +43,16 @@ use trouve_protocol::{
     RequestCodeReviewRequest, ResolveApprovalRequest, ResolveQuestionRequest, ReviewerProfile,
     RoutedModelInfo, Scope, SendMessageRequest, ServerInfo, ServerProjection, Session, SessionDiff,
     SessionDiffFileSummary, SessionDiffSummary, SessionFileDiff, SessionNamingSettings,
-    SessionSummariesSnapshot, SetAutomationEnabledRequest, SetCodeReviewSettingsRequest,
-    SetDefaultModelRequest, SetDefaultPermissionModeRequest, SetGlobalDefaultsRequest,
-    SetLocalEnabledRequest, SetMcpServerEnabledRequest, SetProviderOrderRequest,
-    SetSessionNamingSettingsRequest, SteerAccepted, SteerTurnRequest, SubscriptionHealth,
-    TerminalInfo, TerminalInputRequest, TerminalReplayStart, TerminalResizeRequest, Thread,
-    ThreadStatus, ThreadToolDetails, ThreadViewQuery, ThreadViewSnapshot, TurnAccepted,
-    UpdateCodeReviewRepositoryRequest, UpdateQueuedPromptRequest, UpdateSessionRequest,
-    UpdateThreadRequest, UpsertAutomationRequest, UpsertMcpServerRequest, UpsertPersonaRequest,
-    UpsertProviderRequest, UsageSummary, WorkspaceKind, WorkspaceListItem, WorkspaceRepository,
-    WorkspaceRepositoryList,
+    SessionRepository, SessionSummariesSnapshot, SetAutomationEnabledRequest,
+    SetCodeReviewSettingsRequest, SetDefaultModelRequest, SetDefaultPermissionModeRequest,
+    SetGlobalDefaultsRequest, SetLocalEnabledRequest, SetMcpServerEnabledRequest,
+    SetProviderOrderRequest, SetSessionNamingSettingsRequest, SteerAccepted, SteerTurnRequest,
+    SubscriptionHealth, TerminalInfo, TerminalInputRequest, TerminalReplayStart,
+    TerminalResizeRequest, Thread, ThreadStatus, ThreadToolDetails, ThreadViewQuery,
+    ThreadViewSnapshot, TurnAccepted, UpdateCodeReviewRepositoryRequest, UpdateQueuedPromptRequest,
+    UpdateSessionRequest, UpdateThreadRequest, UpsertAutomationRequest, UpsertMcpServerRequest,
+    UpsertPersonaRequest, UpsertProviderRequest, UsageSummary, WorkspaceKind, WorkspaceListItem,
+    WorkspaceRepository, WorkspaceRepositoryList,
 };
 use utoipa::OpenApi;
 
@@ -112,6 +112,8 @@ impl IntoResponse for ApiError {
         close_workspace,
         workspace_branches,
         workspace_repositories,
+        list_session_repositories,
+        attach_session_repository,
         server_projection,
         refresh_github_prs,
         generate_title,
@@ -245,6 +247,8 @@ impl IntoResponse for ApiError {
         WorkspaceRepository,
         WorkspaceRepositoryList,
         RepositoryRemote,
+        SessionRepository,
+        AttachRepositoryRequest,
         BranchList,
         CreateSessionRequest,
         Session,
@@ -579,6 +583,10 @@ pub fn build_router(engine: Arc<Engine>) -> Router {
         .route(
             "/v1/sessions/{id}/title-suggestion",
             post(generate_session_title_from_transcript),
+        )
+        .route(
+            "/v1/sessions/{id}/repositories",
+            get(list_session_repositories).post(attach_session_repository),
         )
         .route("/v1/sessions/{id}/undo", post(undo_session))
         .route("/v1/sessions/{id}/redo", post(redo_session))
@@ -1293,6 +1301,31 @@ async fn workspace_branches(
     Path(id): Path<String>,
 ) -> Result<Json<BranchList>, ApiError> {
     Ok(Json(engine.workspace_branches(&id).await?))
+}
+
+#[utoipa::path(get, path = "/v1/sessions/{id}/repositories", params(("id" = String, Path,)),
+    responses((status = 200, body = [SessionRepository]), (status = 404, body = ErrorBody)))]
+async fn list_session_repositories(
+    State(engine): State<Arc<Engine>>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<SessionRepository>>, ApiError> {
+    Ok(Json(engine.session_repositories(&id)?))
+}
+
+#[utoipa::path(post, path = "/v1/sessions/{id}/repositories", params(("id" = String, Path,)),
+    request_body = AttachRepositoryRequest,
+    responses(
+        (status = 200, body = SessionRepository),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody),
+    ))]
+async fn attach_session_repository(
+    State(engine): State<Arc<Engine>>,
+    Path(id): Path<String>,
+    Json(req): Json<AttachRepositoryRequest>,
+) -> Result<Json<SessionRepository>, ApiError> {
+    Ok(Json(engine.attach_session_repository(&id, req).await?))
 }
 
 #[derive(serde::Deserialize)]

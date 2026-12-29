@@ -403,7 +403,12 @@ pub use requests::*;
 // directory whose immediate child repositories are listed by
 // `GET /v1/workspaces/{id}/repositories`, with
 // `workspace.repositories_changed` announcing changes (additive, ADR 0059).
-pub const PROTOCOL_VERSION: &str = "9.11";
+// 9.12: sessions list their `repositories`; a session in the workspace
+// directory attaches repositories on demand (`POST
+// /v1/sessions/{id}/repositories`, `session.repository_attached`), and diff,
+// file, and pull-request endpoints accept a `repository` selector (additive,
+// ADR 0059).
+pub const PROTOCOL_VERSION: &str = "9.12";
 pub const EVENT_CURSOR_HEADER: &str = "x-trouve-event-cursor";
 pub const ERROR_CODE_SESSION_DIFF_TOO_LARGE: &str = "session_diff_too_large";
 pub const ERROR_CODE_GITHUB_REAUTHENTICATION_REQUIRED: &str = "github_reauthentication_required";

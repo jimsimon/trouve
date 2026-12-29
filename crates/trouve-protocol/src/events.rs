@@ -490,6 +490,12 @@ pub enum Event {
         /// Git commit hash the checkpoint points at.
         commit: String,
     },
+    /// A repository of the workspace directory was attached to the session:
+    /// its worktree now exists below the session root (ADR 0059).
+    #[serde(rename = "session.repository_attached")]
+    SessionRepositoryAttached {
+        repository: crate::SessionRepository,
+    },
     #[serde(rename = "checkpoint.restored")]
     CheckpointRestored {
         checkpoint_id: CheckpointId,

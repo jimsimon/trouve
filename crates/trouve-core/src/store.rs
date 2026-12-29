@@ -5033,7 +5033,13 @@ pub struct CheckpointRow {
     pub thread_id: Option<String>,
     pub turn: u64,
     pub seq: i64,
+    /// Commit of a single-repository session's only mount; empty for a
+    /// session whose mounts live below the session root.
     pub commit_hash: String,
+    /// `(mount_path, commit)` for every mount captured by this checkpoint.
+    /// Empty when reading a row (use [`Store::checkpoint_commits`]) and when
+    /// writing a single-repository checkpoint described by `commit_hash`.
+    pub commits: Vec<(String, String)>,
 }
 
 /// One bounded slice of persisted event history.
@@ -5355,6 +5361,15 @@ enum StoreMutation {
     Delete {
         id: String,
         cleanup: Box<ArtifactCleanupJob>,
+        /// One further cleanup job per repository mounted below the session
+        /// root (ADR 0059).
+        mount_cleanups: Vec<ArtifactCleanupJob>,
+    },
+    /// Record a newly attached repository worktree together with the
+    /// checkpoint that captures its attach baseline.
+    AttachRepository {
+        mount: Box<SessionMount>,
+        checkpoint: Box<CheckpointRow>,
     },
     UpsertSessionPrVerificationIntents {
         intents: Vec<SessionPrVerificationIntent>,
@@ -5692,15 +5707,48 @@ fn insert_session_row(conn: &Connection, session: &Session) -> Result<()> {
     Ok(())
 }
 
-/// Record a single-repository checkpoint's commit against its one mount.
+/// Record a checkpoint's per-mount commits. A single-repository checkpoint
+/// described only by `commit_hash` is its one mount at the session root.
 fn insert_root_checkpoint_commit(conn: &Connection, checkpoint: &CheckpointRow) -> Result<()> {
-    if checkpoint.commit_hash.is_empty() {
+    if checkpoint.commits.is_empty() {
+        if checkpoint.commit_hash.is_empty() {
+            return Ok(());
+        }
+        conn.execute(
+            "INSERT OR REPLACE INTO checkpoint_commits (checkpoint_id, mount_path, commit_hash)
+             VALUES (?1, '', ?2)",
+            params![checkpoint.id, checkpoint.commit_hash],
+        )?;
         return Ok(());
     }
+    for (mount_path, commit) in &checkpoint.commits {
+        conn.execute(
+            "INSERT OR REPLACE INTO checkpoint_commits (checkpoint_id, mount_path, commit_hash)
+             VALUES (?1, ?2, ?3)",
+            params![checkpoint.id, mount_path, commit],
+        )?;
+    }
+    Ok(())
+}
+
+fn insert_session_mount_row(
+    conn: &Connection,
+    mount: &SessionMount,
+    attached_at: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
     conn.execute(
-        "INSERT OR REPLACE INTO checkpoint_commits (checkpoint_id, mount_path, commit_hash)
-         VALUES (?1, '', ?2)",
-        params![checkpoint.id, checkpoint.commit_hash],
+        "INSERT INTO session_repositories
+           (session_id, mount_path, repository_path, branch, base_ref, worktree_path, attached_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            mount.session_id,
+            mount.mount_path,
+            mount.repository_path,
+            mount.branch,
+            mount.base_ref,
+            mount.worktree_path,
+            attached_at.to_rfc3339()
+        ],
     )?;
     Ok(())
 }
@@ -6233,9 +6281,20 @@ fn apply_store_mutation(
                 )?;
             }
         }
-        StoreMutation::Delete { id, cleanup } => {
+        StoreMutation::Delete {
+            id,
+            cleanup,
+            mount_cleanups,
+        } => {
             insert_artifact_cleanup_job(conn, cleanup, timestamp)?;
+            for mount_cleanup in mount_cleanups {
+                insert_artifact_cleanup_job(conn, mount_cleanup, timestamp)?;
+            }
             delete_session_rows(conn, id)?;
+        }
+        StoreMutation::AttachRepository { mount, checkpoint } => {
+            insert_session_mount_row(conn, mount, timestamp)?;
+            append_checkpoint_row(conn, checkpoint, timestamp)?;
         }
         StoreMutation::UpsertSessionPrVerificationIntents { intents } => {
             upsert_session_pr_verification_intents(conn, intents)?;
@@ -8200,14 +8259,18 @@ impl Store {
 
     pub fn session(&self, id: &str) -> Result<Option<Session>> {
         let conn = self.conn.lock().unwrap();
-        conn.query_row(
-            "SELECT id, workspace_id, title, branch, worktree_path, base_ref, archived, created_at
-             FROM sessions WHERE id = ?1",
-            params![id],
-            row_to_session,
-        )
-        .optional()
-        .map_err(Into::into)
+        let mut session = conn
+            .query_row(
+                "SELECT id, workspace_id, title, branch, worktree_path, base_ref, archived, created_at
+                 FROM sessions WHERE id = ?1",
+                params![id],
+                row_to_session,
+            )
+            .optional()?;
+        if let Some(session) = session.as_mut() {
+            load_session_repositories(&conn, std::slice::from_mut(session))?;
+        }
+        Ok(session)
     }
 
     pub fn session_by_create_idempotency_key(
@@ -8283,6 +8346,7 @@ impl Store {
                 }
             }
         }
+        load_session_repositories(&conn, &mut out)?;
         Ok(out)
     }
 
@@ -8430,6 +8494,7 @@ impl Store {
         &self,
         id: &str,
         cleanup: ArtifactCleanupJob,
+        mount_cleanups: Vec<ArtifactCleanupJob>,
         event: Event,
     ) -> Result<EventEnvelope> {
         let pending = serialize_lifecycle_events(
@@ -8437,6 +8502,7 @@ impl Store {
             StoreMutation::Delete {
                 id: id.to_string(),
                 cleanup: Box::new(cleanup),
+                mount_cleanups,
             },
         )?;
         let envelope = self
@@ -18142,6 +18208,87 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// Record an attached repository worktree, the checkpoint capturing its
+    /// attach baseline, and their lifecycle events in one transaction.
+    pub(crate) fn attach_session_repository_with_events(
+        &self,
+        mount: &SessionMount,
+        checkpoint: &CheckpointRow,
+        events: Vec<(Scope, Event)>,
+    ) -> Result<Vec<EventEnvelope>> {
+        self.append_pending_events(serialize_lifecycle_events(
+            events,
+            StoreMutation::AttachRepository {
+                mount: Box::new(mount.clone()),
+                checkpoint: Box::new(checkpoint.clone()),
+            },
+        )?)
+    }
+
+    /// Mounts of every session, for list views that show each chat's
+    /// repositories without one query per session.
+    pub fn all_session_mounts(&self) -> Result<Vec<SessionMount>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn.prepare(
+            "SELECT session_id, mount_path, repository_path, branch, base_ref, worktree_path
+             FROM session_repositories ORDER BY session_id, mount_path",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(SessionMount {
+                session_id: row.get(0)?,
+                mount_path: row.get(1)?,
+                repository_path: row.get(2)?,
+                branch: row.get(3)?,
+                base_ref: row.get(4)?,
+                worktree_path: row.get(5)?,
+            })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Per-mount commits at the tip of the session's selected undo branch:
+    /// what each mount looked like when the current checkpoint was taken.
+    pub fn current_checkpoint_commits(&self, session_id: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn.prepare(
+            "SELECT checkpoint_commits.mount_path, checkpoint_commits.commit_hash
+             FROM checkpoint_commits
+             JOIN checkpoints ON checkpoints.id = checkpoint_commits.checkpoint_id
+             WHERE checkpoints.session_id = ?1
+               AND checkpoints.seq = COALESCE(
+                     (SELECT undo_pos FROM sessions WHERE id = ?1),
+                     (SELECT MAX(seq) FROM checkpoints WHERE session_id = ?1))
+             ORDER BY checkpoint_commits.mount_path",
+        )?;
+        let rows =
+            statement.query_map(params![session_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Commit a mount had when it was attached: its entry in the earliest
+    /// checkpoint that captured it. Restoring to a checkpoint older than the
+    /// attachment resets the mount to this baseline.
+    pub fn mount_baseline_commit(
+        &self,
+        session_id: &str,
+        mount_path: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT checkpoint_commits.commit_hash
+             FROM checkpoint_commits
+             JOIN checkpoints ON checkpoints.id = checkpoint_commits.checkpoint_id
+             WHERE checkpoints.session_id = ?1 AND checkpoint_commits.mount_path = ?2
+             ORDER BY checkpoints.seq LIMIT 1",
+            params![session_id, mount_path],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     /// Per-mount commits of one checkpoint as `(mount_path, commit)` pairs.
     pub fn checkpoint_commits(&self, checkpoint_id: &str) -> Result<Vec<(String, String)>> {
         let conn = self.conn.lock().unwrap();
@@ -18235,8 +18382,44 @@ fn permission_mode_from(s: &str) -> PermissionMode {
     }
 }
 
+/// Fill in the repository worktrees each session owns.
+fn load_session_repositories(conn: &Connection, sessions: &mut [Session]) -> Result<()> {
+    if sessions.is_empty() {
+        return Ok(());
+    }
+    let single = (sessions.len() == 1).then(|| sessions[0].id.clone());
+    let mut statement = conn.prepare(
+        "SELECT session_id, mount_path, repository_path, worktree_path, branch, base_ref
+         FROM session_repositories
+         WHERE ?1 IS NULL OR session_id = ?1
+         ORDER BY session_id, mount_path",
+    )?;
+    let mut by_session: HashMap<String, Vec<trouve_protocol::SessionRepository>> = HashMap::new();
+    let rows = statement.query_map(params![single], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            trouve_protocol::SessionRepository {
+                name: row.get(1)?,
+                repository_path: row.get(2)?,
+                worktree_path: row.get(3)?,
+                branch: row.get(4)?,
+                base_ref: row.get(5)?,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (session_id, repository) = row?;
+        by_session.entry(session_id).or_default().push(repository);
+    }
+    for session in sessions {
+        session.repositories = by_session.remove(&session.id).unwrap_or_default();
+    }
+    Ok(())
+}
+
 fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<Session> {
     Ok(Session {
+        repositories: Vec::new(),
         id: r.get(0)?,
         workspace_id: r.get(1)?,
         title: r.get(2)?,
@@ -18321,6 +18504,7 @@ fn row_to_checkpoint(r: &rusqlite::Row<'_>) -> rusqlite::Result<CheckpointRow> {
         turn: r.get::<_, i64>(3)? as u64,
         seq: r.get(4)?,
         commit_hash: r.get(5)?,
+        commits: Vec::new(),
     })
 }
 
@@ -20054,6 +20238,7 @@ mod tests {
                     "/tmp/repo".into(),
                     Vec::new(),
                 ),
+                Vec::new(),
                 Event::SessionDeleted {
                     session_id: "se_q".into(),
                     workspace_id: "ws_q".into(),
@@ -20450,6 +20635,7 @@ mod tests {
             })
             .unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_atomic".into(),
             workspace_id: "ws_atomic".into(),
             title: "Atomic".into(),
@@ -20467,6 +20653,7 @@ mod tests {
             turn: 0,
             seq: 0,
             commit_hash: "deadbeef".into(),
+            commits: Vec::new(),
         };
 
         assert!(
@@ -21033,6 +21220,7 @@ mod tests {
         };
         store.insert_workspace(&ws).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_1".into(),
             workspace_id: ws.id.clone(),
             title: "before".into(),
@@ -21069,6 +21257,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_branch_rename".into(),
             workspace_id: workspace.id.clone(),
             title: "New Session".into(),
@@ -21142,6 +21331,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_pr_intent".into(),
             workspace_id: workspace.id,
             title: "PR intent".into(),
@@ -21629,6 +21819,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_chat_pr".into(),
             workspace_id: workspace.id,
             title: "Chat PR".into(),
@@ -21694,6 +21885,7 @@ mod tests {
         };
         store.insert_workspace(&ws).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_1".into(),
             workspace_id: ws.id.clone(),
             title: "t".into(),
@@ -22158,6 +22350,7 @@ mod tests {
                 .unwrap();
             store
                 .insert_session(&Session {
+                    repositories: Vec::new(),
                     id: "se_q".into(),
                     workspace_id: "ws_q".into(),
                     title: "t".into(),
@@ -22199,6 +22392,7 @@ mod tests {
             turn: 0,
             seq: 0,
             commit_hash: commit.into(),
+            commits: Vec::new(),
         }
     }
 
@@ -23139,6 +23333,7 @@ mod tests {
         };
         store.insert_workspace(&ws).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_1".into(),
             workspace_id: ws.id.clone(),
             title: "t".into(),
@@ -23196,6 +23391,7 @@ mod tests {
         };
         store.insert_workspace(&ws).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_1".into(),
             workspace_id: ws.id.clone(),
             title: "t".into(),
@@ -23216,6 +23412,7 @@ mod tests {
                     turn: i as u64,
                     seq: 0, // assigned by the store
                     commit_hash: hash.to_string(),
+                    commits: Vec::new(),
                 })
                 .unwrap();
         }
@@ -23231,6 +23428,7 @@ mod tests {
             turn: 9,
             seq: 0,
             commit_hash: "c1b".into(),
+            commits: Vec::new(),
         };
         let envelope = store
             .append_checkpoint_with_event(

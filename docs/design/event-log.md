@@ -225,6 +225,10 @@ Session scope:
 - `checkpoint.created` `{checkpoint_id, turn, thread_id, ref}`
 - `checkpoint.restored` `{checkpoint_id, direction}` (undo/redo/exact)
 - `worktree.created` / `worktree.removed` `{path, branch}`
+- `session.repository_attached` `{repository}` — a repository of the
+  workspace directory was attached: its worktree now exists below the
+  session root (ADR 0059). A multi-repository `checkpoint.created` carries
+  an empty `commit` when the checkpoint spans several repositories.
 
 Server scope:
 

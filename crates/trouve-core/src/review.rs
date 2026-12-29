@@ -5988,6 +5988,7 @@ impl Engine {
             )?;
             self.create_review_session(
                 CreateSessionRequest {
+                    repositories: Vec::new(),
                     workspace_id: workspace.id,
                     idempotency_key: None,
                     title: Some("injected stopped review".into()),
@@ -6129,6 +6130,7 @@ impl Engine {
         let session = self
             .create_review_session(
                 CreateSessionRequest {
+                    repositories: Vec::new(),
                     workspace_id: workspace.id,
                     idempotency_key: None,
                     title: Some(format!("Review {} #{}", job.repository, job.pull_number)),
@@ -20293,6 +20295,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_progress".into(),
             workspace_id: workspace.id.clone(),
             title: "progress".into(),

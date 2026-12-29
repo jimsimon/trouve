@@ -150,6 +150,11 @@ pub fn builtin_personas() -> Vec<AgentPersona> {
                 // invariant and intentionally withholds `spawn_session`.
                 "spawn_thread".into(),
                 "spawn_output".into(),
+                // Attaching a repository creates this chat's own worktree;
+                // like session creation it is lifecycle, not a mutation of
+                // anyone's files (ADR 0059).
+                "list_repositories".into(),
+                "attach_repository".into(),
             ],
             read_only: true,
             default_permission_mode: None,

@@ -7,7 +7,7 @@
       "name": "MIT",
       "identifier": "MIT"
     },
-    "version": "9.11"
+    "version": "9.12"
   },
   "paths": {
     "/v1/approvals": {
@@ -3769,6 +3769,113 @@
         }
       }
     },
+    "/v1/sessions/{id}/repositories": {
+      "get": {
+        "tags": [],
+        "operationId": "list_session_repositories",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SessionRepository"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "operationId": "attach_session_repository",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AttachRepositoryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionRepository"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/sessions/{id}/terminal": {
       "post": {
         "tags": [],
@@ -5283,6 +5390,30 @@
           "always_approve",
           "deny"
         ]
+      },
+      "AttachRepositoryRequest": {
+        "type": "object",
+        "description": "Attach a repository of the workspace directory to a session.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "base_ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Ref the session branch starts from in this repository (default: the\nrepository's checked-out HEAD)."
+          },
+          "fetch_latest": {
+            "type": "boolean",
+            "description": "Fetch the base branch's upstream first and start from its latest\nremote commit."
+          },
+          "name": {
+            "type": "string",
+            "description": "Repository directory name in the workspace directory."
+          }
+        }
       },
       "Attachment": {
         "type": "object",
@@ -7825,6 +7956,13 @@
             "minLength": 1,
             "pattern": "^[A-Za-z0-9._-]+$"
           },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Repositories of the workspace directory to attach before the first\nturn. Only meaningful for a `directory` workspace, where a chat\notherwise starts with none attached; each is attached from its default\nbase with `fetch_latest` applied (ADR 0059)."
+          },
           "title": {
             "type": [
               "string",
@@ -8858,6 +8996,25 @@
                 "type": "string",
                 "enum": [
                   "checkpoint.created"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A repository of the workspace directory was attached to the session:\nits worktree now exists below the session root (ADR 0059).",
+            "required": [
+              "repository",
+              "type"
+            ],
+            "properties": {
+              "repository": {
+                "$ref": "#/components/schemas/SessionRepository"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "session.repository_attached"
                 ]
               }
             }
@@ -12886,7 +13043,8 @@
             "description": "Archived sessions are hidden from default listings but keep their\nworktree and history."
           },
           "base_ref": {
-            "type": "string"
+            "type": "string",
+            "description": "Comparison base of a single-repository session. Empty when the\nsession's repositories each carry their own (see `repositories`)."
           },
           "branch": {
             "type": "string",
@@ -12899,6 +13057,13 @@
           "id": {
             "$ref": "#/components/schemas/String"
           },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionRepository"
+            },
+            "description": "Repository worktrees the session owns. A single-repository session\nhas exactly one, named `\"\"`."
+          },
           "title": {
             "type": "string"
           },
@@ -12907,7 +13072,7 @@
           },
           "worktree_path": {
             "type": "string",
-            "description": "Absolute path of the session worktree."
+            "description": "Absolute path of the session root: the session worktree for a\nsingle-repository session, otherwise the directory holding one\nworktree per attached repository."
           }
         }
       },
@@ -12957,7 +13122,15 @@
             "minimum": 0
           },
           "path": {
-            "type": "string"
+            "type": "string",
+            "description": "Session-root-relative path. In a session with repositories mounted\nbelow its root this starts with the repository name."
+          },
+          "repository": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Repository the file belongs to in a multi-repository session; absent\nfor a single-repository session (ADR 0059)."
           }
         }
       },
@@ -13058,6 +13231,37 @@
           },
           "session_id": {
             "$ref": "#/components/schemas/String"
+          }
+        }
+      },
+      "SessionRepository": {
+        "type": "object",
+        "description": "One repository worktree owned by a session (ADR 0059).",
+        "required": [
+          "name",
+          "repository_path",
+          "worktree_path",
+          "branch",
+          "base_ref"
+        ],
+        "properties": {
+          "base_ref": {
+            "type": "string"
+          },
+          "branch": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string",
+            "description": "Repository name: its directory under both the workspace directory and\nthe session root. Empty for a single-repository session, whose root\nis itself the worktree."
+          },
+          "repository_path": {
+            "type": "string",
+            "description": "The user's checkout the worktree is linked to."
+          },
+          "worktree_path": {
+            "type": "string",
+            "description": "Absolute path of this repository's worktree in the session."
           }
         }
       },

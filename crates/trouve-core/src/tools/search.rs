@@ -186,6 +186,94 @@ fn resolve_repo(ctx: &ToolCtx, args: &Value) -> Result<String, String> {
     }
 }
 
+/// One directory a search call runs against, and the prefix that turns its
+/// repository-relative result paths into session-root-relative ones.
+#[derive(Debug)]
+struct SearchTarget {
+    prefix: Option<String>,
+    repo: String,
+}
+
+/// Decide what a call searches. A single-repository session searches its
+/// worktree (or an explicit subdirectory) exactly as before. A
+/// multi-repository session root is not a repository: with no `repo` the
+/// call fans out over every attached repository, each through its own index
+/// so the chunk store shared with the source checkout is reused (ADR 0059).
+fn search_targets(
+    name: &str,
+    ctx: &ToolCtx,
+    args: &mut Value,
+) -> Result<Vec<SearchTarget>, String> {
+    let Some(mounts) = ctx.mounted_repositories() else {
+        return Ok(vec![SearchTarget {
+            prefix: None,
+            repo: resolve_repo(ctx, args)?,
+        }]);
+    };
+    let explicit = args
+        .get("repo")
+        .and_then(Value::as_str)
+        .filter(|repo| !repo.is_empty() && *repo != ".")
+        .map(str::to_owned);
+    let mount_target = |mount: &str| SearchTarget {
+        prefix: Some(mount.to_string()),
+        repo: ctx.worktree.join(mount).to_string_lossy().into_owned(),
+    };
+    // `find_related` starts from one file, so it runs in that file's
+    // repository: the first component of a session-root-relative path.
+    if name == "find_related" {
+        let file_path = args
+            .get("file_path")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let repository = explicit.clone().or_else(|| {
+            file_path
+                .split_once('/')
+                .map(|(repository, _)| repository.to_string())
+        });
+        if let Some(repository) = repository.filter(|name| mounts.contains(name)) {
+            if let Some(relative) = file_path.strip_prefix(&format!("{repository}/")) {
+                args["file_path"] = json!(relative);
+            }
+            return Ok(vec![mount_target(&repository)]);
+        }
+    }
+    match explicit {
+        Some(repo) if mounts.contains(&repo) => Ok(vec![mount_target(&repo)]),
+        Some(_) => Ok(vec![SearchTarget {
+            prefix: None,
+            repo: resolve_repo(ctx, args)?,
+        }]),
+        None if name == "find_related" => Err(format!(
+            "file_path must start with an attached repository ({})",
+            mounts.join(", ")
+        )),
+        None if mounts.is_empty() => Err(
+            "no repository is attached to this chat; use list_repositories and \
+             attach_repository first"
+                .to_string(),
+        ),
+        None => Ok(mounts.iter().map(|mount| mount_target(mount)).collect()),
+    }
+}
+
+/// Rewrite a result's repository-relative paths to session-root-relative
+/// ones so the model can pass them straight to the file tools.
+fn prefix_result_paths(output: &str, prefix: &str) -> Value {
+    let Ok(mut parsed) = serde_json::from_str::<Value>(output) else {
+        return json!({ "output": output });
+    };
+    if let Some(results) = parsed.get_mut("results").and_then(Value::as_array_mut) {
+        for result in results {
+            if let Some(path) = result.get("file_path").and_then(Value::as_str) {
+                result["file_path"] = json!(format!("{prefix}/{path}"));
+            }
+        }
+    }
+    parsed
+}
+
 /// Run one trouve-search tool off the async threads (indexing is CPU-heavy
 /// and the first call may download the embedding model).
 async fn run_search_tool(
@@ -194,24 +282,64 @@ async fn run_search_tool(
     ctx: &ToolCtx,
     args: &Value,
 ) -> ToolResult {
-    let repo = match resolve_repo(ctx, args) {
-        Ok(r) => r,
+    let mut args = args.clone();
+    let targets = match search_targets(name, ctx, &mut args) {
+        Ok(targets) => targets,
         Err(e) => return ToolResult::error(e),
     };
-    let mut args = args.clone();
-    args["repo"] = json!(repo);
-    let cache = cache.clone();
-    let out = tokio::task::spawn_blocking(move || call_tool(&cache, name, &args))
-        .await
-        .unwrap_or_else(|e| Err(format!("{name} panicked: {e}")));
-    match out {
-        Ok(text) => ToolResult::ok(Value::String(text)),
-        Err(e) => ToolResult::error(e),
+    // Repositories are searched concurrently: the cache locks per repository.
+    let runs = targets.iter().map(|target| {
+        let mut args = args.clone();
+        args["repo"] = json!(target.repo);
+        let cache = cache.clone();
+        async move {
+            tokio::task::spawn_blocking(move || call_tool(&cache, name, &args))
+                .await
+                .unwrap_or_else(|e| Err(format!("{name} panicked: {e}")))
+        }
+    });
+    let outputs = futures::future::join_all(runs).await;
+    if let [target] = targets.as_slice()
+        && target.prefix.is_none()
+    {
+        return match outputs.into_iter().next().expect("one target, one output") {
+            Ok(text) => ToolResult::ok(Value::String(text)),
+            Err(e) => ToolResult::error(e),
+        };
     }
+    let mut repositories = Vec::with_capacity(targets.len());
+    let mut failures = 0;
+    for (target, output) in targets.iter().zip(outputs) {
+        let prefix = target.prefix.as_deref().unwrap_or_default();
+        match output {
+            Ok(text) => {
+                let mut entry = prefix_result_paths(&text, prefix);
+                entry["repository"] = json!(prefix);
+                repositories.push(entry);
+            }
+            Err(error) => {
+                failures += 1;
+                repositories.push(json!({ "repository": prefix, "error": error }));
+            }
+        }
+    }
+    if failures == targets.len() {
+        return ToolResult::error(
+            repositories
+                .iter()
+                .filter_map(|entry| entry.get("error").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("; "),
+        );
+    }
+    ToolResult::ok(Value::String(
+        json!({ "repositories": repositories }).to_string(),
+    ))
 }
 
-const REPO_PARAM: &str = "Workspace-relative directory to search. \
-     Default: the session worktree.";
+const REPO_PARAM: &str = "Workspace-relative directory or attached repository to \
+     search. Default: the session worktree, or every attached repository when the chat \
+     works across several.";
 const SNIPPET_PARAM: &str = "Lines of source per result. Default (10): signature + first \
      body lines. 0: path and line range only.";
 const CONTENT_PARAM: &str = "What to search: code, docs (documentation and prose), config \
@@ -295,6 +423,69 @@ impl Tool for FindRelated {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multi_repository_searches_fan_out_and_prefix_paths() {
+        let root = std::path::PathBuf::from("/session/root");
+        let ctx = ToolCtx {
+            worktree: root.clone(),
+            repository_mounts: Some(Arc::new(std::sync::RwLock::new(vec![
+                "alpha".to_string(),
+                "beta".to_string(),
+            ]))),
+            ..Default::default()
+        };
+        let repos = |targets: &[SearchTarget]| {
+            targets
+                .iter()
+                .map(|target| (target.prefix.clone(), target.repo.clone()))
+                .collect::<Vec<_>>()
+        };
+
+        // No `repo`: every attached repository, each through its own index.
+        let mut args = json!({ "query": "x" });
+        let targets = search_targets("search", &ctx, &mut args).unwrap();
+        assert_eq!(
+            repos(&targets),
+            [
+                (Some("alpha".to_string()), "/session/root/alpha".to_string()),
+                (Some("beta".to_string()), "/session/root/beta".to_string()),
+            ]
+        );
+        // An attached repository named explicitly.
+        let mut args = json!({ "query": "x", "repo": "beta" });
+        let targets = search_targets("search", &ctx, &mut args).unwrap();
+        assert_eq!(repos(&targets).len(), 1);
+        assert_eq!(targets[0].prefix.as_deref(), Some("beta"));
+
+        // find_related runs in the repository its file path names, with the
+        // path made repository-relative for the index.
+        let mut args = json!({ "file_path": "alpha/src/lib.rs", "line": 3 });
+        let targets = search_targets("find_related", &ctx, &mut args).unwrap();
+        assert_eq!(targets[0].prefix.as_deref(), Some("alpha"));
+        assert_eq!(args["file_path"], "src/lib.rs");
+        let mut args = json!({ "file_path": "src/lib.rs", "line": 3 });
+        assert!(search_targets("find_related", &ctx, &mut args).is_err());
+
+        // Nothing attached: say how to proceed instead of indexing the root.
+        let empty = ToolCtx {
+            worktree: root,
+            repository_mounts: Some(Arc::new(std::sync::RwLock::new(Vec::new()))),
+            ..Default::default()
+        };
+        let error = search_targets("search", &empty, &mut json!({ "query": "x" })).unwrap_err();
+        assert!(error.contains("attach_repository"), "{error}");
+
+        let prefixed = prefix_result_paths(
+            r#"{"query":"x","results":[{"file_path":"src/lib.rs","start_line":1}]}"#,
+            "alpha",
+        );
+        assert_eq!(prefixed["results"][0]["file_path"], "alpha/src/lib.rs");
+        assert_eq!(
+            prefix_result_paths("not json", "alpha")["output"],
+            "not json"
+        );
+    }
 
     #[test]
     fn repo_resolution_defaults_and_rejects_escapes() {

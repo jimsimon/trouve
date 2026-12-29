@@ -369,7 +369,7 @@ fn apply_hashline(ctx: &ToolCtx, input: &str) -> ToolResult {
         if ctx.cancel.is_cancelled() {
             return ToolResult::error("hashline edit cancelled");
         }
-        let resolved = match ctx.resolve(&section.path) {
+        let resolved = match ctx.resolve_write(&section.path) {
             Ok(path) => path,
             Err(error) => return ToolResult::error(error),
         };
@@ -477,7 +477,7 @@ fn apply_hashline(ctx: &ToolCtx, input: &str) -> ToolResult {
         let FileAction::Move { destination } = &section.action else {
             continue;
         };
-        let destination_path = match ctx.resolve(destination) {
+        let destination_path = match ctx.resolve_write(destination) {
             Ok(path) => path,
             Err(error) => return ToolResult::error(error),
         };
@@ -595,7 +595,9 @@ fn apply_hashline(ctx: &ToolCtx, input: &str) -> ToolResult {
             FileAction::Remove => PreparedAction::Remove,
             FileAction::Move { destination } => PreparedAction::Move {
                 destination: destination.clone(),
-                destination_full_path: ctx.resolve(destination).expect("destination was validated"),
+                destination_full_path: ctx
+                    .resolve_write(destination)
+                    .expect("destination was validated"),
                 case_only: case_only_moves.contains(&section_index),
             },
         };

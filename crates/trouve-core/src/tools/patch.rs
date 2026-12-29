@@ -119,7 +119,7 @@ fn apply_patch(ctx: &ToolCtx, input: &str) -> ToolResult {
         }
         match op {
             Op::Add { path, content } => {
-                let full = match ctx.resolve(&path) {
+                let full = match ctx.resolve_write(&path) {
                     Ok(p) => p,
                     Err(e) => return ToolResult::error(e),
                 };
@@ -135,7 +135,7 @@ fn apply_patch(ctx: &ToolCtx, input: &str) -> ToolResult {
                 writes.push((full, Some(content)));
             }
             Op::Delete { path } => {
-                let full = match ctx.resolve(&path) {
+                let full = match ctx.resolve_write(&path) {
                     Ok(p) => p,
                     Err(e) => return ToolResult::error(e),
                 };
@@ -162,7 +162,7 @@ fn apply_patch(ctx: &ToolCtx, input: &str) -> ToolResult {
                 move_to,
                 hunks,
             } => {
-                let full = match ctx.resolve(&path) {
+                let full = match ctx.resolve_write(&path) {
                     Ok(p) => p,
                     Err(e) => return ToolResult::error(e),
                 };
@@ -186,7 +186,7 @@ fn apply_patch(ctx: &ToolCtx, input: &str) -> ToolResult {
                 });
                 match move_to {
                     Some(dest) => {
-                        let dest_full = match ctx.resolve(&dest) {
+                        let dest_full = match ctx.resolve_write(&dest) {
                             Ok(p) => p,
                             Err(e) => return ToolResult::error(e),
                         };

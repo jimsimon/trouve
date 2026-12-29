@@ -1345,6 +1345,7 @@ impl Engine {
             config_dir: self.config_dir.clone(),
             workspace_root: Some(PathBuf::from(&workspace.path)),
             edit_strategy: edit_strategy_for_model(&thread.model),
+            repository_mounts: self.tool_repository_mounts(&session)?,
         };
 
         let background = self.store.is_code_review_thread(&thread.id)?;
@@ -1579,6 +1580,7 @@ impl Engine {
             if personas::tool_allowed(&mode, "search_transcript") {
                 specs.push(search_transcript_spec());
             }
+            specs.extend(self.repository_tool_specs(&session, &mode)?);
             if self.thread_can_spawn_subagents(&thread.id)? {
                 if personas::tool_allowed(&mode, "spawn_thread") {
                     specs.push(spawn_thread_spec());
@@ -1596,6 +1598,10 @@ impl Engine {
             self.config_dir.as_deref(),
             Path::new(&workspace.path),
         );
+        if let Some(section) = self.repository_prompt_section(&session, false)? {
+            system.push_str("\n\n");
+            system.push_str(&section);
+        }
         if background {
             personas::append_automated_review_guidance(&mut system);
         }
@@ -2245,8 +2251,10 @@ impl Engine {
             // Engine-served read/question helpers are the only calls outside
             // ToolExecutor that are known not to change durable state.
             side_effect_started |= tool_calls.iter().any(|call| match call.name.as_str() {
-                "ask_question" | "search_transcript" | "spawn_output" => false,
-                "spawn_thread" | "spawn_session" => true,
+                "ask_question" | "search_transcript" | "spawn_output" | "list_repositories" => {
+                    false
+                }
+                "spawn_thread" | "spawn_session" | "attach_repository" => true,
                 _ => self.executor.tool_mutates(&call.name) != Some(false),
             });
             // Keep the same read-only concurrency and mutation barriers used
@@ -2584,6 +2592,12 @@ impl Engine {
             .then(|| self.mcp_bridge_for(&concrete_model, &thread.id))
             .flatten();
         let mut instructions = mode.system_prompt.trim().to_string();
+        if let Some(section) = self.repository_prompt_section(session, true)? {
+            if !instructions.is_empty() {
+                instructions.push_str("\n\n");
+            }
+            instructions.push_str(&section);
+        }
         let full_tool_bridge = mcp_bridge
             .as_ref()
             .is_some_and(|bridge| bridge.bridge_tools);
@@ -4151,6 +4165,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: format!("se_{suffix}"),
             workspace_id: workspace.id.clone(),
             title: format!("Routing {suffix}"),

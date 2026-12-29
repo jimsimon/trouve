@@ -285,6 +285,42 @@ pub struct CreateSessionRequest {
     /// remote commit. Refs without an upstream are used as-is.
     #[serde(default = "default_true")]
     pub fetch_latest: bool,
+    /// Repositories of the workspace directory to attach before the first
+    /// turn. Only meaningful for a `directory` workspace, where a chat
+    /// otherwise starts with none attached; each is attached from its default
+    /// base with `fetch_latest` applied (ADR 0059).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<String>,
+}
+
+/// One repository worktree owned by a session (ADR 0059).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SessionRepository {
+    /// Repository name: its directory under both the workspace directory and
+    /// the session root. Empty for a single-repository session, whose root
+    /// is itself the worktree.
+    pub name: String,
+    /// The user's checkout the worktree is linked to.
+    pub repository_path: String,
+    /// Absolute path of this repository's worktree in the session.
+    pub worktree_path: String,
+    pub branch: String,
+    pub base_ref: String,
+}
+
+/// Attach a repository of the workspace directory to a session.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AttachRepositoryRequest {
+    /// Repository directory name in the workspace directory.
+    pub name: String,
+    /// Ref the session branch starts from in this repository (default: the
+    /// repository's checked-out HEAD).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    /// Fetch the base branch's upstream first and start from its latest
+    /// remote commit.
+    #[serde(default = "default_true")]
+    pub fetch_latest: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -296,9 +332,17 @@ pub struct Session {
     /// `trouve/<short-id>` and may be renamed to `trouve/<slug>-<short-id>`
     /// after asynchronous naming.
     pub branch: String,
-    /// Absolute path of the session worktree.
+    /// Absolute path of the session root: the session worktree for a
+    /// single-repository session, otherwise the directory holding one
+    /// worktree per attached repository.
     pub worktree_path: String,
+    /// Comparison base of a single-repository session. Empty when the
+    /// session's repositories each carry their own (see `repositories`).
     pub base_ref: String,
+    /// Repository worktrees the session owns. A single-repository session
+    /// has exactly one, named `""`.
+    #[serde(default)]
+    pub repositories: Vec<SessionRepository>,
     /// Archived sessions are hidden from default listings but keep their
     /// worktree and history.
     #[serde(default)]
@@ -830,10 +874,16 @@ pub struct SessionDiff {
 /// Bounded metadata for one path changed against a session's base ref.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SessionDiffFileSummary {
+    /// Session-root-relative path. In a session with repositories mounted
+    /// below its root this starts with the repository name.
     pub path: String,
     pub additions: u64,
     pub deletions: u64,
     pub binary: bool,
+    /// Repository the file belongs to in a multi-repository session; absent
+    /// for a single-repository session (ADR 0059).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
 }
 
 /// Lightweight changed-file manifest for a session. File patch content is
