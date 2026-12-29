@@ -42,5 +42,8 @@ again:
   instead of never.
 - Nothing hand-authored can be carried in a roster file: anything that must
   survive a refresh belongs in the bundled seed.
-- A model whose public record appears later gains its limits and metadata at
-  the next refresh without a release.
+- When a public record becomes available, the next roster refresh can
+  inherit its limits and metadata if the bundled seed or the existing
+  lookup rules link the model to that record. Cursor infers links only for
+  recognized model ID prefixes. An unrecognized prefix without a seed link
+  requires a release with a new mapping or lookup rule.
