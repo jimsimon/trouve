@@ -1861,11 +1861,25 @@ export class TrouveApp extends withSignalTracking(LitElement) {
     this.requestUpdate();
   };
 
+  /** The workspace directory holds many repositories, so a chat started in it
+   * has no single base branch: repositories are attached as the chat needs
+   * them, each from its own base (ADR 0059). */
+  #workspaceIsDirectory(workspaceId: string): boolean {
+    return readSignal(this.#store.workspaces)
+      .find((workspace) => workspace.id === workspaceId)?.kind === "directory";
+  }
+
   async #loadNewSessionBranches(workspaceId: string): Promise<void> {
     const generation = ++this.#newSessionBranchGeneration;
-    this.#newSessionBranchesPending = true;
     this.#newSessionBranchError = "";
     this.#newSessionBranches = [];
+    if (this.#workspaceIsDirectory(workspaceId)) {
+      this.#newSessionBranchesPending = false;
+      this.#newSessionBaseRef = "";
+      this.requestUpdate();
+      return;
+    }
+    this.#newSessionBranchesPending = true;
     this.#newSessionBaseRef = "HEAD";
     this.requestUpdate();
     try {
@@ -3758,7 +3772,11 @@ export class TrouveApp extends withSignalTracking(LitElement) {
                   )}
                 </select>
               </label>
-              <label class="new-session-branch">
+              ${this.#workspaceIsDirectory(this.#newSessionWorkspaceId)
+                ? html`<p class="new-session-branch new-session-repositories-note">
+                    Repositories are attached as the chat needs them.
+                  </p>`
+                : html`<label class="new-session-branch">
                 <span>Branch</span>
                 <select
                   name="base_ref"
@@ -3781,7 +3799,7 @@ export class TrouveApp extends withSignalTracking(LitElement) {
                     >${branch}</option>`,
                   )}
                 </select>
-              </label>
+              </label>`}
               <label class="new-session-mode">
                 <span>Persona</span>
                 <select

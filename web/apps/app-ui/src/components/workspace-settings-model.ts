@@ -16,6 +16,9 @@ export interface WorkspaceRegistrationAction {
 export interface WorkspaceRegistrationDraft {
   readonly path: string;
   readonly name: string;
+  /** Register the path as the workspace directory whose immediate child
+   * repositories chats work across, instead of as one repository (ADR 0059). */
+  readonly directory: boolean;
 }
 
 export interface WorkspaceRegistrationErrors {
@@ -25,6 +28,7 @@ export interface WorkspaceRegistrationErrors {
 export const emptyWorkspaceRegistrationDraft = (): WorkspaceRegistrationDraft => ({
   path: "",
   name: "",
+  directory: false,
 });
 
 const invalidWorkspacePath = (value: string): boolean => {
@@ -39,7 +43,11 @@ export const validateWorkspaceRegistration = (
   draft: WorkspaceRegistrationDraft,
 ): WorkspaceRegistrationErrors =>
   invalidWorkspacePath(draft.path)
-    ? { path: "Enter an absolute repository path on the server host." }
+    ? {
+        path: draft.directory
+          ? "Enter the absolute path of the directory that contains your repositories."
+          : "Enter an absolute repository path on the server host.",
+      }
     : {};
 
 export const workspaceRegistrationRequest = (
@@ -51,6 +59,7 @@ export const workspaceRegistrationRequest = (
   return {
     path: draft.path.trim(),
     ...(name === "" ? {} : { name }),
+    ...(draft.directory ? { kind: "directory" as const } : {}),
   };
 };
 

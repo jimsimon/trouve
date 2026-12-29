@@ -12,25 +12,36 @@ describe("workspace registration form model", () => {
     expect(validateWorkspaceRegistration(emptyWorkspaceRegistrationDraft())).toEqual({
       path: "Enter an absolute repository path on the server host.",
     });
-    expect(() => workspaceRegistrationRequest({ path: "   ", name: "ignored" }))
+    expect(() => workspaceRegistrationRequest({ path: "   ", name: "ignored", directory: false }))
       .toThrow("server host");
   });
 
   it("trims values and omits an empty optional name", () => {
     expect(
-      workspaceRegistrationRequest({ path: "  /srv/repos/trouve  ", name: "   " }),
+      workspaceRegistrationRequest({ path: "  /srv/repos/trouve  ", name: "   ", directory: false }),
     ).toEqual({ path: "/srv/repos/trouve" });
     expect(
-      workspaceRegistrationRequest({ path: "/srv/repos/trouve", name: "  Main repo  " }),
+      workspaceRegistrationRequest({ path: "/srv/repos/trouve", name: "  Main repo  ", directory: false }),
     ).toEqual({ path: "/srv/repos/trouve", name: "Main repo" });
+  });
+
+  it("registers the workspace directory when asked", () => {
+    const draft = { path: " /home/me/git ", name: "", directory: true };
+    expect(workspaceRegistrationRequest(draft)).toEqual({
+      path: "/home/me/git",
+      kind: "directory",
+    });
+    expect(validateWorkspaceRegistration({ ...draft, path: "git" })).toEqual({
+      path: "Enter the absolute path of the directory that contains your repositories.",
+    });
   });
 
   it("leaves host-specific path validation to the server", () => {
     expect(
-      workspaceRegistrationRequest({ path: "C:\\repos\\trouve", name: "Windows host" }),
+      workspaceRegistrationRequest({ path: "C:\\repos\\trouve", name: "Windows host", directory: false }),
     ).toMatchObject({ path: "C:\\repos\\trouve" });
     expect(
-      workspaceRegistrationRequest({ path: "\\\\server\\repos\\trouve", name: "" }),
+      workspaceRegistrationRequest({ path: "\\\\server\\repos\\trouve", name: "", directory: false }),
     ).toMatchObject({ path: "\\\\server\\repos\\trouve" });
   });
 
