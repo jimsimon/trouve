@@ -86,10 +86,15 @@ const entryLimit = mode === "desktop" ? 856_000 : 850_000;
 // 3,295,013 B and 3,280,168 B. The protocol 9.10 persona
 // `default_model_options` schemas (AgentPersona and UpsertPersonaRequest
 // validators) and the persona settings panel preserving them bring them to
-// 3,296,673 B and 3,281,828 B. Preserve less than 2 kB of
-// headroom for each. Entry, worker, and largest-chunk budgets below still
-// prevent one bundle from hiding in the aggregate.
-const totalJavaScriptLimit = mode === "desktop" ? 3_298_500 : 3_283_500;
+// 3,296,673 B and 3,281,828 B. Protocol 9.11 to 9.13 for the workspace
+// directory and multi-repository chats (ADR 0059) add the repository,
+// workspace-search, remote-repository, and session-repository schemas with
+// their generated validators, the lazily loaded Repos inspection tab, the
+// workspace-directory navigation layout, and repository-aware pull-request
+// selection, bringing them to 3,363,162 B and 3,348,309 B. Preserve less
+// than 2 kB of headroom for each. Entry, worker, and largest-chunk budgets
+// below still prevent one bundle from hiding in the aggregate.
+const totalJavaScriptLimit = mode === "desktop" ? 3_365_000 : 3_350_000;
 // beautiful-mermaid 1.1 with elk.bundled emits 1,524,273 B (469 kB gzipped).
 // Preserve less than 6 kB of headroom.
 const diagramEngineLimit = 1_530_000;
@@ -98,8 +103,10 @@ const diagramEngineLimit = 1_530_000;
 // organization styling bring the clean artifact to 190,958 B. The pinned
 // sidebar chrome, sticky workspace headers, and collapsible usage footer
 // bring it to 193,215 B. The continuation rules for turns mounted as several
-// virtual rows bring it to 194,961 B. Preserve less than 2 kB of headroom.
-const totalStyleLimit = 196_000;
+// virtual rows bring it to 194,961 B. Repository chips, the single-line
+// inspection tab strip that fits a sixth tab, and the workspace-directory
+// new-chat states bring it to 196,020 B. Preserve less than 2 kB of headroom.
+const totalStyleLimit = 197_500;
 const limits = {
   entry: entryLimit,
   worker: 350_000,
