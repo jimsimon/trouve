@@ -8343,7 +8343,7 @@
               "string",
               "null"
             ],
-            "description": "Base ref the session branch is created from (default: workspace HEAD)."
+            "description": "Base ref the session branch is created from (default: workspace HEAD).\nIn a `directory` workspace it applies to the one repository named in\n`repositories` and is rejected otherwise."
           },
           "checkout_ref": {
             "type": [
@@ -13069,7 +13069,8 @@
           "name_with_owner",
           "private",
           "clone_url",
-          "ssh_url"
+          "ssh_url",
+          "preferred_url"
         ],
         "properties": {
           "clone_url": {
@@ -13102,6 +13103,10 @@
             "type": "string",
             "description": "`owner/name`."
           },
+          "preferred_url": {
+            "type": "string",
+            "description": "The URL to clone with: SSH when the repositories already in the\nworkspace directory use SSH, otherwise HTTPS, which authenticates\nwith the signed-in account."
+          },
           "private": {
             "type": "boolean"
           },
@@ -13122,6 +13127,40 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "RepositoryIndexStatus": {
+        "type": "object",
+        "description": "Cost of keeping one repository in workspace search.",
+        "required": [
+          "indexed_files",
+          "chunks",
+          "memory_bytes",
+          "refresh_ms"
+        ],
+        "properties": {
+          "chunks": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "indexed_files": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "memory_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Estimated memory the loaded index retains.",
+            "minimum": 0
+          },
+          "refresh_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long the index last took to build or bring up to date.",
+            "minimum": 0
           }
         }
       },
@@ -15854,6 +15893,17 @@
               "null"
             ],
             "description": "First heading or line of the repository's README, used for catalog\nmatching."
+          },
+          "index": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RepositoryIndexStatus",
+                "description": "The repository's workspace search index, once the server has it\nloaded. Absent while it is not indexed yet or is excluded."
+              }
+            ]
           },
           "name": {
             "type": "string",

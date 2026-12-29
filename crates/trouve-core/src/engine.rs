@@ -12290,6 +12290,7 @@ impl Engine {
         let excluded = self.store.search_excluded_repositories(&workspace.id)?;
         for repository in &mut repositories {
             repository.search_excluded = excluded.contains(&repository.name);
+            repository.index = self.workspace_index_status(&repository.path);
         }
         if self.note_workspace_repository_names(
             &workspace.id,
@@ -18852,6 +18853,10 @@ impl Engine {
         // can plausibly create a pull request so ordinary turns do not pay
         // that process-startup cost.
         let mut github_repository: Option<(String, String, String)> = None;
+        // Repository each pull-request creator targets. Two creators in one
+        // turn can target two attached repositories, so the turn-wide value
+        // above is only the single-repository fast path.
+        let mut creator_repositories = HashMap::<String, (String, String, String)>::new();
         let multi_repository = self.session_is_multi_repository(session)?;
         let mut vendor_threads = HashMap::<String, String>::new();
         if let Some(vendor_session_id) = active_vendor_session.as_ref() {
@@ -19211,6 +19216,7 @@ impl Engine {
                             self.pull_request_creation_target(session, &tool, &args)?
                         {
                             creation_request = target.request;
+                            creator_repositories.insert(call_id.clone(), target.repository.clone());
                             github_repository = Some(target.repository);
                         }
                     }
@@ -19484,8 +19490,11 @@ impl Engine {
                         None => None,
                     };
                     let mut verification = None;
+                    let creator_repository = creator_repositories
+                        .remove(&call_id)
+                        .or_else(|| github_repository.clone());
                     if ok
-                        && let Some(repository @ (host, owner, repo)) = &github_repository
+                        && let Some(repository @ (host, owner, repo)) = &creator_repository
                         && let Some((_, _, request)) = tool_calls.get(&call_id)
                     {
                         if !matches!(request, PullRequestCreationRequest::Rejected) {
@@ -20310,6 +20319,7 @@ impl Engine {
                 | "search_transcript"
                 | "list_repositories"
                 | "attach_repository"
+                | "detach_repository"
                 | "search_workspace"
         );
         if engine_served && !personas::tool_allowed(mode, &call.name) {
@@ -20355,6 +20365,7 @@ impl Engine {
                 | "search_transcript"
                 | "list_repositories"
                 | "attach_repository"
+                | "detach_repository"
                 | "search_workspace"
         ) {
             self.store
@@ -20379,7 +20390,10 @@ impl Engine {
                 self.handle_search_transcript(session, thread, &call.arguments)
             } else if matches!(
                 call.name.as_str(),
-                "list_repositories" | "attach_repository" | "search_workspace"
+                "list_repositories"
+                    | "attach_repository"
+                    | "detach_repository"
+                    | "search_workspace"
             ) {
                 self.handle_repository_tool(session, &call.name, &call.arguments)
                     .await
@@ -20641,7 +20655,39 @@ impl Engine {
             let tool_name = call.name.clone();
             let tool_arguments = call.arguments.clone();
             let execution_started = std::time::Instant::now();
+            // Cloning is gated and audited like any other tool, but only the
+            // engine knows the signed-in GitHub accounts, so it supplies
+            // them to the executor instead of letting the tool run without.
+            let clone_request = (tool_name == "clone_repository"
+                && tool_ctx.repository_mounts.is_some())
+            .then(|| {
+                let text = |key: &str| {
+                    tool_arguments
+                        .get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                };
+                Some(crate::tools::WorkspaceRepositoryClone {
+                    workspace_dir: tool_ctx.workspace_root.clone()?,
+                    url: text("url")?,
+                    name: text("name"),
+                    github_tokens: self.github_account_tokens(),
+                    cancel: tool_ctx.cancel.clone(),
+                })
+            })
+            .flatten();
             let mut execute = Box::pin(async move {
+                if let Some(request) = clone_request {
+                    return match executor.clone_workspace_repository(&request).await {
+                        Ok(name) => crate::tools::ToolResult::ok(serde_json::json!({
+                            "name": name,
+                            "next": format!(
+                                "call attach_repository with name {name:?} to work on it"
+                            ),
+                        })),
+                        Err(error) => crate::tools::ToolResult::error(error),
+                    };
+                }
                 executor
                     .execute(&tool_ctx, &tool_name, &tool_arguments)
                     .await
@@ -26569,6 +26615,31 @@ mod tests {
         assert!(root.join("alpha").join(".git").exists());
         assert!(!root.join(".git").exists());
 
+        // A base ref is the base of the one repository a chat starts with;
+        // without exactly one it has nothing to apply to.
+        let request = |repositories: &[&str], base_ref: Option<&str>| CreateSessionRequest {
+            repositories: repositories.iter().map(|name| name.to_string()).collect(),
+            workspace_id: workspace.id.clone(),
+            idempotency_key: None,
+            title: None,
+            base_ref: base_ref.map(str::to_owned),
+            checkout_ref: None,
+            fetch_latest: false,
+        };
+        let based = engine
+            .create_session(request(&["beta"], Some("main")))
+            .await
+            .unwrap();
+        assert_eq!(based.repositories[0].base_ref, "main");
+        for (repositories, base_ref) in [(&[][..], "main"), (&["alpha", "beta"][..], "main")] {
+            assert!(matches!(
+                engine
+                    .create_session(request(repositories, Some(base_ref)))
+                    .await,
+                Err(EngineError::BadRequest(_))
+            ));
+        }
+
         let attach = |name: &str| trouve_protocol::AttachRepositoryRequest {
             name: name.into(),
             base_ref: None,
@@ -26713,7 +26784,25 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             tools,
-            ["list_repositories", "search_workspace", "attach_repository"]
+            [
+                "list_repositories",
+                "search_workspace",
+                "attach_repository",
+                "detach_repository"
+            ]
+        );
+        // The read-only Planner may find and attach repositories, not
+        // detach them.
+        let planner = personas::builtin_personas()
+            .into_iter()
+            .find(|persona| persona.id == "plan")
+            .unwrap();
+        assert!(
+            !engine
+                .repository_tool_specs(&live, &planner)
+                .unwrap()
+                .iter()
+                .any(|spec| spec.name == "detach_repository")
         );
         let listed = engine
             .handle_repository_tool(&live, "list_repositories", &serde_json::json!({}))
@@ -27046,11 +27135,29 @@ mod tests {
             ["alpha", "beta"]
         );
 
-        // Deleting the session also cleans a repository it had detached.
-        engine
-            .detach_session_repository(&session.id, "beta")
+        // Deleting the session also cleans a repository it had detached,
+        // here through the agent's own tool.
+        let live = engine.get_session(&session.id).unwrap();
+        let detached = engine
+            .handle_repository_tool(
+                &live,
+                "detach_repository",
+                &serde_json::json!({ "name": "beta" }),
+            )
             .await
             .unwrap();
+        assert_eq!(detached["detached"], true);
+        assert!(!root.join("beta").exists());
+        assert!(
+            engine
+                .handle_repository_tool(
+                    &live,
+                    "detach_repository",
+                    &serde_json::json!({ "name": "beta" }),
+                )
+                .await
+                .is_err()
+        );
         engine.delete_session(&session.id).await.unwrap();
         tokio::time::timeout(Duration::from_secs(20), async {
             while root.exists() {
@@ -27287,6 +27394,82 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(results.repositories[0].repository, "site", "{results:#?}");
+
+        // Searched repositories report what keeping them indexed costs; an
+        // excluded one was never loaded.
+        let listed = engine
+            .workspace_repositories(&workspace.id, None)
+            .await
+            .unwrap();
+        for repository in &listed.repositories {
+            match repository.name.as_str() {
+                "secret" => assert!(repository.index.is_none()),
+                _ => {
+                    let index = repository.index.expect("searched repository is indexed");
+                    assert_eq!(index.indexed_files, 1);
+                    assert!(index.chunks >= 1 && index.memory_bytes > 0);
+                }
+            }
+        }
+    }
+
+    /// Clones a small public repository from GitHub.
+    #[tokio::test]
+    #[ignore = "needs network; run with TROUVE_E2E=1 -- --ignored"]
+    async fn cloning_adds_a_repository_to_the_workspace_directory() {
+        if std::env::var("TROUVE_E2E").is_err() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        init_engine_test_repo(&directory.join("alpha"));
+        let store = Store::open_in_memory().unwrap();
+        let engine = Arc::new(Engine::new(
+            store.clone(),
+            temp.path().join("data"),
+            &Config::default(),
+        ));
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        let cloned = engine
+            .clone_workspace_repository(
+                &workspace.id,
+                trouve_protocol::CloneRepositoryRequest {
+                    url: "https://github.com/octocat/Hello-World.git".into(),
+                    name: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cloned.name, "Hello-World");
+        assert!(directory.join("Hello-World").join(".git").exists());
+        assert_eq!(
+            cloned
+                .remote
+                .map(|remote| format!("{}/{}", remote.owner, remote.name)),
+            Some("octocat/Hello-World".into())
+        );
+        // The clone is announced, and a second clone of it is refused.
+        assert!(
+            store
+                .events_after(&Scope::Server, 0)
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event.event, Event::WorkspaceRepositoriesChanged { .. }))
+        );
+        assert!(matches!(
+            engine
+                .clone_workspace_repository(
+                    &workspace.id,
+                    trouve_protocol::CloneRepositoryRequest {
+                        url: "octocat/Hello-World".into(),
+                        name: None,
+                    },
+                )
+                .await,
+            Err(EngineError::BadRequest(_))
+        ));
     }
 
     #[tokio::test]

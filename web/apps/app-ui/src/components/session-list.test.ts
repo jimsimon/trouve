@@ -32,6 +32,29 @@ describe("session list component contract", () => {
   const shell = read("../app/trouve-app.ts");
   const styles = read("../styles/app.css");
 
+  it("lists chats of folded workspaces under the workspace directory", () => {
+    const store = {
+      sessionMetadata: vi.fn(() => undefined),
+      sessionPullRequests: vi.fn(() => []),
+    } as unknown as Pick<AppStore, "sessionMetadata" | "sessionPullRequests">;
+    const enriched = enrichWorkspaceSessions(
+      store,
+      [
+        session("se_directory", "ws_directory"),
+        session("se_folded", "ws_trouve"),
+        session("se_other", "ws_elsewhere"),
+      ],
+      "ws_directory",
+      new Map([["ws_trouve", "trouve"]]),
+    );
+    // A folded workspace's chat is labelled with its repository; a chat in
+    // the directory keeps the repositories it has attached.
+    expect(enriched.map(({ id, repositories }) => [id, repositories])).toEqual([
+      ["se_directory", []],
+      ["se_folded", ["trouve"]],
+    ]);
+  });
+
   it("filters by workspace before deriving metadata and pull-request state", () => {
     const sessionMetadata = vi.fn(() => undefined);
     const sessionPullRequests = vi.fn(() => []);

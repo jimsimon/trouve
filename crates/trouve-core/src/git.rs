@@ -224,6 +224,10 @@ struct GitOperation<'a> {
     timeout: Duration,
     label: &'static str,
     cancel: Option<&'a tokio_util::sync::CancellationToken>,
+    /// Environment owned by this invocation, applied after inherited Git
+    /// controls are cleared. Used to hand a credential to one command
+    /// without placing it in the argument list or in any config file.
+    environment: Vec<(String, String)>,
 }
 
 impl<'a> GitOperation<'a> {
@@ -233,6 +237,7 @@ impl<'a> GitOperation<'a> {
             timeout: SESSION_DIFF_GIT_TIMEOUT,
             label: "session diff",
             cancel,
+            environment: Vec::new(),
         }
     }
 
@@ -246,6 +251,7 @@ impl<'a> GitOperation<'a> {
             timeout,
             label,
             cancel,
+            environment: Vec::new(),
         }
     }
 
@@ -382,6 +388,9 @@ fn run_git_bounded_with_status(
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_PAGER", "cat")
         .env("GIT_TERMINAL_PROMPT", "0");
+    for (key, value) in &operation.environment {
+        command.env(key, value);
+    }
     if args.first() == Some(&"--glob-pathspecs") {
         // Only fixed, internal aggregate commands opt in to magic pathspecs so
         // they can exclude harness-owned attachment copies. User-supplied
@@ -2317,15 +2326,42 @@ pub fn prune_worktrees(repo: &Path) -> Result<()> {
 /// Clone `url` into `destination`, which must not exist yet. The caller has
 /// validated `url` as a network source. Bounded and cancellable; git removes
 /// a partial clone itself when it fails.
+///
+/// `authorization` is `(host, token)` for an HTTPS clone from a host the
+/// user is signed in to. The token travels in this one process's
+/// environment as a host-scoped HTTP header: it is never written to the
+/// clone's configuration, its remote URL, or the argument list.
 pub fn clone_repository(
     url: &str,
     destination: &Path,
+    authorization: Option<(&str, &str)>,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
+    use base64::Engine as _;
+
     let parent = destination
         .parent()
         .context("clone destination has no parent directory")?;
-    let operation = GitOperation::with_timeout(Some(cancel), CLONE_GIT_TIMEOUT, "repository clone");
+    let mut operation =
+        GitOperation::with_timeout(Some(cancel), CLONE_GIT_TIMEOUT, "repository clone");
+    if let Some((host, token)) = authorization {
+        let basic =
+            base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
+        operation.environment = vec![
+            ("GIT_CONFIG_COUNT".into(), "2".into()),
+            (
+                "GIT_CONFIG_KEY_0".into(),
+                format!("http.https://{host}/.extraheader"),
+            ),
+            (
+                "GIT_CONFIG_VALUE_0".into(),
+                format!("AUTHORIZATION: basic {basic}"),
+            ),
+            // The header is the credential; a helper must not also answer.
+            ("GIT_CONFIG_KEY_1".into(), "credential.helper".into()),
+            ("GIT_CONFIG_VALUE_1".into(), String::new()),
+        ];
+    }
     run_git_bounded(
         parent,
         None,

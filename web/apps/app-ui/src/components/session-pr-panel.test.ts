@@ -2,6 +2,25 @@ import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
+import {
+  parsePullRequestOptionValue,
+  pullRequestOptionValue,
+  pullRequestsSpanRepositories,
+} from "./session-pr-panel.js";
+
+describe("pull requests across repositories", () => {
+  it("identifies a pull request by repository and number", () => {
+    const alpha = { repository: "acme/alpha", number: 7 };
+    const site = { repository: "acme/site.io", number: 7 };
+    expect(pullRequestOptionValue(alpha)).toBe("acme/alpha#7");
+    expect(pullRequestOptionValue(site)).not.toBe(pullRequestOptionValue(alpha));
+    expect(parsePullRequestOptionValue("acme/site.io#7")).toEqual(["acme/site.io", 7]);
+    expect(parsePullRequestOptionValue("12")).toEqual([undefined, 12]);
+    expect(pullRequestsSpanRepositories([alpha, site])).toBe(true);
+    expect(pullRequestsSpanRepositories([alpha, { ...alpha, number: 8 }])).toBe(false);
+  });
+});
+
 describe("session pull-request workspace", () => {
   const source = readFileSync(
     new URL("./session-pr-panel.ts", import.meta.url),

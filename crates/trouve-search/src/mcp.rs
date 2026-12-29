@@ -99,6 +99,17 @@ pub struct IndexCache {
     max_heap_bytes: usize,
 }
 
+/// What a cache currently holds for one repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadedIndexStatus {
+    pub indexed_files: usize,
+    pub total_chunks: usize,
+    /// Estimated heap the loaded index retains; memory-mapped data excluded.
+    pub heap_bytes: usize,
+    /// How long the last build or revalidation of this index took.
+    pub refresh: Duration,
+}
+
 fn normalized_content(content: &[ContentType]) -> Vec<ContentType> {
     let mut content = content.to_vec();
     if content.is_empty() {
@@ -130,6 +141,21 @@ impl IndexCache {
             max_heap_bytes: usize::MAX,
             ..IndexCache::new(content)
         }
+    }
+
+    /// Status of a repository's index when this cache has it loaded. Never
+    /// builds, loads, or revalidates anything.
+    pub fn loaded_status(&self, repo: &str) -> Option<LoadedIndexStatus> {
+        let key = self.cache_key(repo, &self.default_content);
+        let entry = lock_unpoisoned(&self.entries).get(&key).cloned()?;
+        let built = read_unpoisoned(&entry.built);
+        let built = built.as_ref()?;
+        Some(LoadedIndexStatus {
+            indexed_files: built.index.indexed_file_count(),
+            total_chunks: built.index.chunks.len(),
+            heap_bytes: built.index.estimated_heap_bytes(),
+            refresh: built.build_duration,
+        })
     }
 
     fn cache_key(&self, repo: &str, content: &[ContentType]) -> CacheKey {

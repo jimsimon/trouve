@@ -257,6 +257,21 @@ pub struct WorkspaceRepository {
     /// still be listed and attached.
     #[serde(default)]
     pub search_excluded: bool,
+    /// The repository's workspace search index, once the server has it
+    /// loaded. Absent while it is not indexed yet or is excluded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<RepositoryIndexStatus>,
+}
+
+/// Cost of keeping one repository in workspace search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RepositoryIndexStatus {
+    pub indexed_files: u64,
+    pub chunks: u64,
+    /// Estimated memory the loaded index retains.
+    pub memory_bytes: u64,
+    /// How long the index last took to build or bring up to date.
+    pub refresh_ms: u64,
 }
 
 /// Per-repository settings of the workspace directory. Omitted fields are
@@ -291,6 +306,10 @@ pub struct RemoteRepository {
     /// HTTPS clone URL.
     pub clone_url: String,
     pub ssh_url: String,
+    /// The URL to clone with: SSH when the repositories already in the
+    /// workspace directory use SSH, otherwise HTTPS, which authenticates
+    /// with the signed-in account.
+    pub preferred_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<String>,
     /// Directory name of the local clone in the workspace directory, when
@@ -365,6 +384,8 @@ pub struct CreateSessionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Base ref the session branch is created from (default: workspace HEAD).
+    /// In a `directory` workspace it applies to the one repository named in
+    /// `repositories` and is rejected otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_ref: Option<String>,
     /// Optional ref used to create the session branch while `base_ref`

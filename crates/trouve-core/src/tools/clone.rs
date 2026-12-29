@@ -11,14 +11,19 @@ use serde_json::{Value, json};
 use super::{Tool, ToolCtx, ToolResult};
 
 /// Clone `source` into `<workspace_dir>/<name>` and return the directory
-/// name. `name` defaults to the one the source implies.
+/// name. `name` defaults to the one the source implies. `github_tokens` are
+/// `(host, token)` pairs of signed-in accounts; an HTTPS source on one of
+/// those hosts is cloned with that account, everything else with the
+/// machine's own git credentials.
 pub(super) fn clone_into_workspace(
     workspace_dir: &Path,
     source: &str,
     name: Option<&str>,
+    github_tokens: &[(String, String)],
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<String, String> {
-    let source = crate::workspace::clone_source(source)?;
+    let source =
+        crate::workspace::clone_source(source, crate::workspace::prefers_ssh(workspace_dir))?;
     let name = name
         .map(str::trim)
         .filter(|name| !name.is_empty())
@@ -42,7 +47,13 @@ pub(super) fn clone_into_workspace(
             "{name} already exists in the workspace directory; attach it instead of cloning"
         ));
     }
-    crate::git::clone_repository(&source.url, &destination, cancel)
+    let authorization = source.https_host.as_deref().and_then(|host| {
+        github_tokens
+            .iter()
+            .find(|(token_host, _)| token_host.eq_ignore_ascii_case(host))
+            .map(|(token_host, token)| (token_host.as_str(), token.as_str()))
+    });
+    crate::git::clone_repository(&source.url, &destination, authorization, cancel)
         .map_err(|error| format!("{error:#}"))?;
     Ok(name)
 }
@@ -97,7 +108,9 @@ impl Tool for CloneRepository {
         let name = args.get("name").and_then(Value::as_str).map(str::to_owned);
         let cancel = ctx.cancel.clone();
         let cloned = tokio::task::spawn_blocking(move || {
-            clone_into_workspace(&workspace_dir, &url, name.as_deref(), &cancel)
+            // Outside the engine there is no signed-in account to use; the
+            // engine serves this tool itself and supplies one.
+            clone_into_workspace(&workspace_dir, &url, name.as_deref(), &[], &cancel)
         })
         .await
         .unwrap_or_else(|error| Err(format!("clone worker failed: {error}")));

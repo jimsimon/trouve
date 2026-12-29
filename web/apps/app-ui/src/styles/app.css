@@ -793,6 +793,7 @@ trouve-session-info-panel:not(:defined)::before, trouve-inspection-workspace:not
 .new-session-screen .dialog-option-grid > .dialog-field { width: 130px; flex: none; gap: 2px; font-weight: 400; }
 .new-session-workspace { order: 1; }
 .new-session-branch { order: 2; }
+.new-session-workspace[hidden], .new-session-fetch[hidden], .workspace-open-button[hidden] { display: none !important; }
 .new-session-repositories-note { width: 180px; flex: none; align-self: center; margin: 0; color: var(--trouve-text-dim); font-size: 11px; line-height: 1.35; }
 .new-session-mode { order: 3; }
 .new-session-model { order: 4; width: 210px !important; }

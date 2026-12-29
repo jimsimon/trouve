@@ -252,7 +252,12 @@ describe("Trouve visual contract", () => {
     const pullRequests = shell.indexOf('aria-label="Pull Requests"');
     const automations = shell.indexOf('aria-label="Automations"');
     const settings = shell.indexOf('aria-label="Settings"');
-    const workspaces = shell.indexOf("<h2>Workspaces</h2>");
+    // The heading names what the list holds: workspaces, or chats once a
+    // workspace directory makes the workspace a given.
+    const workspaces = shell.indexOf(
+      '<h2>${workspaceDirectory === undefined ? "Workspaces" : "Chats"}</h2>',
+    );
+    expect(workspaces).toBeGreaterThan(-1);
     expect(pullRequests).toBeGreaterThan(-1);
     expect(pullRequests).toBeLessThan(automations);
     expect(automations).toBeLessThan(settings);

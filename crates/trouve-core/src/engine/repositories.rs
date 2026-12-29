@@ -104,6 +104,15 @@ impl Engine {
                 "checkout_ref applies to one repository; attach the repository instead".into(),
             ));
         }
+        // A base ref belongs to one repository. With exactly one repository
+        // pre-attached it is that repository's base (for example a chat
+        // opened on a pull request's branch); otherwise it has no meaning.
+        if req.base_ref.is_some() && req.repositories.len() != 1 {
+            return Err(EngineError::BadRequest(
+                "base_ref applies to one repository; pre-attach exactly one in `repositories`"
+                    .into(),
+            ));
+        }
         for name in &req.repositories {
             if crate::workspace::repository_path(Path::new(&workspace.path), name).is_none() {
                 return Err(EngineError::NotFound(format!(
@@ -185,7 +194,7 @@ impl Engine {
                 &session_id,
                 AttachRepositoryRequest {
                     name: name.clone(),
-                    base_ref: None,
+                    base_ref: req.base_ref.clone(),
                     fetch_latest: req.fetch_latest,
                 },
             )
@@ -386,14 +395,9 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let lifecycle = self.session_lock(session_id);
         let _lifecycle = lifecycle.read().await;
-        let session = self.get_session(session_id)?;
-        if !self.session_is_multi_repository(&session)? {
-            return Err(EngineError::BadRequest(format!(
-                "session {session_id} belongs to a single repository; it cannot be detached"
-            )));
-        }
-        // Removing a worktree under a running turn would pull files out from
-        // under its tools and processes.
+        // A request from outside must not pull a worktree out from under a
+        // running turn's tools and processes. A turn may detach its own
+        // session's repository through the `detach_repository` tool.
         if self
             .active_threads
             .lock()
@@ -403,6 +407,24 @@ impl Engine {
         {
             return Err(EngineError::Conflict(format!(
                 "session {session_id} has an active turn"
+            )));
+        }
+        self.detach_session_repository_in_turn(session_id, name)
+            .await
+    }
+
+    /// Detach without the lifecycle lease or the active-turn check: the
+    /// caller is a turn of this session, which already holds the lease. The
+    /// worktree lane still serializes it with every other tool call.
+    pub(super) async fn detach_session_repository_in_turn(
+        &self,
+        session_id: &str,
+        name: &str,
+    ) -> Result<(), EngineError> {
+        let session = self.get_session(session_id)?;
+        if !self.session_is_multi_repository(&session)? {
+            return Err(EngineError::BadRequest(format!(
+                "session {session_id} belongs to a single repository; it cannot be detached"
             )));
         }
         let _mutation = self.tool_mutation_permit(session_id).await;
@@ -594,6 +616,7 @@ impl Engine {
             list_repositories_spec(),
             super::workspace_search::search_workspace_spec(),
             attach_repository_spec(),
+            detach_repository_spec(),
         ]
         .into_iter()
         .filter(|spec| personas::tool_allowed(mode, &spec.name))
@@ -718,6 +741,16 @@ impl Engine {
         let Some(repository) = text("name") else {
             bail!("missing required argument: name");
         };
+        if name == "detach_repository" {
+            self.detach_session_repository_in_turn(&session.id, repository)
+                .await
+                .map_err(|error| anyhow!(error.to_string()))?;
+            return Ok(serde_json::json!({
+                "repository": repository,
+                "detached": true,
+                "note": "its branch and work are kept; attach_repository brings them back",
+            }));
+        }
         let attached = self
             .attach_session_repository_at(
                 &session.id,
@@ -876,6 +909,28 @@ pub fn list_repositories_spec() -> ToolSpec {
                     "description": "Also list repositories the signed-in GitHub account can reach that are not cloned yet (`not_cloned`), for clone_repository."
                 }
             }
+        }),
+    }
+}
+
+/// Spec for the engine-served `detach_repository` tool.
+pub fn detach_repository_spec() -> ToolSpec {
+    ToolSpec {
+        name: "detach_repository".into(),
+        description: "Detach a repository from this chat when it is no longer needed. Removes \
+                      this chat's worktree of it; its branch and a snapshot of its work, \
+                      including uncommitted changes, stay in the repository and return when it \
+                      is attached again."
+            .into(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Name of an attached repository."
+                }
+            },
+            "required": ["name"]
         }),
     }
 }

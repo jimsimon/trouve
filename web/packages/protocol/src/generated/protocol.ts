@@ -3050,7 +3050,11 @@ export interface components {
             title: string;
         };
         CreateSessionRequest: {
-            /** @description Base ref the session branch is created from (default: workspace HEAD). */
+            /**
+             * @description Base ref the session branch is created from (default: workspace HEAD).
+             *     In a `directory` workspace it applies to the one repository named in
+             *     `repositories` and is rejected otherwise.
+             */
             base_ref?: string | null;
             /**
              * @description Optional ref used to create the session branch while `base_ref`
@@ -4610,6 +4614,12 @@ export interface components {
             local_name?: string | null;
             /** @description `owner/name`. */
             name_with_owner: string;
+            /**
+             * @description The URL to clone with: SSH when the repositories already in the
+             *     workspace directory use SSH, otherwise HTTPS, which authenticates
+             *     with the signed-in account.
+             */
+            preferred_url: string;
             private: boolean;
             ssh_url: string;
         };
@@ -4619,6 +4629,23 @@ export interface components {
          */
         ReorderQueueRequest: {
             ids: string[];
+        };
+        /** @description Cost of keeping one repository in workspace search. */
+        RepositoryIndexStatus: {
+            /** Format: int64 */
+            chunks: number;
+            /** Format: int64 */
+            indexed_files: number;
+            /**
+             * Format: int64
+             * @description Estimated memory the loaded index retains.
+             */
+            memory_bytes: number;
+            /**
+             * Format: int64
+             * @description How long the index last took to build or bring up to date.
+             */
+            refresh_ms: number;
         };
         /** @description GitHub-style identity parsed from a repository's `origin` remote. */
         RepositoryRemote: {
@@ -5737,6 +5764,7 @@ export interface components {
              *     matching.
              */
             description?: string | null;
+            index?: null | components["schemas"]["RepositoryIndexStatus"];
             /**
              * @description Directory name; unique within the workspace directory and the
              *     repository's identity in every session and tool.

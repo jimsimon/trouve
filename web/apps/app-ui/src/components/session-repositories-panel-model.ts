@@ -14,7 +14,37 @@ export interface RepositoryRow {
   /** Branch this chat has checked out in its own worktree of the repository. */
   readonly sessionBranch: string;
   readonly searchExcluded: boolean;
+  /** What keeping the repository in workspace search costs, or why it has
+   * no cost to show. */
+  readonly indexSummary: string;
 }
+
+const formatBytes = (bytes: number): string => {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  if (bytes >= 1024 * 1024) return `${Math.round(bytes / (1024 * 1024))} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+};
+
+const formatDuration = (milliseconds: number): string =>
+  milliseconds >= 1000 ? `${(milliseconds / 1000).toFixed(1)} s` : `${milliseconds} ms`;
+
+/** One line a user can scan to spot a repository that is expensive to keep
+ * searchable. */
+export const repositoryIndexSummary = (
+  repository: Pick<ProtocolWorkspaceRepository, "index" | "search_excluded">,
+): string => {
+  if (repository.search_excluded === true) return "Not searched";
+  const index = repository.index;
+  if (index == null) return "Not indexed yet";
+  const count = (value: number, noun: string): string =>
+    `${value.toLocaleString("en-US")} ${noun}${value === 1 ? "" : "s"}`;
+  return [
+    count(index.indexed_files, "file"),
+    count(index.chunks, "chunk"),
+    formatBytes(index.memory_bytes),
+    `refreshed in ${formatDuration(index.refresh_ms)}`,
+  ].join(" · ");
+};
 
 /** Attached repositories first, then the rest, each group by name. A chat's
  * own repositories are what the user acts on most. */
@@ -40,6 +70,7 @@ export const repositoryRows = (
         attached: mount !== undefined,
         sessionBranch: mount?.branch ?? "",
         searchExcluded: repository.search_excluded === true,
+        indexSummary: repositoryIndexSummary(repository),
       };
     })
     .sort((left, right) =>

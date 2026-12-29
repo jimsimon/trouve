@@ -96,6 +96,9 @@ export interface NewSessionCreateRequestSnapshot {
   readonly title: string;
   readonly baseRef: string;
   readonly fetchLatest: boolean;
+  /** Repository pre-attached to a chat in the workspace directory, with
+   * `baseRef` as its base. Absent when the chat starts with none. */
+  readonly repository?: string;
 }
 
 /** Route-scoped lifecycle for the new-session draft. Route identity is kept

@@ -3339,6 +3339,7 @@ impl GitHubAccount {
             .flatten()
             .map(|node| trouve_protocol::RemoteRepository {
                 host: self.graphql.host.clone(),
+                preferred_url: format!("{}.git", node.url.trim_end_matches('/')),
                 clone_url: format!("{}.git", node.url.trim_end_matches('/')),
                 name_with_owner: node.name_with_owner,
                 description: node.description.filter(|text| !text.trim().is_empty()),

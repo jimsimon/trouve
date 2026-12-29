@@ -42,7 +42,12 @@ signal and the sort key of every session list.
 ## Screen inventory
 
 - **S1 Session inbox** — session list across workspaces, status badges,
-  branch names. Desktop: column 1. Mobile: home screen.
+  branch names. Once a workspace directory is registered the list is titled
+  Chats and has one group: chats show chips for the repositories they have
+  attached, chats of single-repository workspaces inside the directory are
+  listed with it under their repository's chip, and repositories registered
+  elsewhere appear under Other repositories with their existing chats and no
+  new-chat action. Desktop: column 1. Mobile: home screen.
 - **S2 Session detail** — active thread chat + thread tabs. Desktop:
   column 2. Mobile: full-screen view.
 - **S3 Inspection panel** — tabs: Details, Diff, Files, Repos, Pull Requests,

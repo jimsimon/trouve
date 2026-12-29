@@ -36,6 +36,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   choice when creating a pull request from a chat with several attached.
   Protocol compatibility advances to 9.13 (additive).
 
+- **One place for chats**: with a workspace directory registered, the
+  navigation lists chats instead of workspaces. Chats of repositories you had
+  registered individually inside it appear there under their repository,
+  every new chat starts in the workspace directory, and repositories
+  registered elsewhere keep their chats under Other repositories. Opening a
+  chat from the pull-request inbox attaches that pull request's repository on
+  its branch.
+- **Repository index cost and agent detach**: the Repos tab shows each
+  repository's indexed files, chunks, memory, and refresh time, agents can
+  detach a repository with `detach_repository`, and HTTPS clones from a
+  signed-in GitHub host use that account.
+
 ### Fixed
 
 - **Pull requests in chats with several repositories**: pull-request

@@ -1404,6 +1404,9 @@ pub struct WorkspaceRepositoryClone {
     pub workspace_dir: PathBuf,
     pub url: String,
     pub name: Option<String>,
+    /// `(host, token)` of each signed-in GitHub account. An HTTPS clone from
+    /// one of these hosts authenticates as that account.
+    pub github_tokens: Vec<(String, String)>,
     pub cancel: tokio_util::sync::CancellationToken,
 }
 
@@ -4099,9 +4102,16 @@ impl ToolExecutor for LocalToolExecutor {
         let workspace_dir = request.workspace_dir.clone();
         let url = request.url.clone();
         let name = request.name.clone();
+        let github_tokens = request.github_tokens.clone();
         let cancel = request.cancel.clone();
         tokio::task::spawn_blocking(move || {
-            clone::clone_into_workspace(&workspace_dir, &url, name.as_deref(), &cancel)
+            clone::clone_into_workspace(
+                &workspace_dir,
+                &url,
+                name.as_deref(),
+                &github_tokens,
+                &cancel,
+            )
         })
         .await
         .map_err(|error| format!("clone worker failed: {error}"))?

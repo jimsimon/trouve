@@ -38,16 +38,28 @@ type OrganizedSessionListItem = SessionListItem & WorkspaceSessionListFields & {
   readonly pullRequestBadge: SessionPullRequestBadge | undefined;
 };
 
+/** `memberWorkspaces` maps single-repository workspaces folded into this
+ * list's workspace directory to their repository name (ADR 0059). Their
+ * chats are listed here too, labelled with that repository. */
 export const enrichWorkspaceSessions = (
   store: Pick<AppStore, "sessionMetadata" | "sessionPullRequests">,
   sessions: readonly SessionListItem[],
   workspaceId: string,
+  memberWorkspaces: ReadonlyMap<string, string> = new Map(),
 ): readonly OrganizedSessionListItem[] => sessions
-  .filter((session) => workspaceId === "" || session.workspaceId === workspaceId)
+  .filter((session) =>
+    workspaceId === ""
+    || session.workspaceId === workspaceId
+    || memberWorkspaces.has(session.workspaceId)
+  )
   .map((session) => {
     const pullRequests = store.sessionPullRequests(session.id);
+    const memberRepository = memberWorkspaces.get(session.workspaceId);
     return {
       ...session,
+      ...(memberRepository === undefined || session.repositories.length > 0
+        ? {}
+        : { repositories: [memberRepository] }),
       createdAt: store.sessionMetadata(session.id)?.created_at ?? session.updatedAt,
       pullRequestKind: pullRequestKind(pullRequests),
       pullRequestBadge: visibleSessionPullRequestBadge(pullRequests),
@@ -59,6 +71,7 @@ export const enrichWorkspaceSessions = (
 export class TrouveSessionList extends withSignalTracking(LitElement) {
   static override properties = {
     workspaceId: { type: String, attribute: "workspace-id" },
+    memberWorkspaces: { attribute: false },
     showArchived: { type: Boolean, attribute: "show-archived" },
     grouping: { type: String },
     ordering: { type: String },
@@ -69,6 +82,8 @@ export class TrouveSessionList extends withSignalTracking(LitElement) {
   };
 
   workspaceId = "";
+  /** Folded single-repository workspaces whose chats this list also shows. */
+  memberWorkspaces: ReadonlyMap<string, string> = new Map();
   showArchived = false;
   grouping: WorkspaceSessionGrouping = "repository";
   ordering: WorkspaceSessionOrdering = "updated";
@@ -145,9 +160,16 @@ export class TrouveSessionList extends withSignalTracking(LitElement) {
     const selectedSessionId =
       currentRoute?.kind === "session" ? currentRoute.sessionId : undefined;
     const now = Date.now();
-    const organizedSessions = enrichWorkspaceSessions(store, sessions, this.workspaceId);
+    const organizedSessions = enrichWorkspaceSessions(
+      store,
+      sessions,
+      this.workspaceId,
+      this.memberWorkspaces,
+    );
     const groups = organizeWorkspaceSessions(organizedSessions, {
-      workspaceId: this.workspaceId,
+      // Chats of folded workspaces were already selected above; filtering
+      // by this list's own workspace again would drop them.
+      workspaceId: this.memberWorkspaces.size === 0 ? this.workspaceId : "",
       grouping: this.grouping,
       ordering: this.ordering,
       statusFilter: this.statusFilter,

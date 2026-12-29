@@ -264,6 +264,7 @@ impl IntoResponse for ApiError {
         WorkspaceSearchResults,
         trouve_protocol::WorkspaceSearchRepository,
         trouve_protocol::WorkspaceSearchHit,
+        trouve_protocol::RepositoryIndexStatus,
         BranchList,
         CreateSessionRequest,
         Session,

@@ -130,7 +130,7 @@ import {
   THEME_NAMES,
   type ThemePreference,
 } from "@trouve-ai/ui-foundation/theme-controller";
-import { AppStore } from "../state/app-store.js";
+import { AppStore, type SessionListItem } from "../state/app-store.js";
 import { createSignal, readSignal, withSignalTracking } from "@trouve-ai/ui-foundation/reactivity";
 import { inboxRecoverySession } from "../state/session-inbox-model.js";
 import {
@@ -203,6 +203,11 @@ import {
 } from "../components/workspace-session-list-model.js";
 import { organizeWorkspaceList } from "../components/workspace-list-model.js";
 import {
+  foldedRepositoryName,
+  newChatWorkspaceId,
+  workspaceDirectoryLayout,
+} from "../components/workspace-directory-model.js";
+import {
   fontAwesomeIcon,
   type FontAwesomeIconName,
 } from "@trouve-ai/ui-foundation/font-awesome-icon";
@@ -233,6 +238,8 @@ const INSPECTION_PANELS = [
   "pr",
   "terminal",
 ] as const satisfies readonly InspectionPanel[];
+
+const NO_MEMBER_WORKSPACES: ReadonlyMap<string, string> = new Map();
 
 const GITHUB_REFRESH_INTERVAL_MS = 30_000;
 const SLEEP_ACTIVITY_RECONCILE_INTERVAL_MS = 15_000;
@@ -452,6 +459,10 @@ export class TrouveApp extends withSignalTracking(LitElement) {
   #newSessionError = "";
   #newSessionWorkspaceId = "";
   #newSessionPreferredBaseRef = "";
+  /** Repository a chat in the workspace directory starts with attached, on
+   * `#newSessionPreferredBaseRef` as its base (for example a pull request's
+   * branch). Empty when the chat starts with no repository. */
+  #newSessionRepository = "";
   #newSessionBranches: readonly string[] = [];
   #newSessionBaseRef = "";
   #newSessionBranchesPending = false;
@@ -1483,7 +1494,13 @@ export class TrouveApp extends withSignalTracking(LitElement) {
     this.requestUpdate();
   }
 
-  #showNewSession(workspaceId?: string, preferredBaseRef = ""): void {
+  #showNewSession(workspaceId?: string, preferredBaseRef = "", repository = ""): void {
+    // With a workspace directory, every new chat starts there; a repository
+    // is attached to the chat rather than chosen as its workspace.
+    workspaceId = newChatWorkspaceId(
+      workspaceDirectoryLayout(readSignal(this.#store.workspaces)),
+      workspaceId,
+    );
     const currentRouteKey = routeKey(readSignal(this.#router.route));
     let opening = openNewSessionSetupForWorkspace(
       this.#newSessionSetup,
@@ -1521,6 +1538,7 @@ export class TrouveApp extends withSignalTracking(LitElement) {
       this.#newSessionWorkspaceId = workspace.id;
       this.#resetNewSessionOptionsForWorkspace(workspace.id);
       this.#newSessionPreferredBaseRef = preferredBaseRef;
+      this.#newSessionRepository = repository;
     } else {
       this.#shellNotice = "";
     }
@@ -2478,8 +2496,15 @@ export class TrouveApp extends withSignalTracking(LitElement) {
     const workspaceId = retainedCreateRequest?.workspaceId
       ?? String(data.get("workspace_id") ?? "");
     const prompt = String(data.get("prompt") ?? "").trim();
+    // A chat in the workspace directory has no base of its own; a base only
+    // applies to the one repository it starts with attached.
+    const repository = retainedCreateRequest === undefined
+      ? (this.#workspaceIsDirectory(workspaceId) ? this.#newSessionRepository : "")
+      : (retainedCreateRequest.repository ?? "");
     const baseRef = retainedCreateRequest?.baseRef
-      ?? String(data.get("base_ref") ?? "");
+      ?? (this.#workspaceIsDirectory(workspaceId)
+        ? (repository === "" ? "" : this.#newSessionPreferredBaseRef)
+        : String(data.get("base_ref") ?? ""));
     const fetchLatest = retainedCreateRequest?.fetchLatest
       ?? data.get("fetch_latest") === "on";
     if (
@@ -2512,6 +2537,7 @@ export class TrouveApp extends withSignalTracking(LitElement) {
       title,
       baseRef,
       fetchLatest,
+      ...(repository === "" ? {} : { repository }),
     };
     this.#newSessionSetup = beginNewSessionSubmission(
       this.#newSessionSetup,
@@ -2535,6 +2561,9 @@ export class TrouveApp extends withSignalTracking(LitElement) {
           ? {}
           : { base_ref: submittedCreateRequest.baseRef }),
         fetch_latest: submittedCreateRequest.fetchLatest,
+        ...(submittedCreateRequest.repository === undefined
+          ? {}
+          : { repositories: [submittedCreateRequest.repository] }),
       });
     } catch {
       this.#newSessionSetup = navigateNewSessionSetup(
@@ -2649,11 +2678,11 @@ export class TrouveApp extends withSignalTracking(LitElement) {
   async #navigateToPullRequestChat(
     detail: PullRequestChatDetail,
   ): Promise<void> {
-    const session = readSignal(this.#store.sessions).find((candidate) =>
-      candidate.workspaceId === detail.workspaceId &&
-      candidate.branch === detail.branch);
+    const session = this.#sessionForPullRequest(detail);
     if (session === undefined) {
-      this.#showNewSession(detail.workspaceId, detail.branch);
+      const target = await this.#pullRequestChatTarget(detail);
+      if (target === undefined) return;
+      this.#showNewSession(target.workspaceId, detail.branch, target.repository);
       return;
     }
     const resume = readSignal(this.#resume.current);
@@ -2666,6 +2695,45 @@ export class TrouveApp extends withSignalTracking(LitElement) {
     });
     this.#showMobilePane("thread");
     this.requestUpdate();
+  }
+
+  /** The chat that already works on a pull request's branch. A session
+   * branch is unique to its chat, so a chat in the workspace directory
+   * matches even when the pull request is filed under a single-repository
+   * workspace for the same checkout. */
+  #sessionForPullRequest(detail: PullRequestChatDetail): SessionListItem | undefined {
+    const sessions = readSignal(this.#store.sessions);
+    return sessions.find((candidate) =>
+      candidate.workspaceId === detail.workspaceId && candidate.branch === detail.branch)
+      ?? (detail.branch.startsWith("trouve/")
+        ? sessions.find((candidate) => candidate.branch === detail.branch)
+        : undefined);
+  }
+
+  /** Where a new chat for a pull request starts. With a workspace directory
+   * that is the directory, with the pull request's repository attached on
+   * its branch; otherwise the pull request's own workspace. */
+  async #pullRequestChatTarget(
+    detail: PullRequestChatDetail,
+  ): Promise<{ readonly workspaceId: string; readonly repository: string } | undefined> {
+    const directory = workspaceDirectoryLayout(readSignal(this.#store.workspaces)).directory;
+    if (directory === undefined) return { workspaceId: detail.workspaceId, repository: "" };
+    const wanted = (detail.repository ?? "").toLowerCase();
+    try {
+      const listed = await this.#protocolClient.workspaceRepositories(directory.id);
+      const local = listed.repositories.find((repository) =>
+        repository.remote != null
+        && `${repository.remote.owner}/${repository.remote.name}`.toLowerCase() === wanted
+      );
+      if (local !== undefined) return { workspaceId: directory.id, repository: local.name };
+    } catch {
+      // Reported below: without the catalog the repository cannot be found.
+    }
+    this.#shellNotice = wanted === ""
+      ? "This pull request's repository could not be identified."
+      : `${detail.repository} is not in the workspace directory yet. Clone it from a chat's Repos tab first.`;
+    this.requestUpdate();
+    return undefined;
   }
 
   readonly #fixPullRequestReview = (
@@ -2684,19 +2752,20 @@ export class TrouveApp extends withSignalTracking(LitElement) {
     this.#pullRequestActionPending = true;
     this.#shellNotice = "Starting a code thread for the review fix…";
     this.requestUpdate();
-    let session = readSignal(this.#store.sessions).find((candidate) =>
-      candidate.workspaceId === detail.workspaceId &&
-      candidate.branch === detail.branch);
+    let session = this.#sessionForPullRequest(detail);
     let sessionId = session?.id;
     let createdSession: Awaited<ReturnType<ProtocolClient["createSession"]>> | undefined;
     try {
       if (sessionId === undefined) {
         const title = NEW_SESSION_TITLE_FALLBACK;
+        const target = await this.#pullRequestChatTarget(detail);
+        if (target === undefined) return;
         createdSession = await this.#protocolClient.createSession({
-          workspace_id: detail.workspaceId,
+          workspace_id: target.workspaceId,
           title,
           base_ref: detail.branch,
           fetch_latest: true,
+          ...(target.repository === "" ? {} : { repositories: [target.repository] }),
         });
         this.#store.upsertSessionMetadata(createdSession);
         this.#upgradeTitleInBackground(
@@ -3107,7 +3176,23 @@ export class TrouveApp extends withSignalTracking(LitElement) {
     readSignal(this.#workspaceOrder.order);
     const orderedWorkspaces = this.#workspaceOrder.ordered(knownWorkspaces);
     const workspaceListPreferences = readSignal(this.#workspaceListPreferences.current);
-    const workspaceGroups = organizeWorkspaceList(orderedWorkspaces, workspaceListPreferences.grouping);
+    // With a workspace directory, chats live there: single-repository
+    // workspaces for its child folders fold into it, and the rest are listed
+    // apart as other repositories that start no new chats (ADR 0059).
+    const directoryLayout = workspaceDirectoryLayout(orderedWorkspaces);
+    const workspaceDirectory = directoryLayout.directory;
+    const foldedRepositories = new Map(
+      directoryLayout.folded.map((workspace) => [workspace.id, foldedRepositoryName(workspace)]),
+    );
+    const otherWorkspaceIds = new Set(
+      workspaceDirectory === undefined ? [] : directoryLayout.others.map((workspace) => workspace.id),
+    );
+    const workspaceGroups = organizeWorkspaceList(
+      workspaceDirectory === undefined
+        ? orderedWorkspaces
+        : [workspaceDirectory, ...directoryLayout.others],
+      workspaceListPreferences.grouping,
+    );
     const displayedWorkspaces = workspaceGroups.flatMap(({ workspaces }) => workspaces);
     const workspaceReorderingEnabled = workspaceGroups.every(
       ({ workspaces }) => workspaces.length === 1,
@@ -3250,7 +3335,7 @@ export class TrouveApp extends withSignalTracking(LitElement) {
             <button class="navigation-icon-button" type="button" aria-label="Settings" data-tooltip="Settings" aria-current=${route.kind === "settings" ? "page" : "false"} @click=${() => { this.#router.navigate({ kind: "settings" }); this.#showMobilePane("thread"); }}>${fontAwesomeIcon("gear", { className: "settings-link-icon" })}</button>
           </div>
           <div class="workspace-list-heading">
-            <h2>Workspaces</h2>
+            <h2>${workspaceDirectory === undefined ? "Workspaces" : "Chats"}</h2>
             <span class="workspace-list-options-wrap">
               <button
                 class="workspace-list-options-button"
@@ -3323,6 +3408,7 @@ export class TrouveApp extends withSignalTracking(LitElement) {
               class="workspace-open-button"
               type="button"
               aria-label="Open workspace"
+              ?hidden=${workspaceDirectory !== undefined}
               title=${directoryPickerAvailable
                 ? "Choose a repository folder"
                 : "Browse is unavailable here; register a server-host path in Settings"}
@@ -3347,7 +3433,14 @@ export class TrouveApp extends withSignalTracking(LitElement) {
                 @dragover=${this.#keepWorkspaceDropActive}
                 @drop=${(event: DragEvent) => this.#dropWorkspace(event, workspace.id)}
               ></div>`;
+              const startsOtherRepositories = otherWorkspaceIds.has(workspace.id)
+                && !displayedWorkspaces
+                  .slice(0, index)
+                  .some((earlier) => otherWorkspaceIds.has(earlier.id));
               return html`
+                ${startsOtherRepositories
+                  ? html`<h3 class="repository-group-heading other-repositories-heading" title="Repositories outside the workspace directory keep their chats but start no new ones">Other repositories</h3>`
+                  : nothing}
                 ${repositoryGroup?.first
                   ? html`<h3 id=${repositoryGroup.headingId} class="repository-group-heading">${repositoryGroup.label}</h3>`
                   : nothing}
@@ -3467,17 +3560,22 @@ export class TrouveApp extends withSignalTracking(LitElement) {
                           </span>`
                         : nothing}
                     </span>
-                    <button
+                    ${otherWorkspaceIds.has(workspace.id)
+                      ? nothing
+                      : html`<button
                       class="workspace-new-session"
                       type="button"
                       aria-label=${`New session in ${workspace.name}`}
                       title=${`New session in ${workspace.name}`}
                       @click=${() => this.#showNewSession(workspace.id)}
-                    >${fontAwesomeIcon("plus")}</button>
+                    >${fontAwesomeIcon("plus")}</button>`}
                   </header>
                   <trouve-session-list
                     id=${`workspace-sessions-${index}`}
                     workspace-id=${workspace.id}
+                    .memberWorkspaces=${workspace.id === workspaceDirectory?.id
+                      ? foldedRepositories
+                      : NO_MEMBER_WORKSPACES}
                     .showArchived=${this.#showArchivedWorkspaceIds.has(workspace.id)}
                     .grouping=${workspaceListPreferences.grouping}
                     .ordering=${workspaceListPreferences.ordering}
@@ -3764,7 +3862,7 @@ export class TrouveApp extends withSignalTracking(LitElement) {
               />
             </label>
             <div class="dialog-option-grid">
-              <label class="new-session-workspace">
+              <label class="new-session-workspace" ?hidden=${workspaceDirectory !== undefined}>
                 <span>Workspace</span>
                 <select
                   name="workspace_id"
@@ -3781,7 +3879,13 @@ export class TrouveApp extends withSignalTracking(LitElement) {
               </label>
               ${this.#workspaceIsDirectory(this.#newSessionWorkspaceId)
                 ? html`<p class="new-session-branch new-session-repositories-note">
-                    Repositories are attached as the chat needs them.
+                    ${this.#newSessionRepository === ""
+                      ? "Repositories are attached as the chat needs them."
+                      : `Starts with ${this.#newSessionRepository} attached${
+                        this.#newSessionPreferredBaseRef === ""
+                          ? ""
+                          : ` on ${this.#newSessionPreferredBaseRef}`
+                      }.`}
                   </p>`
                 : html`<label class="new-session-branch">
                 <span>Branch</span>
@@ -3966,7 +4070,11 @@ export class TrouveApp extends withSignalTracking(LitElement) {
                       this.requestUpdate();
                     }}
                   ></trouve-model-options-editor>`}
-              <label class="dialog-checkbox new-session-fetch">
+              <label
+                class="dialog-checkbox new-session-fetch"
+                ?hidden=${this.#workspaceIsDirectory(this.#newSessionWorkspaceId)
+                  && this.#newSessionRepository === ""}
+              >
                 ${this.#newSessionSetup.createRequest === undefined
                   ? html`<input
                       name="fetch_latest"

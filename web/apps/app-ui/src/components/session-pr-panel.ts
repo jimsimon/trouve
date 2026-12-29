@@ -99,6 +99,22 @@ const humanize = (value: string): string => {
   return text === "" ? "Unknown" : `${text[0]?.toUpperCase() ?? ""}${text.slice(1)}`;
 };
 
+/** `owner/name#number`: a pull request's identity within one chat. */
+export const pullRequestOptionValue = (
+  pr: Pick<ProtocolPrInfo, "repository" | "number">,
+): string => `${pr.repository}#${pr.number}`;
+
+export const parsePullRequestOptionValue = (value: string): [string | undefined, number] => {
+  const separator = value.lastIndexOf("#");
+  if (separator < 0) return [undefined, Number(value)];
+  return [value.slice(0, separator), Number(value.slice(separator + 1))];
+};
+
+/** Whether the list needs each pull request's repository spelled out. */
+export const pullRequestsSpanRepositories = (
+  prs: readonly Pick<ProtocolPrInfo, "repository">[],
+): boolean => new Set(prs.map((pr) => pr.repository)).size > 1;
+
 const formInput = (form: HTMLFormElement, name: string): string => {
   const control = form.elements.namedItem(name);
   return control instanceof HTMLInputElement
@@ -369,6 +385,9 @@ export class TrouveSessionPrPanel extends withSignalTracking(LitElement) {
   #repositorySetupRequired = false;
   #githubReauthenticationRequired = false;
   #selectedPrNumber: number | undefined;
+  /** Repository (`owner/name`) of the selected pull request. Numbers are only
+   * unique within a repository, and a chat can have several attached. */
+  #selectedPrRepository: string | undefined;
   #loadedPrProjectionKey = "";
   #loadedDetailSections = new Set<ProtocolPrDetailSection>();
   #createOpen = false;
@@ -429,7 +448,7 @@ export class TrouveSessionPrPanel extends withSignalTracking(LitElement) {
       return html`<div class="empty" role="status">Select a session to view pull requests.</div>`;
     }
     const prs = this.#currentPullRequests();
-    const selectedPr = prs.find((pr) => pr.number === this.#selectedPrNumber) ?? prs[0];
+    const selectedPr = prs.find((pr) => this.#isSelectedPr(pr)) ?? prs[0];
     const store = this.#store.value;
     const session = store?.session(sessionId);
     const accountLists = store === undefined
@@ -531,13 +550,16 @@ export class TrouveSessionPrPanel extends withSignalTracking(LitElement) {
           ? html`
               <select
                 aria-label="Pull request"
-                .value=${String(selectedPr?.number ?? "")}
-                @change=${(event: Event) => void this.#selectPr(
-                  Number((event.currentTarget as HTMLSelectElement).value),
-                )}
+                .value=${selectedPr === undefined ? "" : pullRequestOptionValue(selectedPr)}
+                @change=${(event: Event) => {
+                  const [repository, number] = parsePullRequestOptionValue(
+                    (event.currentTarget as HTMLSelectElement).value,
+                  );
+                  void this.#selectPr(number, repository);
+                }}
               >
                 ${prs.map((pr) => html`
-                  <option value=${pr.number}>${pr.state}${pr.draft ? " · draft" : ""} · #${pr.number} · ${pr.title}</option>
+                  <option value=${pullRequestOptionValue(pr)}>${pr.state}${pr.draft ? " · draft" : ""} · ${pullRequestsSpanRepositories(prs) ? `${pr.repository} ` : ""}#${pr.number} · ${pr.title}</option>
                 `)}
               </select>
             `
@@ -1376,6 +1398,9 @@ export class TrouveSessionPrPanel extends withSignalTracking(LitElement) {
    * shared by two attached repositories stays unambiguous. */
   #pullRequestRepository(number: number): string | undefined {
     if (this.#attachedRepositories().length === 0) return undefined;
+    if (number === this.#selectedPrNumber && this.#selectedPrRepository !== undefined) {
+      return this.#selectedPrRepository;
+    }
     return this.#currentPullRequests().find((pr) => pr.number === number)?.repository;
   }
 
@@ -1429,10 +1454,11 @@ export class TrouveSessionPrPanel extends withSignalTracking(LitElement) {
 
   #syncProjectedSelection(): void {
     const prs = this.#currentPullRequests();
-    const selected = prs.find((pr) => pr.number === this.#selectedPrNumber) ?? prs[0];
+    const selected = prs.find((pr) => this.#isSelectedPr(pr)) ?? prs[0];
     const key = prProjectionKey(selected);
     if (key === this.#loadedPrProjectionKey) return;
     this.#selectedPrNumber = selected?.number;
+    this.#selectedPrRepository = selected?.repository;
     this.#loadedPrProjectionKey = key;
     this.#detailGeneration += 1;
     this.#detail = undefined;
@@ -1499,11 +1525,18 @@ export class TrouveSessionPrPanel extends withSignalTracking(LitElement) {
     }
   }
 
-  async #selectPr(number: number): Promise<void> {
+  #isSelectedPr(pr: ProtocolPrInfo): boolean {
+    return pr.number === this.#selectedPrNumber
+      && (this.#selectedPrRepository === undefined
+        || pr.repository === this.#selectedPrRepository);
+  }
+
+  async #selectPr(number: number, repository?: string): Promise<void> {
     if (!Number.isSafeInteger(number) || number <= 0) return;
     this.#selectedPrNumber = number;
+    this.#selectedPrRepository = repository;
     this.#loadedPrProjectionKey = prProjectionKey(
-      this.#currentPullRequests().find((pr) => pr.number === number),
+      this.#currentPullRequests().find((pr) => this.#isSelectedPr(pr)),
     );
     this.#detail = undefined;
     this.#loadedDetailSections.clear();
@@ -1596,14 +1629,14 @@ export class TrouveSessionPrPanel extends withSignalTracking(LitElement) {
       const created = await services.protocol.createSessionPr(sessionId, request, repository);
       if (sessionId !== this.#effectiveSessionId) return;
       const prs = [created, ...this.#currentPullRequests().filter((pr) =>
-        pr.number !== created.number
+        pr.number !== created.number || pr.repository !== created.repository
       )];
       this.#prs = prs;
       this.#store.value?.replaceSessionPullRequests(sessionId, prs);
       form.reset();
       this.#createOpen = false;
       this.#setNotice("Pull request created.", false);
-      await this.#selectPr(created.number);
+      await this.#selectPr(created.number, created.repository);
     } catch (cause) {
       this.#setNotice(cause instanceof Error ? cause.message : "The pull request could not be created.", true);
     } finally {
@@ -1844,6 +1877,7 @@ export class TrouveSessionPrPanel extends withSignalTracking(LitElement) {
     this.#prs = [];
     this.#detail = undefined;
     this.#selectedPrNumber = undefined;
+    this.#selectedPrRepository = undefined;
     this.#loadedPrProjectionKey = "";
     this.#loadedDetailSections.clear();
     this.#createOpen = false;
@@ -1880,6 +1914,7 @@ export class TrouveSessionPrPanel extends withSignalTracking(LitElement) {
     const sessionId = this.#effectiveSessionId;
     if (sessionId !== "") this.#store.value?.clearSessionPullRequests(sessionId);
     this.#selectedPrNumber = undefined;
+    this.#selectedPrRepository = undefined;
     this.#createOpen = false;
     this.#loadError = false;
     this.#notice = "";

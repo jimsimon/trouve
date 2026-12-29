@@ -2253,7 +2253,9 @@ impl Engine {
             side_effect_started |= tool_calls.iter().any(|call| match call.name.as_str() {
                 "ask_question" | "search_transcript" | "spawn_output" | "list_repositories"
                 | "search_workspace" => false,
-                "spawn_thread" | "spawn_session" | "attach_repository" => true,
+                "spawn_thread" | "spawn_session" | "attach_repository" | "detach_repository" => {
+                    true
+                }
                 _ => self.executor.tool_mutates(&call.name) != Some(false),
             });
             // Keep the same read-only concurrency and mutation barriers used
@@ -2750,6 +2752,8 @@ impl Engine {
             HashMap::<String, (String, serde_json::Value, PullRequestCreationRequest)>::new();
         let mut tool_started_at = HashMap::<String, Instant>::new();
         let mut github_creation_output = HashMap::<String, String>::new();
+        // Repository each pull-request creator targets; see `run_backend_turn`.
+        let mut creator_repositories = HashMap::<String, (String, String, String)>::new();
         let mut vendor_threads = HashMap::<String, String>::new();
         if let Some(vendor_session_id) = active_vendor_session.as_ref() {
             vendor_threads.insert(vendor_session_id.clone(), thread.id.clone());
@@ -3091,6 +3095,8 @@ impl Engine {
                             self.pull_request_creation_target(session, &tool, &args)?
                         {
                             creation_request = target.request;
+                            creator_repositories
+                                .insert(call_id.clone(), target.repository.clone());
                             *github_repository = Some(target.repository);
                         }
                     }
@@ -3379,9 +3385,11 @@ impl Engine {
                         None => None,
                     };
                     let mut verification = None;
+                    let creator_repository = creator_repositories
+                        .remove(&call_id)
+                        .or_else(|| github_repository.clone());
                     if ok
-                        && let Some(repository @ (host, owner, repo)) =
-                            github_repository.as_ref()
+                        && let Some(repository @ (host, owner, repo)) = &creator_repository
                         && let Some((_, _, request)) = tool_calls.get(&call_id)
                     {
                         if !matches!(request, PullRequestCreationRequest::Rejected) {

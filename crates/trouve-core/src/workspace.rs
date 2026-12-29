@@ -82,6 +82,7 @@ pub fn describe_repository(workspace_dir: &Path, name: &str) -> Option<Workspace
         origin_url,
         remote,
         search_excluded: false,
+        index: None,
     })
 }
 
@@ -99,14 +100,33 @@ pub fn discover(workspace_dir: &Path) -> std::io::Result<Vec<WorkspaceRepository
 pub struct CloneSource {
     pub url: String,
     pub default_name: String,
+    /// Host of an `https://` source, which a signed-in account's token can
+    /// authenticate. `None` for SSH sources, which use the machine's keys.
+    pub https_host: Option<String>,
+}
+
+/// Whether the repositories already in the workspace directory are mostly
+/// cloned over SSH. A new clone follows suit, so later fetches and pushes
+/// from it authenticate the same way the user's other repositories do.
+pub fn prefers_ssh(workspace_dir: &Path) -> bool {
+    let (mut ssh, mut https) = (0, 0);
+    for name in repository_names(workspace_dir).unwrap_or_default() {
+        match git::remote_url(&workspace_dir.join(name), "origin") {
+            Some(url) if url.starts_with("https://") || url.starts_with("http://") => https += 1,
+            Some(url) if url.starts_with("ssh://") || url.contains('@') => ssh += 1,
+            _ => {}
+        }
+    }
+    ssh > https
 }
 
 /// Accept only network clone sources: `https://`, `ssh://`, the scp-like
 /// `user@host:path`, or a GitHub `owner/name` shorthand. Local paths,
 /// `file://`, and helper transports (`ext::`, `fd::`) are refused, so a
 /// clone can neither copy an arbitrary host directory into the workspace
-/// nor run a transport command.
-pub fn clone_source(input: &str) -> Result<CloneSource, String> {
+/// nor run a transport command. A shorthand expands to SSH when
+/// `prefer_ssh`, otherwise to HTTPS.
+pub fn clone_source(input: &str, prefer_ssh: bool) -> Result<CloneSource, String> {
     let input = input.trim();
     let allowed_path = |path: &str| {
         !path.is_empty()
@@ -143,10 +163,12 @@ pub fn clone_source(input: &str) -> Result<CloneSource, String> {
         && is_valid_repository_name(owner)
         && is_valid_repository_name(name.trim_end_matches(".git"))
     {
-        format!(
-            "https://github.com/{owner}/{}.git",
-            name.trim_end_matches(".git")
-        )
+        let name = name.trim_end_matches(".git");
+        if prefer_ssh {
+            format!("git@github.com:{owner}/{name}.git")
+        } else {
+            format!("https://github.com/{owner}/{name}.git")
+        }
     } else {
         return Err(format!(
             "unsupported clone source {input:?}; pass an https://, ssh://, or git@host:path URL, \
@@ -162,7 +184,15 @@ pub fn clone_source(input: &str) -> Result<CloneSource, String> {
     if !is_valid_repository_name(&default_name) {
         return Err(format!("cannot derive a directory name from {input}"));
     }
-    Ok(CloneSource { url, default_name })
+    let https_host = url
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next())
+        .map(|host| host.rsplit('@').next().unwrap_or(host).to_ascii_lowercase());
+    Ok(CloneSource {
+        url,
+        default_name,
+        https_host,
+    })
 }
 
 /// First heading or non-empty line of the repository's README, bounded.
@@ -318,8 +348,21 @@ mod tests {
 
     #[test]
     fn clone_sources_are_network_urls_or_github_shorthand() {
-        let source =
-            |input: &str| clone_source(input).map(|source| (source.url, source.default_name));
+        let source = |input: &str| {
+            clone_source(input, false).map(|source| (source.url, source.default_name))
+        };
+        // A shorthand follows the protocol the user's other repositories use,
+        // and only an HTTPS source can carry a signed-in account's token.
+        let shorthand = clone_source("acme/site.io", true).unwrap();
+        assert_eq!(shorthand.url, "git@github.com:acme/site.io.git");
+        assert_eq!(shorthand.https_host, None);
+        assert_eq!(
+            clone_source("https://GitHub.com/acme/site.io", false)
+                .unwrap()
+                .https_host
+                .as_deref(),
+            Some("github.com")
+        );
         assert_eq!(
             source("acme/site.io").unwrap(),
             (
@@ -357,7 +400,7 @@ mod tests {
             "https://github.com/acme/widgets;id",
             "git@github.com:acme/widgets --upload-pack=id",
         ] {
-            assert!(clone_source(refused).is_err(), "{refused:?}");
+            assert!(clone_source(refused, false).is_err(), "{refused:?}");
         }
     }
 

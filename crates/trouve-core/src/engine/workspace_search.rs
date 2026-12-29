@@ -216,6 +216,7 @@ impl Engine {
                 workspace_dir: PathBuf::from(&workspace.path),
                 url: request.url,
                 name: request.name,
+                github_tokens: self.github_account_tokens(),
                 cancel,
             })
             .await
@@ -223,6 +224,28 @@ impl Engine {
         // Announce the new repository and index it.
         self.workspace_repositories(&workspace.id, None).await?;
         self.described_workspace_repository(&workspace, &name)
+    }
+
+    /// What the workspace search cache holds for one repository checkout.
+    pub(super) fn workspace_index_status(
+        &self,
+        repository: &str,
+    ) -> Option<trouve_protocol::RepositoryIndexStatus> {
+        let status = self.workspace_index_cache.loaded_status(repository)?;
+        Some(trouve_protocol::RepositoryIndexStatus {
+            indexed_files: status.indexed_files as u64,
+            chunks: status.total_chunks as u64,
+            memory_bytes: status.heap_bytes as u64,
+            refresh_ms: status.refresh.as_millis() as u64,
+        })
+    }
+
+    /// `(host, token)` of every signed-in GitHub account.
+    pub(super) fn github_account_tokens(&self) -> Vec<(String, String)> {
+        self.github_hosts()
+            .into_iter()
+            .filter_map(|(host, _)| self.github_token(&host).map(|token| (host, token)))
+            .collect()
     }
 
     /// Change one repository's workspace settings.
@@ -268,6 +291,7 @@ impl Engine {
             .store
             .search_excluded_repositories(&workspace.id)?
             .contains(name);
+        repository.index = self.workspace_index_status(&repository.path);
         Ok(repository)
     }
 
@@ -280,11 +304,7 @@ impl Engine {
         query: Option<&str>,
     ) -> Result<Vec<RemoteRepository>, EngineError> {
         let local = self.workspace_repositories(workspace_id, None).await?;
-        let accounts = self
-            .github_hosts()
-            .into_iter()
-            .filter_map(|(host, _)| self.github_token(&host).map(|token| (host, token)))
-            .collect::<Vec<_>>();
+        let accounts = self.github_account_tokens();
         if accounts.is_empty() {
             return Err(EngineError::BadRequest(
                 "no GitHub account is signed in; sign in under Settings → Integrations".into(),
@@ -317,7 +337,18 @@ impl Engine {
                 "listing GitHub repositories failed: {failure}"
             )));
         }
+        let prefer_ssh = {
+            let directory = PathBuf::from(&self.directory_workspace(workspace_id)?.path);
+            tokio::task::spawn_blocking(move || crate::workspace::prefers_ssh(&directory))
+                .await
+                .unwrap_or(false)
+        };
         for repository in &mut repositories {
+            repository.preferred_url = if prefer_ssh {
+                repository.ssh_url.clone()
+            } else {
+                repository.clone_url.clone()
+            };
             repository.local_name = local
                 .repositories
                 .iter()

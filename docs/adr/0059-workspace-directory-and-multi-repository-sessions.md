@@ -37,6 +37,11 @@ them.
   clones are single-repository by nature, and repositories registered before
   this ADR that live outside the workspace directory stay usable for their
   existing sessions but accept no new ones.
+- Folding is presentation, not migration. A `repository` workspace whose
+  folder is a child of the workspace directory keeps its rows and sessions
+  unchanged; clients list its chats under the workspace directory and start
+  every new chat there. Rewriting those sessions' workspace would also change
+  where their instructions, personas, and MCP configuration are read from.
 
 ### Session root and mounts
 
@@ -94,6 +99,12 @@ them.
 - Cloning is the one sanctioned write outside a session root. It goes through
   `ToolExecutor`, requires approval, and may only create a new immediate child
   of the workspace directory. It never modifies an existing checkout.
+- An HTTPS clone from a host the user is signed in to authenticates with that
+  account. The token is passed to the one git process as a host-scoped header
+  in its environment and is never written to the clone. Later fetches and
+  pushes use the machine's own git credentials, as they do for every other
+  session, so an `owner/name` shorthand follows the protocol the directory's
+  existing repositories use.
 
 ### Search and confidentiality
 

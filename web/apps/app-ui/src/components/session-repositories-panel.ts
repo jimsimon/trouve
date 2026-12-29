@@ -53,6 +53,7 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
     .repository-copy { min-width: 0; display: grid; gap: 2px; }
     .repository-copy strong { overflow: hidden; color: var(--trouve-text-hi); text-overflow: ellipsis; white-space: nowrap; }
     .repository-copy span { overflow: hidden; color: var(--trouve-text-dim); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+    .repository-copy span.index-status { overflow: visible; text-overflow: clip; white-space: normal; }
     .repository-actions { display: flex; align-items: center; gap: 8px; }
     .repository-actions label { display: flex; align-items: center; gap: 4px; color: var(--trouve-text-dim); font-size: 11px; white-space: nowrap; }
     .hit { display: grid; gap: 3px; }
@@ -321,7 +322,7 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
         </section>
         <section class="card" aria-labelledby="repository-clone-title">
           <header><h3 id="repository-clone-title">Clone a repository</h3></header>
-          <p class="note">Adds a new folder to the workspace directory. Accepts an HTTPS or SSH URL, or a GitHub owner/name.</p>
+          <p class="note">Adds a new folder to the workspace directory. Accepts an HTTPS or SSH URL, or a GitHub owner/name. HTTPS clones from GitHub use your signed-in account.</p>
           <form class="inline" @submit=${(event: SubmitEvent) => {
             event.preventDefault();
             const input = (event.currentTarget as HTMLFormElement).elements.namedItem("url");
@@ -343,7 +344,7 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
                       <span>${repository.description ?? (repository.private ? "Private repository" : "")}</span>
                     </span>
                     <span class="repository-actions">
-                      <button type="button" ?disabled=${this.#busy !== ""} @click=${() => void this.#clone(repository.ssh_url)}>Clone</button>
+                      <button type="button" ?disabled=${this.#busy !== ""} @click=${() => void this.#clone(repository.preferred_url)}>Clone</button>
                     </span>
                   </li>`)}</ul>`}
         </section>
@@ -361,6 +362,7 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
             ? `Attached on ${row.sessionBranch}`
             : [row.remote, row.branch].filter((part) => part !== "").join(" · ")}</span>
           ${row.description === "" ? nothing : html`<span>${row.description}</span>`}
+          <span class="index-status">Search index: ${row.indexSummary}</span>
         </span>
         <span class="repository-actions">
           <label title="Include this repository in workspace search">

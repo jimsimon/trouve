@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   cloneCandidates,
   filterRepositoryRows,
+  repositoryIndexSummary,
   repositoryRows,
   searchHitLocation,
 } from "./session-repositories-panel-model.js";
@@ -63,6 +64,7 @@ describe("session repositories panel model", () => {
       private: false,
       clone_url: `https://github.com/acme/${name}.git`,
       ssh_url: `git@github.com:acme/${name}.git`,
+      preferred_url: `git@github.com:acme/${name}.git`,
       ...(local === undefined ? {} : { local_name: local }),
     });
     expect(
@@ -70,6 +72,28 @@ describe("session repositories panel model", () => {
         repo.name_with_owner
       ),
     ).toEqual(["acme/site.io"]);
+  });
+
+  it("summarizes what keeping a repository searchable costs", () => {
+    expect(repositoryIndexSummary({ search_excluded: true })).toBe("Not searched");
+    expect(repositoryIndexSummary({ search_excluded: false })).toBe("Not indexed yet");
+    expect(
+      repositoryIndexSummary({
+        search_excluded: false,
+        index: {
+          indexed_files: 30120,
+          chunks: 412004,
+          memory_bytes: 1.6 * 1024 * 1024 * 1024,
+          refresh_ms: 3300,
+        },
+      }),
+    ).toBe("30,120 files · 412,004 chunks · 1.6 GB · refreshed in 3.3 s");
+    expect(
+      repositoryIndexSummary({
+        search_excluded: false,
+        index: { indexed_files: 1, chunks: 144, memory_bytes: 300_000, refresh_ms: 9 },
+      }),
+    ).toBe("1 file · 144 chunks · 293 KB · refreshed in 9 ms");
   });
 
   it("labels a search hit by path and line", () => {
