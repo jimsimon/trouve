@@ -399,7 +399,11 @@ pub use requests::*;
 // threads and reviewer runs started with them, and automatic model entries
 // keep an option when every route accepts the same values even if vendors
 // word its title or description differently (additive).
-pub const PROTOCOL_VERSION: &str = "9.10";
+// 9.11: workspaces carry a `kind`; a `directory` workspace is the workspace
+// directory whose immediate child repositories are listed by
+// `GET /v1/workspaces/{id}/repositories`, with
+// `workspace.repositories_changed` announcing changes (additive, ADR 0059).
+pub const PROTOCOL_VERSION: &str = "9.11";
 pub const EVENT_CURSOR_HEADER: &str = "x-trouve-event-cursor";
 pub const ERROR_CODE_SESSION_DIFF_TOO_LARGE: &str = "session_diff_too_large";
 pub const ERROR_CODE_GITHUB_REAUTHENTICATION_REQUIRED: &str = "github_reauthentication_required";

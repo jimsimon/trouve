@@ -171,12 +171,29 @@ pub struct GeneratedTitle {
 
 // --- workspaces ----------------------------------------------------------
 
+/// What a workspace's path names (ADR 0059).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceKind {
+    /// The path is one git repository root.
+    #[default]
+    Repository,
+    /// The path is the workspace directory: its immediate child directories
+    /// that are git repositories are the repositories chats work across.
+    Directory,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RegisterWorkspaceRequest {
-    /// Absolute path to a git repository root.
+    /// Absolute path to a git repository root, or to the workspace directory
+    /// when `kind` is `directory`.
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Defaults to `repository`. A server has at most one open `directory`
+    /// workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<WorkspaceKind>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -198,6 +215,48 @@ pub struct WorkspaceListItem {
     pub repository_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_name: Option<String>,
+    #[serde(default)]
+    pub kind: WorkspaceKind,
+}
+
+/// GitHub-style identity parsed from a repository's `origin` remote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RepositoryRemote {
+    pub host: String,
+    pub owner: String,
+    pub name: String,
+}
+
+/// One git repository that is an immediate child of the workspace directory.
+/// Derived from the directory on every listing; never stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WorkspaceRepository {
+    /// Directory name; unique within the workspace directory and the
+    /// repository's identity in every session and tool.
+    pub name: String,
+    /// Absolute path of the user's checkout.
+    pub path: String,
+    /// `origin` remote URL, when one is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RepositoryRemote>,
+    /// Default branch recorded for `origin`, when known locally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    /// Branch currently checked out in the user's checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_branch: Option<String>,
+    /// First heading or line of the repository's README, used for catalog
+    /// matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WorkspaceRepositoryList {
+    pub workspace_id: WorkspaceId,
+    pub repositories: Vec<WorkspaceRepository>,
 }
 
 // --- sessions ------------------------------------------------------------

@@ -553,6 +553,10 @@ pub enum Event {
     GithubPullRequestsUpdated { pull_requests: crate::GithubPrList },
     #[serde(rename = "workspace.closed")]
     WorkspaceClosed { workspace_id: WorkspaceId },
+    /// The set of repositories under the workspace directory changed (one was
+    /// cloned, added, or removed). Clients refetch the repository list.
+    #[serde(rename = "workspace.repositories_changed")]
+    WorkspaceRepositoriesChanged { workspace_id: WorkspaceId },
     #[serde(rename = "session.created")]
     SessionCreated {
         session_id: SessionId,

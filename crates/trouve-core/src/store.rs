@@ -18,6 +18,7 @@ use trouve_protocol::{
     Event, EventEnvelope, GithubPrList, PermissionMode, Scope, Session, SessionAttention,
     SessionOutcome, SessionSummariesSnapshot, SessionSummary, Thread, ThreadStatus,
     ThreadToolDetails, ThreadViewItem, ThreadViewSnapshot, UpdateThreadRequest, Workspace,
+    WorkspaceKind,
 };
 use trouve_thread_view::{MaterializedThreadItem, ThreadProjection};
 
@@ -8084,6 +8085,74 @@ impl Store {
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    /// What a workspace's path names. Unknown ids read as `None`.
+    pub fn workspace_kind(&self, id: &str) -> Result<Option<WorkspaceKind>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT kind FROM workspaces WHERE id = ?1",
+            params![id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map(|kind| kind.map(|kind| workspace_kind_from(&kind)))
+        .map_err(Into::into)
+    }
+
+    /// Insert a workspace of an explicit kind (ADR 0059).
+    pub fn insert_workspace_of_kind(&self, ws: &Workspace, kind: WorkspaceKind) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO workspaces (id, name, path, kind, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                ws.id,
+                ws.name,
+                ws.path,
+                workspace_kind_str(kind),
+                chrono::Utc::now().to_rfc3339()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The open workspace directory, when one is registered. A server has at
+    /// most one.
+    pub fn open_directory_workspace(&self) -> Result<Option<Workspace>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, name, path FROM workspaces
+             WHERE closed = 0 AND kind = 'directory' ORDER BY created_at LIMIT 1",
+            [],
+            |r| {
+                Ok(Workspace {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    path: r.get(2)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Open workspaces with their kind, oldest first.
+    pub fn list_workspaces_with_kind(&self) -> Result<Vec<(Workspace, WorkspaceKind)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, path, kind FROM workspaces WHERE closed = 0 ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                Workspace {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    path: r.get(2)?,
+                },
+                workspace_kind_from(&r.get::<_, String>(3)?),
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn list_workspaces(&self) -> Result<Vec<Workspace>> {
@@ -18133,6 +18202,20 @@ impl Store {
             params![session_id, pos],
         )?;
         Ok(())
+    }
+}
+
+fn workspace_kind_str(kind: WorkspaceKind) -> &'static str {
+    match kind {
+        WorkspaceKind::Repository => "repository",
+        WorkspaceKind::Directory => "directory",
+    }
+}
+
+fn workspace_kind_from(kind: &str) -> WorkspaceKind {
+    match kind {
+        "directory" => WorkspaceKind::Directory,
+        _ => WorkspaceKind::Repository,
     }
 }
 

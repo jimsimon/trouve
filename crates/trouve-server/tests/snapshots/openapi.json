@@ -7,7 +7,7 @@
       "name": "MIT",
       "identifier": "MIT"
     },
-    "version": "9.10"
+    "version": "9.11"
   },
   "paths": {
     "/v1/approvals": {
@@ -5102,6 +5102,63 @@
           }
         }
       }
+    },
+    "/v1/workspaces/{id}/repositories": {
+      "get": {
+        "tags": [],
+        "operationId": "workspace_repositories",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "query",
+            "in": "query",
+            "description": "Match on repository name, remote owner/name, and README description",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceRepositoryList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -9081,6 +9138,25 @@
           },
           {
             "type": "object",
+            "description": "The set of repositories under the workspace directory changed (one was\ncloned, added, or removed). Clients refetch the repository list.",
+            "required": [
+              "workspace_id",
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "workspace.repositories_changed"
+                ]
+              },
+              "workspace_id": {
+                "$ref": "#/components/schemas/String"
+              }
+            }
+          },
+          {
+            "type": "object",
             "required": [
               "session_id",
               "workspace_id",
@@ -12376,6 +12452,17 @@
           "path"
         ],
         "properties": {
+          "kind": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WorkspaceKind",
+                "description": "Defaults to `repository`. A server has at most one open `directory`\nworkspace."
+              }
+            ]
+          },
           "name": {
             "type": [
               "string",
@@ -12384,7 +12471,7 @@
           },
           "path": {
             "type": "string",
-            "description": "Absolute path to a git repository root."
+            "description": "Absolute path to a git repository root, or to the workspace directory\nwhen `kind` is `directory`."
           }
         }
       },
@@ -12400,6 +12487,26 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "RepositoryRemote": {
+        "type": "object",
+        "description": "GitHub-style identity parsed from a repository's `origin` remote.",
+        "required": [
+          "host",
+          "owner",
+          "name"
+        ],
+        "properties": {
+          "host": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner": {
+            "type": "string"
           }
         }
       },
@@ -14982,6 +15089,14 @@
           }
         }
       },
+      "WorkspaceKind": {
+        "type": "string",
+        "description": "What a workspace's path names (ADR 0059).",
+        "enum": [
+          "repository",
+          "directory"
+        ]
+      },
       "WorkspaceListItem": {
         "type": "object",
         "description": "Workspace presentation returned by the list and registration endpoints.\nSeparate checkouts and linked worktrees share repository_key when they\nresolve to the same configured remote or local Git common directory.",
@@ -14993,6 +15108,9 @@
         "properties": {
           "id": {
             "$ref": "#/components/schemas/String"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/WorkspaceKind"
           },
           "name": {
             "type": "string"
@@ -15011,6 +15129,80 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "WorkspaceRepository": {
+        "type": "object",
+        "description": "One git repository that is an immediate child of the workspace directory.\nDerived from the directory on every listing; never stored.",
+        "required": [
+          "name",
+          "path"
+        ],
+        "properties": {
+          "current_branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Branch currently checked out in the user's checkout."
+          },
+          "default_branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Default branch recorded for `origin`, when known locally."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "First heading or line of the repository's README, used for catalog\nmatching."
+          },
+          "name": {
+            "type": "string",
+            "description": "Directory name; unique within the workspace directory and the\nrepository's identity in every session and tool."
+          },
+          "origin_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`origin` remote URL, when one is configured."
+          },
+          "path": {
+            "type": "string",
+            "description": "Absolute path of the user's checkout."
+          },
+          "remote": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/RepositoryRemote"
+              }
+            ]
+          }
+        }
+      },
+      "WorkspaceRepositoryList": {
+        "type": "object",
+        "required": [
+          "workspace_id",
+          "repositories"
+        ],
+        "properties": {
+          "repositories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceRepository"
+            }
+          },
+          "workspace_id": {
+            "$ref": "#/components/schemas/String"
           }
         }
       }

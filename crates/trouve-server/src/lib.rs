@@ -39,19 +39,20 @@ use trouve_protocol::{
     LocalSearchResult, LocalStatus, LoginStarted, LoginStatus, McpLogs, McpServerInfo,
     MergePrRequest, ModelInfo, OpenTerminalRequest, PROTOCOL_VERSION, PersonaInfo, PrActionRequest,
     PrDetail, PrDetailSection, PrFileDiff, PrInfo, ProviderInfo, ProvidersResponse, QueuedPrompt,
-    RefreshGithubPrsQuery, RegisterWorkspaceRequest, ReorderQueueRequest, RequestCodeReviewRequest,
-    ResolveApprovalRequest, ResolveQuestionRequest, ReviewerProfile, RoutedModelInfo, Scope,
-    SendMessageRequest, ServerInfo, ServerProjection, Session, SessionDiff, SessionDiffFileSummary,
-    SessionDiffSummary, SessionFileDiff, SessionNamingSettings, SessionSummariesSnapshot,
-    SetAutomationEnabledRequest, SetCodeReviewSettingsRequest, SetDefaultModelRequest,
-    SetDefaultPermissionModeRequest, SetGlobalDefaultsRequest, SetLocalEnabledRequest,
-    SetMcpServerEnabledRequest, SetProviderOrderRequest, SetSessionNamingSettingsRequest,
-    SteerAccepted, SteerTurnRequest, SubscriptionHealth, TerminalInfo, TerminalInputRequest,
-    TerminalReplayStart, TerminalResizeRequest, Thread, ThreadStatus, ThreadToolDetails,
-    ThreadViewQuery, ThreadViewSnapshot, TurnAccepted, UpdateCodeReviewRepositoryRequest,
-    UpdateQueuedPromptRequest, UpdateSessionRequest, UpdateThreadRequest, UpsertAutomationRequest,
-    UpsertMcpServerRequest, UpsertPersonaRequest, UpsertProviderRequest, UsageSummary,
-    WorkspaceListItem,
+    RefreshGithubPrsQuery, RegisterWorkspaceRequest, ReorderQueueRequest, RepositoryRemote,
+    RequestCodeReviewRequest, ResolveApprovalRequest, ResolveQuestionRequest, ReviewerProfile,
+    RoutedModelInfo, Scope, SendMessageRequest, ServerInfo, ServerProjection, Session, SessionDiff,
+    SessionDiffFileSummary, SessionDiffSummary, SessionFileDiff, SessionNamingSettings,
+    SessionSummariesSnapshot, SetAutomationEnabledRequest, SetCodeReviewSettingsRequest,
+    SetDefaultModelRequest, SetDefaultPermissionModeRequest, SetGlobalDefaultsRequest,
+    SetLocalEnabledRequest, SetMcpServerEnabledRequest, SetProviderOrderRequest,
+    SetSessionNamingSettingsRequest, SteerAccepted, SteerTurnRequest, SubscriptionHealth,
+    TerminalInfo, TerminalInputRequest, TerminalReplayStart, TerminalResizeRequest, Thread,
+    ThreadStatus, ThreadToolDetails, ThreadViewQuery, ThreadViewSnapshot, TurnAccepted,
+    UpdateCodeReviewRepositoryRequest, UpdateQueuedPromptRequest, UpdateSessionRequest,
+    UpdateThreadRequest, UpsertAutomationRequest, UpsertMcpServerRequest, UpsertPersonaRequest,
+    UpsertProviderRequest, UsageSummary, WorkspaceKind, WorkspaceListItem, WorkspaceRepository,
+    WorkspaceRepositoryList,
 };
 use utoipa::OpenApi;
 
@@ -110,6 +111,7 @@ impl IntoResponse for ApiError {
         list_workspaces,
         close_workspace,
         workspace_branches,
+        workspace_repositories,
         server_projection,
         refresh_github_prs,
         generate_title,
@@ -239,6 +241,10 @@ impl IntoResponse for ApiError {
         ServerInfo,
         RegisterWorkspaceRequest,
         WorkspaceListItem,
+        WorkspaceKind,
+        WorkspaceRepository,
+        WorkspaceRepositoryList,
+        RepositoryRemote,
         BranchList,
         CreateSessionRequest,
         Session,
@@ -555,6 +561,10 @@ pub fn build_router(engine: Arc<Engine>) -> Router {
             axum::routing::delete(close_workspace),
         )
         .route("/v1/workspaces/{id}/branches", get(workspace_branches))
+        .route(
+            "/v1/workspaces/{id}/repositories",
+            get(workspace_repositories),
+        )
         .route("/v1/server-projection", get(server_projection))
         .route("/v1/github/prs/refresh", post(refresh_github_prs))
         .route("/v1/title", post(generate_title))
@@ -1240,14 +1250,15 @@ async fn register_workspace(
     State(engine): State<Arc<Engine>>,
     Json(req): Json<RegisterWorkspaceRequest>,
 ) -> Result<Json<WorkspaceListItem>, ApiError> {
-    let workspace =
-        tokio::task::spawn_blocking(move || engine.register_workspace(&req.path, req.name))
-            .await
-            .map_err(|error| {
-                ApiError(EngineError::Internal(anyhow::anyhow!(
-                    "workspace registration worker failed: {error}"
-                )))
-            })??;
+    let workspace = tokio::task::spawn_blocking(move || {
+        engine.register_workspace_of_kind(&req.path, req.name, req.kind)
+    })
+    .await
+    .map_err(|error| {
+        ApiError(EngineError::Internal(anyhow::anyhow!(
+            "workspace registration worker failed: {error}"
+        )))
+    })??;
     Ok(Json(workspace))
 }
 
@@ -1282,6 +1293,36 @@ async fn workspace_branches(
     Path(id): Path<String>,
 ) -> Result<Json<BranchList>, ApiError> {
     Ok(Json(engine.workspace_branches(&id).await?))
+}
+
+#[derive(serde::Deserialize)]
+struct WorkspaceRepositoriesQuery {
+    /// Case-insensitive match on repository name, remote owner/name, and
+    /// README description. Omit to list every repository.
+    query: Option<String>,
+}
+
+#[utoipa::path(get, path = "/v1/workspaces/{id}/repositories",
+    params(
+        ("id" = String, Path,),
+        ("query" = Option<String>, Query,
+            description = "Match on repository name, remote owner/name, and README description"),
+    ),
+    responses(
+        (status = 200, body = WorkspaceRepositoryList),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+    ))]
+async fn workspace_repositories(
+    State(engine): State<Arc<Engine>>,
+    Path(id): Path<String>,
+    Query(query): Query<WorkspaceRepositoriesQuery>,
+) -> Result<Json<WorkspaceRepositoryList>, ApiError> {
+    Ok(Json(
+        engine
+            .workspace_repositories(&id, query.query.as_deref())
+            .await?,
+    ))
 }
 
 #[utoipa::path(get, path = "/v1/server-projection",

@@ -229,6 +229,9 @@ Session scope:
 Server scope:
 
 - `workspace.registered` `{workspace_id, path}`
+- `workspace.repositories_changed` `{workspace_id}` — the set of repositories
+  under the workspace directory changed; clients refetch
+  `GET /v1/workspaces/{id}/repositories` (ADR 0059)
 - `thread.status_updated` `{status}` — compact replacement activity,
   attention, outcome, and source cursor for one thread
 - `github.pull_requests_updated` `{pull_requests}` — full account-centric

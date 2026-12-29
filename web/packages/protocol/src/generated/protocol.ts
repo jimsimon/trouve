@@ -1775,6 +1775,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/workspaces/{id}/repositories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["workspace_repositories"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -3284,6 +3300,10 @@ export interface components {
             type: "workspace.closed";
             workspace_id: components["schemas"]["String"];
         } | {
+            /** @enum {string} */
+            type: "workspace.repositories_changed";
+            workspace_id: components["schemas"]["String"];
+        } | {
             session_id: components["schemas"]["String"];
             /** @enum {string} */
             type: "session.created";
@@ -4445,8 +4465,12 @@ export interface components {
             thread_id: components["schemas"]["String"];
         };
         RegisterWorkspaceRequest: {
+            kind?: null | components["schemas"]["WorkspaceKind"];
             name?: string | null;
-            /** @description Absolute path to a git repository root. */
+            /**
+             * @description Absolute path to a git repository root, or to the workspace directory
+             *     when `kind` is `directory`.
+             */
             path: string;
         };
         /**
@@ -4455,6 +4479,12 @@ export interface components {
          */
         ReorderQueueRequest: {
             ids: string[];
+        };
+        /** @description GitHub-style identity parsed from a repository's `origin` remote. */
+        RepositoryRemote: {
+            host: string;
+            name: string;
+            owner: string;
         };
         /** @description Manual full-branch review request. */
         RequestCodeReviewRequest: {
@@ -5492,16 +5522,51 @@ export interface components {
             turns: number;
         };
         /**
+         * @description What a workspace's path names (ADR 0059).
+         * @enum {string}
+         */
+        WorkspaceKind: "repository" | "directory";
+        /**
          * @description Workspace presentation returned by the list and registration endpoints.
          *     Separate checkouts and linked worktrees share repository_key when they
          *     resolve to the same configured remote or local Git common directory.
          */
         WorkspaceListItem: {
             id: components["schemas"]["String"];
+            kind?: components["schemas"]["WorkspaceKind"];
             name: string;
             path: string;
             repository_key?: string | null;
             repository_name?: string | null;
+        };
+        /**
+         * @description One git repository that is an immediate child of the workspace directory.
+         *     Derived from the directory on every listing; never stored.
+         */
+        WorkspaceRepository: {
+            /** @description Branch currently checked out in the user's checkout. */
+            current_branch?: string | null;
+            /** @description Default branch recorded for `origin`, when known locally. */
+            default_branch?: string | null;
+            /**
+             * @description First heading or line of the repository's README, used for catalog
+             *     matching.
+             */
+            description?: string | null;
+            /**
+             * @description Directory name; unique within the workspace directory and the
+             *     repository's identity in every session and tool.
+             */
+            name: string;
+            /** @description `origin` remote URL, when one is configured. */
+            origin_url?: string | null;
+            /** @description Absolute path of the user's checkout. */
+            path: string;
+            remote?: null | components["schemas"]["RepositoryRemote"];
+        };
+        WorkspaceRepositoryList: {
+            repositories: components["schemas"]["WorkspaceRepository"][];
+            workspace_id: components["schemas"]["String"];
         };
     };
     responses: never;
@@ -9421,6 +9486,46 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BranchList"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    workspace_repositories: {
+        parameters: {
+            query?: {
+                /** @description Match on repository name, remote owner/name, and README description */
+                query?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceRepositoryList"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
                 };
             };
             404: {

@@ -6,6 +6,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Workspace directory**: a server can register one directory whose
+  immediate child git repositories are the repositories chats work across
+  (ADR 0059). `POST /v1/workspaces` accepts `kind: "directory"`,
+  `GET /v1/workspaces/{id}/repositories` lists and filters the repositories
+  found there, and `workspace.repositories_changed` announces changes.
+  Protocol compatibility advances to 9.11 (additive).
+
 ## [4.13.0] - 2026-09-21
 
 This release brings live steering and model options to automatic routes and

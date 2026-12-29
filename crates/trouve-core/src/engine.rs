@@ -43,7 +43,7 @@ use trouve_protocol::{
     ForkCheckpointResponse, ProviderInfo, ProvidersResponse, RestoreDirection, Scope, Session,
     SessionDiffFileSummary, SessionDiffSummary, SessionFileDiff, Thread, ToolStatus, TurnAccepted,
     TurnPhase, UpdateSessionRequest, UpdateThreadRequest, UpsertProviderRequest, Usage, Workspace,
-    WorkspaceListItem,
+    WorkspaceKind, WorkspaceListItem, WorkspaceRepositoryList,
 };
 use trouve_providers::{InferencePriority, Message, Provider, ProviderEvent, ToolSpec};
 
@@ -3698,6 +3698,10 @@ pub struct Engine {
     /// Cache repository identity so frequent workspace-list polls normally
     /// avoid Git while still observing external remote changes within a bound.
     workspace_list_cache: Mutex<HashMap<String, WorkspaceListCacheEntry>>,
+    /// Repository names last observed under each workspace directory. A
+    /// listing that differs appends `workspace.repositories_changed` so other
+    /// clients refetch (ADR 0059).
+    workspace_repository_names: Mutex<HashMap<String, Vec<String>>>,
     /// Deduplicate expired repository-identity probes per workspace. Entries
     /// are weak so closed or inactive workspaces do not grow this registry.
     workspace_list_refresh_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
@@ -4343,6 +4347,7 @@ impl Engine {
             data_dir,
             config_dir,
             workspace_list_cache: Mutex::new(HashMap::new()),
+            workspace_repository_names: Mutex::new(HashMap::new()),
             workspace_list_refresh_locks: Mutex::new(HashMap::new()),
             workspace_registration_lifecycles: Mutex::new(HashMap::new()),
             model_catalog,
@@ -11655,6 +11660,20 @@ impl Engine {
             path: workspace.path,
             repository_key: Some(repository_key),
             repository_name: Some(repository_name),
+            kind: WorkspaceKind::Repository,
+        }
+    }
+
+    /// Presentation of the workspace directory. It names no single
+    /// repository, so it never probes Git.
+    fn directory_workspace_list_item(workspace: Workspace) -> WorkspaceListItem {
+        WorkspaceListItem {
+            repository_key: Some(format!("directory:{}", workspace.id)),
+            repository_name: Some(workspace.name.clone()),
+            id: workspace.id,
+            name: workspace.name,
+            path: workspace.path,
+            kind: WorkspaceKind::Directory,
         }
     }
 
@@ -11665,6 +11684,7 @@ impl Engine {
             id: workspace.id,
             name: workspace.name,
             path: workspace.path,
+            kind: WorkspaceKind::Repository,
         }
     }
 
@@ -11800,6 +11820,12 @@ impl Engine {
         }
         let path_str = canonical.to_string_lossy().to_string();
         if let Some(existing) = self.store.workspace_by_path(&path_str)? {
+            if self.store.workspace_kind(&existing.id)? == Some(WorkspaceKind::Directory) {
+                return Err(EngineError::Conflict(format!(
+                    "{} is registered as the workspace directory",
+                    canonical.display()
+                )));
+            }
             return Ok((existing, true));
         }
         let workspace = Workspace {
@@ -11840,7 +11866,7 @@ impl Engine {
                 false
             }
         } else {
-            self.store.insert_workspace(&workspace)?;
+            self.store.insert_workspace_of_kind(&workspace, item.kind)?;
             self.store.append_event(
                 Scope::Server,
                 Event::WorkspaceRegistered {
@@ -11885,6 +11911,171 @@ impl Engine {
         self.store.stabilize_workspace_registration(&item.id)?;
         lifecycle.lock().unwrap().stabilize();
         Ok(item)
+    }
+
+    /// Register a workspace of the requested kind. `None` keeps the original
+    /// single-repository registration.
+    pub fn register_workspace_of_kind(
+        &self,
+        path: &str,
+        name: Option<String>,
+        kind: Option<WorkspaceKind>,
+    ) -> Result<WorkspaceListItem, EngineError> {
+        match kind.unwrap_or_default() {
+            WorkspaceKind::Repository => self.register_workspace(path, name),
+            WorkspaceKind::Directory => self.register_workspace_directory(path, name),
+        }
+    }
+
+    /// Register the workspace directory: the one directory whose immediate
+    /// child repositories chats work across (ADR 0059). Registering the same
+    /// directory again reopens it; a second directory is refused while the
+    /// first is open.
+    pub fn register_workspace_directory(
+        &self,
+        path: &str,
+        name: Option<String>,
+    ) -> Result<WorkspaceListItem, EngineError> {
+        let canonical = Self::canonical_workspace_registration_path(path)?;
+        if !canonical.is_dir() {
+            return Err(EngineError::BadRequest(format!(
+                "{} is not a directory",
+                canonical.display()
+            )));
+        }
+        if canonical.join(".git").symlink_metadata().is_ok() {
+            return Err(EngineError::BadRequest(format!(
+                "{} is itself a git repository; choose the directory that contains your \
+                 repositories",
+                canonical.display()
+            )));
+        }
+        let registration_lock = self.workspace_registration_lock(&canonical);
+        let _registration = Self::acquire_workspace_registration_lock(&registration_lock, |_| {});
+        let path_str = canonical.to_string_lossy().to_string();
+        if let Some(open) = self.store.open_directory_workspace()?
+            && open.path != path_str
+        {
+            return Err(EngineError::Conflict(format!(
+                "{} is already the workspace directory; close it before registering another",
+                open.path
+            )));
+        }
+        let (workspace, existing) = match self.store.workspace_by_path(&path_str)? {
+            Some(existing) => {
+                if self.store.workspace_kind(&existing.id)? != Some(WorkspaceKind::Directory) {
+                    return Err(EngineError::Conflict(format!(
+                        "{} is already registered as a repository",
+                        canonical.display()
+                    )));
+                }
+                (existing, true)
+            }
+            None => (
+                Workspace {
+                    id: new_id("ws"),
+                    name: name.unwrap_or_else(|| {
+                        canonical
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "workspace".into())
+                    }),
+                    path: path_str,
+                },
+                false,
+            ),
+        };
+        let item = Self::directory_workspace_list_item(workspace.clone());
+        let (item, _mutated) = self.commit_workspace_registration(workspace, item, existing)?;
+        // Seed the observed set so the first listing does not announce every
+        // repository as a change.
+        if let Ok(names) = crate::workspace::repository_names(&canonical) {
+            self.workspace_repository_names
+                .lock()
+                .unwrap()
+                .insert(item.id.clone(), names);
+        }
+        Ok(item)
+    }
+
+    /// The open workspace directory of this server, when one is registered.
+    pub fn workspace_directory(&self) -> Result<Option<Workspace>, EngineError> {
+        Ok(self.store.open_directory_workspace()?)
+    }
+
+    fn directory_workspace(&self, id: &str) -> Result<Workspace, EngineError> {
+        let workspace = self
+            .store
+            .open_workspace(id)?
+            .ok_or_else(|| EngineError::NotFound(format!("workspace {id}")))?;
+        if self.store.workspace_kind(id)? != Some(WorkspaceKind::Directory) {
+            return Err(EngineError::BadRequest(format!(
+                "workspace {id} is a single repository, not the workspace directory"
+            )));
+        }
+        Ok(workspace)
+    }
+
+    /// Repositories that are immediate children of the workspace directory,
+    /// optionally narrowed by a catalog query over name, remote, and README.
+    /// Derived from the directory on every call.
+    pub async fn workspace_repositories(
+        &self,
+        id: &str,
+        query: Option<&str>,
+    ) -> Result<WorkspaceRepositoryList, EngineError> {
+        let workspace = self.directory_workspace(id)?;
+        let directory = PathBuf::from(&workspace.path);
+        let repositories =
+            tokio::task::spawn_blocking(move || crate::workspace::discover(&directory))
+                .await
+                .map_err(|error| EngineError::Internal(anyhow!(error)))?
+                .map_err(|error| {
+                    EngineError::Internal(anyhow!(
+                        "listing workspace directory {}: {error}",
+                        workspace.path
+                    ))
+                })?;
+        self.note_workspace_repository_names(
+            &workspace.id,
+            repositories
+                .iter()
+                .map(|repository| repository.name.clone())
+                .collect(),
+        )?;
+        let query = query.unwrap_or_default();
+        Ok(WorkspaceRepositoryList {
+            workspace_id: workspace.id,
+            repositories: repositories
+                .into_iter()
+                .filter(|repository| crate::workspace::matches_query(repository, query))
+                .collect(),
+        })
+    }
+
+    /// Record the repository names just observed; announce a change when
+    /// they differ from the previous observation.
+    fn note_workspace_repository_names(
+        &self,
+        workspace_id: &str,
+        names: Vec<String>,
+    ) -> Result<(), EngineError> {
+        let changed = {
+            let mut observed = self.workspace_repository_names.lock().unwrap();
+            match observed.insert(workspace_id.to_string(), names.clone()) {
+                Some(previous) => previous != names,
+                None => false,
+            }
+        };
+        if changed {
+            self.store.append_event(
+                Scope::Server,
+                Event::WorkspaceRepositoriesChanged {
+                    workspace_id: workspace_id.to_string(),
+                },
+            )?;
+        }
+        Ok(())
     }
 
     pub(crate) fn register_review_workspace(
@@ -12184,9 +12375,14 @@ impl Engine {
         let request_deadline = Instant::now() + WORKSPACE_REPOSITORY_IDENTITY_TIMEOUT;
         Ok(self
             .store
-            .list_workspaces()?
+            .list_workspaces_with_kind()?
             .into_iter()
-            .map(|workspace| self.cached_workspace_list_item(workspace, request_deadline))
+            .map(|(workspace, kind)| match kind {
+                WorkspaceKind::Directory => Self::directory_workspace_list_item(workspace),
+                WorkspaceKind::Repository => {
+                    self.cached_workspace_list_item(workspace, request_deadline)
+                }
+            })
             .collect())
     }
 
@@ -12414,6 +12610,13 @@ impl Engine {
             .store
             .workspace(id)?
             .ok_or_else(|| EngineError::NotFound(format!("workspace {id}")))?;
+        if self.store.workspace_kind(id)? == Some(WorkspaceKind::Directory) {
+            return Err(EngineError::BadRequest(
+                "the workspace directory has no branches of its own; list a repository's \
+                 branches instead"
+                    .into(),
+            ));
+        }
         let repo = PathBuf::from(&ws.path);
         tokio::task::spawn_blocking(move || -> Result<BranchList> {
             let branches = git::list_branches(&repo)?;
@@ -12465,6 +12668,11 @@ impl Engine {
             .store
             .workspace(workspace_id)?
             .ok_or_else(|| EngineError::NotFound(format!("workspace {workspace_id}")))?;
+        if self.store.workspace_kind(workspace_id)? == Some(WorkspaceKind::Directory) {
+            return Err(EngineError::BadRequest(
+                "sessions in the workspace directory are not available yet".into(),
+            ));
+        }
         if !adopt_registration {
             return self
                 .store
@@ -30501,6 +30709,107 @@ default_permission_mode = "ask"
         assert_eq!(evidence.successful_tool_args.len(), 3);
     }
 
+    fn init_workspace_repository(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+        let mut init = std::process::Command::new("git");
+        init.args(["init", "--quiet", "-b", "main"]).arg(path);
+        assert!(trouve_process::output(&mut init).unwrap().status.success());
+    }
+
+    #[tokio::test]
+    async fn workspace_directory_lists_child_repositories_and_announces_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("git");
+        init_workspace_repository(&directory.join("alpha"));
+        init_workspace_repository(&directory.join("beta"));
+        std::fs::create_dir_all(directory.join("notes")).unwrap();
+
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let engine = Engine::new(store.clone(), data.path().to_path_buf(), &Config::default());
+
+        // A repository is not a workspace directory, and vice versa.
+        assert!(matches!(
+            engine.register_workspace_directory(directory.join("alpha").to_str().unwrap(), None),
+            Err(EngineError::BadRequest(_))
+        ));
+        assert!(matches!(
+            engine.register_workspace(directory.to_str().unwrap(), None),
+            Err(EngineError::BadRequest(_))
+        ));
+
+        let workspace = engine
+            .register_workspace_of_kind(
+                directory.to_str().unwrap(),
+                None,
+                Some(WorkspaceKind::Directory),
+            )
+            .unwrap();
+        assert_eq!(workspace.kind, WorkspaceKind::Directory);
+        assert_eq!(workspace.name, "git");
+        let listed = engine.list_workspaces().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].kind, WorkspaceKind::Directory);
+
+        // Registering it again is idempotent; a second directory is refused.
+        let again = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        assert_eq!(again.id, workspace.id);
+        let other = root.path().join("other-git");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(matches!(
+            engine.register_workspace_directory(other.to_str().unwrap(), None),
+            Err(EngineError::Conflict(_))
+        ));
+
+        let names = |list: &WorkspaceRepositoryList| {
+            list.repositories
+                .iter()
+                .map(|repository| repository.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let repositories = engine
+            .workspace_repositories(&workspace.id, None)
+            .await
+            .unwrap();
+        assert_eq!(names(&repositories), ["alpha", "beta"]);
+        let matched = engine
+            .workspace_repositories(&workspace.id, Some("BET"))
+            .await
+            .unwrap();
+        assert_eq!(names(&matched), ["beta"]);
+
+        let changes = |store: &Store| {
+            store
+                .events_after(&Scope::Server, 0)
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event.event, Event::WorkspaceRepositoriesChanged { .. }))
+                .count()
+        };
+        assert_eq!(changes(&store), 0, "an unchanged directory is not a change");
+
+        init_workspace_repository(&directory.join("gamma"));
+        let repositories = engine
+            .workspace_repositories(&workspace.id, None)
+            .await
+            .unwrap();
+        assert_eq!(names(&repositories), ["alpha", "beta", "gamma"]);
+        assert_eq!(changes(&store), 1);
+        engine
+            .workspace_repositories(&workspace.id, None)
+            .await
+            .unwrap();
+        assert_eq!(changes(&store), 1, "the change is announced once");
+
+        // The directory itself has no branches.
+        assert!(matches!(
+            engine.workspace_branches(&workspace.id).await,
+            Err(EngineError::BadRequest(_))
+        ));
+    }
+
     #[test]
     fn workspace_list_items_cache_normalized_remote_identity() {
         let first_directory = tempfile::tempdir().unwrap();
@@ -30741,6 +31050,7 @@ default_permission_mode = "ask"
                     path: workspace.path.clone(),
                     repository_key: Some("remote:github.com/acme/widgets".into()),
                     repository_name: Some("widgets".into()),
+                    kind: WorkspaceKind::Repository,
                 },
                 refreshed_at: Instant::now() - WORKSPACE_LIST_CACHE_TTL,
             },
@@ -30767,6 +31077,7 @@ default_permission_mode = "ask"
                                 path: workspace.path,
                                 repository_key: Some("remote:github.com/acme/widgets".into()),
                                 repository_name: Some("widgets".into()),
+                                kind: WorkspaceKind::Repository,
                             }
                         },
                     )

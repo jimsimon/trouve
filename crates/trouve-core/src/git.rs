@@ -1737,6 +1737,13 @@ pub fn default_branch(repo: &Path) -> Option<String> {
     .filter(|branch| !branch.is_empty())
 }
 
+/// Short name of the branch checked out in `repo`; `None` on a detached HEAD.
+pub fn current_branch_name(repo: &Path) -> Option<String> {
+    git(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok()
+        .filter(|branch| !branch.is_empty())
+}
+
 /// The checked-out branch and exact commit in one session worktree. Detached
 /// HEAD is intentionally rejected: PR ownership evidence must name the branch
 /// GitHub reports, not merely an object shared by every worktree.
