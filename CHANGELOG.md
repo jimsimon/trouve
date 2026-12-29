@@ -6,6 +6,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [4.13.1] - 2026-12-28
+
+This patch updates the Codex and Cursor model catalogs and fixes how existing
+installations pick up catalog corrections.
+
 ### Changed
 
 - **Codex and Cursor catalog overrides** now cover GPT-6.3 Astra and
@@ -24,6 +29,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   instead of from the previously saved roster. Before, an install that had
   already saved a roster never picked up a new or corrected override, and a
   model first seen before its public record existed stayed without limits.
+- **Vendor models stay selectable** when their matching public catalog record
+  is missing. Codex and Cursor use the vendor listing and bundled metadata
+  until the public record becomes available.
 
 ## [4.13.0] - 2026-09-21
 
@@ -1624,6 +1632,7 @@ semble ([BENCHMARKS.md](BENCHMARKS.md)):
 - Incremental reindex (1 file touched): 0.86 s vs ~3 min (212x)
 - Warm query: 0.55 s vs 7.2 s (13x)
 
+[4.13.1]: https://github.com/jimsimon/trouve/compare/v4.13.0...v4.13.1
 [4.13.0]: https://github.com/jimsimon/trouve/compare/v4.12.0...v4.13.0
 [4.12.0]: https://github.com/jimsimon/trouve/compare/v4.11.0...v4.12.0
 [4.11.0]: https://github.com/jimsimon/trouve/compare/v4.10.1...v4.11.0
