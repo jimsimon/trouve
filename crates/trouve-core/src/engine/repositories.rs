@@ -503,9 +503,8 @@ impl Engine {
     ) -> Result<(), EngineError> {
         let lifecycle = self.session_lock(session_id);
         let _lifecycle = lifecycle.read().await;
-        // A request from outside must not pull a worktree out from under a
-        // running turn's tools and processes. A turn may detach its own
-        // session's repository through the `detach_repository` tool.
+        // Detaching is the user's action, never an agent's: it must not pull
+        // a worktree out from under a running turn's tools and processes.
         if self
             .active_threads
             .lock()
@@ -518,20 +517,6 @@ impl Engine {
             )));
         }
         let _mutation = self.tool_mutation_permit(session_id).await;
-        self.detach_session_repository_locked(session_id, name, discard_ignored)
-            .await
-    }
-
-    /// Detach while the caller holds the session's mutation permit: either
-    /// [`Self::detach_session_repository`], or a turn of this session running
-    /// the gated `detach_repository` tool, which also holds the lifecycle
-    /// lease.
-    pub(super) async fn detach_session_repository_locked(
-        &self,
-        session_id: &str,
-        name: &str,
-        discard_ignored: bool,
-    ) -> Result<(), EngineError> {
         let session = self.get_session(session_id)?;
         if !self.session_is_multi_repository(&session)? {
             return Err(EngineError::BadRequest(format!(
@@ -765,43 +750,10 @@ impl Engine {
             list_repositories_spec(),
             super::workspace_search::search_workspace_spec(),
             attach_repository_spec(),
-            detach_repository_spec(),
         ]
         .into_iter()
         .filter(|spec| personas::tool_allowed(mode, &spec.name))
         .collect())
-    }
-
-    /// Serve the `detach_repository` tool for a call that passed the
-    /// permission gate and holds the session's mutation permit.
-    pub(super) async fn detach_repository_tool(
-        &self,
-        session_id: &str,
-        args: &serde_json::Value,
-    ) -> crate::tools::ToolResult {
-        let Some(name) = args
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-        else {
-            return crate::tools::ToolResult::error("missing required argument: name");
-        };
-        let discard_ignored = args
-            .get("discard_ignored")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        match self
-            .detach_session_repository_locked(session_id, name, discard_ignored)
-            .await
-        {
-            Ok(()) => crate::tools::ToolResult::ok(serde_json::json!({
-                "repository": name,
-                "detached": true,
-                "note": "its branch and tracked work are kept; attach_repository brings them back",
-            })),
-            Err(error) => crate::tools::ToolResult::error(error.to_string()),
-        }
     }
 
     /// Serve `list_repositories`, `search_workspace` and `attach_repository`.
@@ -1091,36 +1043,6 @@ pub fn list_repositories_spec() -> ToolSpec {
                     "description": "Also list repositories the signed-in GitHub account can reach that are not cloned yet (`not_cloned`), for clone_repository."
                 }
             }
-        }),
-    }
-}
-
-/// Spec for the engine-served `detach_repository` tool.
-pub fn detach_repository_spec() -> ToolSpec {
-    ToolSpec {
-        name: "detach_repository".into(),
-        description: "Detach a repository from this chat when it is no longer needed. Removes \
-                      this chat's worktree of it; its branch and a snapshot of its work, \
-                      including uncommitted changes, stay in the repository and return when it \
-                      is attached again. Files git ignores (build output, local settings) are \
-                      in no snapshot: the call is refused and lists them while any exist, \
-                      unless `discard_ignored` is true. It is also refused while background \
-                      jobs are running."
-            .into(),
-        parameters: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "name": {
-                    "type": "string",
-                    "description": "Name of an attached repository."
-                },
-                "discard_ignored": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Delete the repository worktree's git-ignored files with it."
-                }
-            },
-            "required": ["name"]
         }),
     }
 }

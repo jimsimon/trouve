@@ -3784,6 +3784,11 @@ pub struct Engine {
     workspace_index_cache: Arc<trouve_search::mcp::IndexCache>,
     /// Set while a background pass is building workspace indexes.
     workspace_index_warming: Arc<std::sync::atomic::AtomicBool>,
+    /// Bounds how many repositories workspace searches read at once, across
+    /// requests. A warm search takes milliseconds, so this only matters when
+    /// indexes still have to be built: that is CPU- and memory-heavy, and a
+    /// first search must not build every repository's at the same moment.
+    workspace_search_permits: Arc<tokio::sync::Semaphore>,
     /// Deduplicate expired repository-identity probes per workspace. Entries
     /// are weak so closed or inactive workspaces do not grow this registry.
     workspace_list_refresh_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
@@ -4436,6 +4441,12 @@ impl Engine {
                 trouve_search::types::ContentType::Code,
             ])),
             workspace_index_warming: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            workspace_search_permits: Arc::new(tokio::sync::Semaphore::new(
+                std::thread::available_parallelism()
+                    .map(|cores| cores.get() / 2)
+                    .unwrap_or(2)
+                    .clamp(2, 8),
+            )),
             workspace_list_refresh_locks: Mutex::new(HashMap::new()),
             workspace_registration_lifecycles: Mutex::new(HashMap::new()),
             model_catalog,
@@ -11450,6 +11461,9 @@ impl Engine {
                 worktree: target.worktree,
                 base_ref: target.base_ref,
                 path: None,
+                // Paths start with the repository's name, as they do in the
+                // summary, so two repositories' files cannot be confused.
+                path_prefix: target.repository,
                 cancel: cancel.clone(),
             };
             let diff = self
@@ -11486,6 +11500,7 @@ impl Engine {
                 worktree: target.worktree,
                 base_ref: target.base_ref,
                 path: None,
+                path_prefix: None,
                 cancel: cancel.clone(),
             };
             let stats = self
@@ -11591,6 +11606,7 @@ impl Engine {
             worktree,
             base_ref,
             path: Some(repository_path),
+            path_prefix: None,
             cancel,
         };
         match self.executor.session_diff(&request).await {
@@ -20398,7 +20414,6 @@ impl Engine {
                 | "search_transcript"
                 | "list_repositories"
                 | "attach_repository"
-                | "detach_repository"
                 | "search_workspace"
         );
         if engine_served && !personas::tool_allowed(mode, &call.name) {
@@ -20527,14 +20542,7 @@ impl Engine {
             return Ok((model_result, Vec::new()));
         }
 
-        // Detaching removes a worktree, so it passes the same gate as every
-        // other mutation; the engine serves it once the gate allows it.
-        let detach_repository = call.name == "detach_repository" && ctx.repository_mounts.is_some();
-        let known = if detach_repository {
-            Some(true)
-        } else {
-            self.executor.tool_mutates(&call.name)
-        };
+        let known = self.executor.tool_mutates(&call.name);
         let allowed_by_mode =
             mode.allowed_tools.is_empty() || mode.allowed_tools.contains(&call.name);
         let mutates = call_mutates(
@@ -20758,13 +20766,7 @@ impl Engine {
                 })
             })
             .flatten();
-            let detach_request = detach_repository.then(|| (self.clone(), session.id.clone()));
             let mut execute = Box::pin(async move {
-                if let Some((engine, session_id)) = detach_request {
-                    return engine
-                        .detach_repository_tool(&session_id, &tool_arguments)
-                        .await;
-                }
                 if let Some(request) = clone_request {
                     return match executor.clone_workspace_repository(&request).await {
                         Ok(name) => crate::tools::ToolResult::ok(serde_json::json!({
@@ -26882,6 +26884,49 @@ mod tests {
             changed,
             [("alpha/a.txt", Some("alpha")), ("beta/b.txt", Some("beta"))]
         );
+        // The whole-session patch names the repository in every path too.
+        let combined = engine.session_diff(&session.id).await.unwrap();
+        assert!(
+            combined.contains("diff --git a/alpha/a.txt b/alpha/a.txt"),
+            "{combined}"
+        );
+        assert!(
+            combined.contains("diff --git a/beta/b.txt b/beta/b.txt"),
+            "{combined}"
+        );
+        // The diff is against the commit the chat started from. A commit
+        // the base branch gains afterwards is not the chat's change.
+        std::fs::write(directory.join("alpha").join("upstream.txt"), "later\n").unwrap();
+        for args in [
+            &["add", "upstream.txt"][..],
+            &[
+                "-c",
+                "user.name=trouve test",
+                "-c",
+                "user.email=trouve@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "base moves on",
+            ],
+        ] {
+            let mut command = std::process::Command::new("git");
+            command.arg("-C").arg(directory.join("alpha")).args(args);
+            assert!(
+                trouve_process::output(&mut command)
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        let summary = engine.session_diff_summary(&session.id).await.unwrap();
+        let mut still_changed = summary
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>();
+        still_changed.sort();
+        assert_eq!(still_changed, ["alpha/a.txt", "beta/b.txt"]);
         let patch = engine
             .session_file_diff(&session.id, "beta/b.txt")
             .await
@@ -26932,26 +26977,11 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             tools,
-            [
-                "list_repositories",
-                "search_workspace",
-                "attach_repository",
-                "detach_repository"
-            ]
+            ["list_repositories", "search_workspace", "attach_repository"]
         );
-        // The read-only Planner may find and attach repositories, not
-        // detach them.
-        let planner = personas::builtin_personas()
-            .into_iter()
-            .find(|persona| persona.id == "plan")
-            .unwrap();
-        assert!(
-            !engine
-                .repository_tool_specs(&live, &planner)
-                .unwrap()
-                .iter()
-                .any(|spec| spec.name == "detach_repository")
-        );
+        // Detaching is the user's action in the app; no persona has a tool
+        // for it.
+        assert!(!tools.iter().any(|tool| tool.contains("detach")));
         let listed = engine
             .handle_repository_tool(&live, "list_repositories", &serde_json::json!({}))
             .await
@@ -26997,8 +27027,9 @@ mod tests {
         assert!(!directory.join("alpha").join("a.txt").exists());
         assert!(!directory.join("beta").join("b.txt").exists());
 
-        // Deleting removes every worktree and then the session root; the
-        // branches survive in their repositories.
+        // Deleting removes every worktree and then the session root. The
+        // chat changed files but never committed, so its branch holds
+        // nothing of its own and is removed too.
         engine.delete_session(&session.id).await.unwrap();
         tokio::time::timeout(Duration::from_secs(20), async {
             while root.exists() {
@@ -27021,7 +27052,7 @@ mod tests {
                 "{name} still registers the deleted session worktree: {listed}"
             );
             assert!(
-                git::list_branches(&repository)
+                !git::list_branches(&repository)
                     .unwrap()
                     .contains(&session.branch)
             );
@@ -27382,6 +27413,28 @@ mod tests {
             std::fs::read_to_string(root.join("beta").join("wip.txt")).unwrap(),
             "unsaved"
         );
+
+        // Deleting the chat keeps the branch that holds its commit and
+        // removes the one that never got any.
+        let branch = session.branch.clone();
+        engine.delete_session(&session.id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while root.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("deleted session root was not removed");
+        assert!(
+            git::list_branches(&directory.join("alpha"))
+                .unwrap()
+                .contains(&branch)
+        );
+        assert!(
+            !git::list_branches(&directory.join("beta"))
+                .unwrap()
+                .contains(&branch)
+        );
     }
 
     #[tokio::test]
@@ -27604,64 +27657,10 @@ mod tests {
             ["alpha", "beta"]
         );
 
-        // The agent's own detach is a mutation: a read-only persona is
-        // denied, and in ask mode it waits for the user's decision.
-        let thread = engine
-            .create_thread(CreateThreadRequest {
-                session_id: session.id.clone(),
-                title: None,
-                mode: Some("code".into()),
-                model: None,
-                model_options: serde_json::Map::new(),
-                permission_mode: Some(trouve_protocol::PermissionMode::Ask),
-            })
+        engine
+            .detach_session_repository(&session.id, "beta", false)
+            .await
             .unwrap();
-        let (live, thread, mode, ctx) = engine
-            .bridged_context_with_cancel(&thread.id, tokio_util::sync::CancellationToken::new())
-            .unwrap();
-        let detach = |id: &str, mode: AgentPersona| {
-            let engine = engine.clone();
-            let (live, thread, ctx) = (live.clone(), thread.clone(), ctx.clone());
-            let call = trouve_providers::ToolCallRequest {
-                id: id.into(),
-                name: "detach_repository".into(),
-                arguments: serde_json::json!({ "name": "beta" }),
-            };
-            tokio::spawn(async move {
-                let cancel = tokio_util::sync::CancellationToken::new();
-                engine
-                    .handle_tool_call(&live, &thread, 1, &mode, &ctx, &call, &cancel)
-                    .await
-                    .unwrap()
-                    .0
-            })
-        };
-        let decide = |id: &'static str, decision: ApprovalDecision| {
-            let engine = engine.clone();
-            let thread_id = thread.id.clone();
-            async move {
-                tokio::time::timeout(Duration::from_secs(10), async {
-                    while engine.resolve_approval(&thread_id, id, decision).is_err() {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .expect("the detach asks for approval");
-            }
-        };
-        let mut read_only = mode.clone();
-        read_only.read_only = true;
-        read_only.allowed_tools.clear();
-        let denied = detach("call-read-only", read_only).await.unwrap();
-        assert!(denied.contains("not permitted in this mode"), "{denied}");
-        let refused = detach("call-denied", mode.clone());
-        decide("call-denied", ApprovalDecision::Deny).await;
-        assert!(refused.await.unwrap().contains("denied by the user"));
-        assert!(root.join("beta").exists());
-        let approved = detach("call-approved", mode.clone());
-        decide("call-approved", ApprovalDecision::Approve).await;
-        let detached: serde_json::Value = serde_json::from_str(&approved.await.unwrap()).unwrap();
-        assert_eq!(detached["detached"], true, "{detached}");
         assert!(!root.join("beta").exists());
         // Deleting the session also cleans a repository it had detached.
         engine.delete_session(&session.id).await.unwrap();
@@ -27684,6 +27683,13 @@ mod tests {
             assert!(
                 refs.trim().is_empty(),
                 "{name} kept checkpoint refs: {refs}"
+            );
+            // The chat never committed in either repository, so its branch
+            // goes with it instead of staying behind empty.
+            let branches = git::list_branches(&directory.join(name)).unwrap();
+            assert!(
+                !branches.iter().any(|branch| branch.starts_with("trouve/")),
+                "{name} kept {branches:?}"
             );
         }
     }

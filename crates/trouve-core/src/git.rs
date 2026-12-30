@@ -126,9 +126,33 @@ impl TemporaryCheckpointIndex {
     }
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
+/// `git -C <dir>` that cannot be pointed at another repository by the
+/// server's own environment. A process started from a git hook or
+/// `rebase --exec` inherits `GIT_DIR` and friends, which override `-C`.
+/// Credential and transport settings are left alone: pushes and fetches
+/// rely on the user's own.
+fn git_command(dir: &Path) -> Command {
+    const REPOSITORY_LOCATION_ENV: &[&str] = &[
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+    ];
     let mut command = Command::new("git");
-    command.arg("-C").arg(dir).args(args);
+    for name in REPOSITORY_LOCATION_ENV {
+        command.env_remove(name);
+    }
+    command.arg("-C").arg(dir);
+    command
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let mut command = git_command(dir);
+    command.args(args);
     let out = trouve_process::output(&mut command)
         .with_context(|| format!("running git {args:?} in {}", dir.display()))?;
     git_result(dir, args, out.status, out.stdout, out.stderr)
@@ -609,22 +633,36 @@ fn validate_session_diff_numstat(
 fn bounded_session_diff(
     dir: &Path,
     base_ref: &str,
+    path_prefix: Option<&str>,
     index: &TemporaryCheckpointIndex,
     operation: &GitOperation<'_>,
 ) -> Result<String> {
-    let args = [
+    // A prefix names the repository in every path of the patch, so patches
+    // of several repositories can be told apart when they are joined.
+    let prefixes = path_prefix.map(|prefix| {
+        (
+            format!("--src-prefix=a/{prefix}/"),
+            format!("--dst-prefix=b/{prefix}/"),
+        )
+    });
+    let mut args = vec![
         "--glob-pathspecs",
         "diff",
         "--cached",
         "--submodule=short",
         "--no-ext-diff",
         "--no-textconv",
+    ];
+    if let Some((source, destination)) = &prefixes {
+        args.extend([source.as_str(), destination.as_str()]);
+    }
+    args.extend([
         "--end-of-options",
         base_ref,
         "--",
         ".",
         ":(exclude,top).trouve/attachments/**",
-    ];
+    ]);
     let output = run_git_bounded(
         dir,
         Some(index),
@@ -697,12 +735,8 @@ fn bounded_session_diff_path(
 }
 
 fn git_with_index(dir: &Path, index: &Path, args: &[&str]) -> Result<String> {
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_INDEX_FILE", index);
+    let mut command = git_command(dir);
+    command.args(args).env("GIT_INDEX_FILE", index);
     let out = trouve_process::output(&mut command)
         .with_context(|| format!("running git {args:?} in {}", dir.display()))?;
     git_result(dir, args, out.status, out.stdout, out.stderr)
@@ -1605,10 +1639,8 @@ fn with_session_snapshot_index<T>(
 }
 
 fn git_as_checkpoint_identity(dir: &Path, args: &[&str]) -> Result<String> {
-    let mut command = Command::new("git");
+    let mut command = git_command(dir);
     command
-        .arg("-C")
-        .arg(dir)
         .args(args)
         // Checkpoints are trouve bookkeeping commits, and session creation
         // must not depend on the host having a global Git identity.
@@ -2126,11 +2158,8 @@ pub fn finalize_worktree_creation(creation: &WorktreeCreation) -> Result<()> {
 
 fn ref_exists(repo: &Path, reference: &str) -> Result<bool> {
     ensure_safe_ref(reference)?;
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(repo)
-        .args(["show-ref", "--verify", "--quiet", reference]);
+    let mut command = git_command(repo);
+    command.args(["show-ref", "--verify", "--quiet", reference]);
     let status = trouve_process::status(&mut command)
         .with_context(|| format!("checking git ref {reference} in {}", repo.display()))?;
     match status.code() {
@@ -2195,6 +2224,56 @@ pub fn reconcile_checkpoint_refs(
         git(repo, &["update-ref", "-d", reference])?;
     }
     Ok(())
+}
+
+/// Delete the branches trouve generated for a session that hold nothing of
+/// their own: every commit on them is also on one of the user's branches or
+/// on a remote-tracking branch other than their own. Other sessions'
+/// branches do not count, being just as disposable. A chat that only read a
+/// repository, or changed files without committing, would otherwise leave an
+/// empty branch behind for good. A branch with commits found nowhere else is
+/// kept for the user to merge or inspect, and so is one that is checked out.
+/// Returns the branches deleted.
+pub fn delete_unused_session_branches(repo: &Path, session_id: &str) -> Result<Vec<String>> {
+    let id = session_id.strip_prefix("se_").unwrap_or(session_id);
+    let short_id = id.get(..6).unwrap_or(id);
+    let branches = git(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads/trouve/",
+        ],
+    )?;
+    let mut deleted = Vec::new();
+    for branch in branches.lines() {
+        // Generated names are `trouve/<short id>` and, when derived from the
+        // chat's title, `trouve/<slug>-<short id>`.
+        if branch != format!("trouve/{short_id}") && !branch.ends_with(&format!("-{short_id}")) {
+            continue;
+        }
+        let reference = format!("refs/heads/{branch}");
+        let containing = git(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "--contains",
+                &reference,
+                "refs/heads/",
+                "refs/remotes/",
+            ],
+        )?;
+        let held_elsewhere = containing.lines().any(|other| {
+            !other.starts_with("refs/heads/trouve/")
+                && !(other.starts_with("refs/remotes/") && other.ends_with(&format!("/{branch}")))
+        });
+        // git refuses to delete a branch a worktree has checked out.
+        if held_elsewhere && git(repo, &["branch", "-D", "--", branch]).is_ok() {
+            deleted.push(branch.to_string());
+        }
+    }
+    Ok(deleted)
 }
 
 pub fn delete_session_checkpoint_refs(repo: &Path, session_id: &str) -> Result<()> {
@@ -2560,7 +2639,7 @@ pub fn restore(worktree: &Path, commit: &str) -> Result<()> {
 /// Unified diff of the session's work: base ref vs the worktree's current
 /// state (includes uncommitted changes — checkpoints live on hidden refs).
 pub fn session_diff(worktree: &Path, base_ref: &str) -> Result<String> {
-    session_diff_with_cancel(worktree, base_ref, None)
+    session_diff_with_cancel(worktree, base_ref, None, None)
 }
 
 pub fn session_diff_cancellable(
@@ -2568,19 +2647,39 @@ pub fn session_diff_cancellable(
     base_ref: &str,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<String> {
-    session_diff_with_cancel(worktree, base_ref, Some(cancel))
+    session_diff_with_cancel(worktree, base_ref, None, Some(cancel))
+}
+
+/// [`session_diff_cancellable`] with every path in the patch placed under
+/// `path_prefix` (`a/<prefix>/src/lib.rs`).
+pub fn session_diff_prefixed_cancellable(
+    worktree: &Path,
+    base_ref: &str,
+    path_prefix: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<String> {
+    session_diff_with_cancel(worktree, base_ref, Some(path_prefix), Some(cancel))
+}
+
+/// The commit a session's work is compared against: where its branch left
+/// the base branch. Comparing against the base branch's tip instead would
+/// count every commit the base gained since as if the session had undone
+/// it. Falls back to `base_ref` when the two share no history.
+pub fn session_diff_base(worktree: &Path, base_ref: &str) -> String {
+    merge_base(worktree, base_ref, "HEAD").unwrap_or_else(|_| base_ref.to_string())
 }
 
 fn session_diff_with_cancel(
     worktree: &Path,
     base_ref: &str,
+    path_prefix: Option<&str>,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<String> {
     ensure_safe_ref(base_ref)?;
     let operation = GitOperation::new(cancel);
     with_session_snapshot_index(worktree, &operation, |index| {
         validate_session_diff_numstat(worktree, base_ref, index, &operation)?;
-        bounded_session_diff(worktree, base_ref, index, &operation)
+        bounded_session_diff(worktree, base_ref, path_prefix, index, &operation)
     })
 }
 

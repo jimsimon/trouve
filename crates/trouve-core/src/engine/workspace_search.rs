@@ -77,15 +77,19 @@ impl Engine {
             .unwrap_or(DEFAULT_HITS_PER_REPOSITORY)
             .clamp(1, 20);
         let snippet_lines = request.max_snippet_lines.unwrap_or(DEFAULT_SNIPPET_LINES);
-        // Repositories are searched concurrently: the cache locks per
-        // repository, so the query costs about as much as its slowest one.
+        // Repositories are searched concurrently, a bounded number at a
+        // time: the cache locks per repository, so a warm query costs about
+        // as much as its slowest one, and a cold one builds a few indexes at
+        // once instead of all of them.
         let runs = searched.iter().map(|name| {
+            let permits = self.workspace_search_permits.clone();
             let cache = self.workspace_index_cache.clone();
             let repository = directory.join(name);
             let name = name.clone();
             let failed_name = name.clone();
             let query = query.clone();
             async move {
+                let _permit = permits.acquire_owned().await;
                 tokio::task::spawn_blocking(move || {
                     let output = trouve_search::mcp::call_tool(
                         &cache,

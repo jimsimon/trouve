@@ -2253,9 +2253,7 @@ impl Engine {
             side_effect_started |= tool_calls.iter().any(|call| match call.name.as_str() {
                 "ask_question" | "search_transcript" | "spawn_output" | "list_repositories"
                 | "search_workspace" => false,
-                "spawn_thread" | "spawn_session" | "attach_repository" | "detach_repository" => {
-                    true
-                }
+                "spawn_thread" | "spawn_session" | "attach_repository" => true,
                 _ => self.executor.tool_mutates(&call.name) != Some(false),
             });
             // Keep the same read-only concurrency and mutation barriers used

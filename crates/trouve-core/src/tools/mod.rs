@@ -1298,11 +1298,32 @@ pub struct ReviewRepositoryHistoryCleanup {
 /// The executor revalidates containment immediately before invoking Git so a
 /// stale or tampered database path cannot turn a read endpoint into an
 /// arbitrary-repository Git invocation.
+/// Best effort: a branch that cannot be examined or deleted is simply left,
+/// as every session branch was before.
+fn delete_unused_session_branches(repository: &Path, session_id: &str) {
+    match crate::git::delete_unused_session_branches(repository, session_id) {
+        Ok(deleted) if !deleted.is_empty() => tracing::debug!(
+            session_id,
+            branches = ?deleted,
+            "deleted session branches that held no commits of their own"
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(
+            session_id,
+            %error,
+            "could not clean up the deleted session's branches"
+        ),
+    }
+}
+
 pub struct SessionRepositoryDiff {
     pub managed_root: PathBuf,
     pub worktree: PathBuf,
     pub base_ref: String,
     pub path: Option<String>,
+    /// Directory every path of a whole-repository patch is placed under:
+    /// the repository's name in a session that has several.
+    pub path_prefix: Option<String>,
     pub cancel: tokio_util::sync::CancellationToken,
 }
 
@@ -3255,6 +3276,7 @@ impl ToolExecutor for LocalToolExecutor {
                             format!("removing checkpoint refs of a detached repository: {error:#}")
                         })?;
                         let _ = crate::git::prune_worktrees(&repository);
+                        delete_unused_session_branches(&repository, &detached_session_id);
                     }
                     let cleanup = cleanup_attachments_secure_controlled(
                         &attachment_root,
@@ -3357,6 +3379,7 @@ impl ToolExecutor for LocalToolExecutor {
             crate::git::delete_session_checkpoint_refs(&repository, &session_id)?;
             ensure_cleanup_claim_owned(Some(&ownership_lost)).map_err(anyhow::Error::msg)?;
             crate::git::remove_worktree(&repository, &worktree)?;
+            delete_unused_session_branches(&repository, &session_id);
             Ok(())
         })
         .await
@@ -3887,12 +3910,19 @@ impl ToolExecutor for LocalToolExecutor {
         let (_, worktree) = canonical_managed_path(&request.managed_root, &request.worktree)?;
         let base_ref = request.base_ref.clone();
         let path = request.path.clone();
+        let path_prefix = request.path_prefix.clone();
         let cancel = request.cancel.clone();
-        tokio::task::spawn_blocking(move || match path {
-            Some(path) => {
-                crate::git::session_diff_path_cancellable(&worktree, &base_ref, &path, &cancel)
+        tokio::task::spawn_blocking(move || {
+            let base = crate::git::session_diff_base(&worktree, &base_ref);
+            match (path, path_prefix) {
+                (Some(path), _) => {
+                    crate::git::session_diff_path_cancellable(&worktree, &base, &path, &cancel)
+                }
+                (None, Some(prefix)) => crate::git::session_diff_prefixed_cancellable(
+                    &worktree, &base, &prefix, &cancel,
+                ),
+                (None, None) => crate::git::session_diff_cancellable(&worktree, &base, &cancel),
             }
-            None => crate::git::session_diff_cancellable(&worktree, &base_ref, &cancel),
         })
         .await
         .map_err(|error| format!("session diff task failed: {error}"))?
@@ -3907,7 +3937,8 @@ impl ToolExecutor for LocalToolExecutor {
         let base_ref = request.base_ref.clone();
         let cancel = request.cancel.clone();
         tokio::task::spawn_blocking(move || {
-            crate::git::session_diff_summary_cancellable(&worktree, &base_ref, &cancel)
+            let base = crate::git::session_diff_base(&worktree, &base_ref);
+            crate::git::session_diff_summary_cancellable(&worktree, &base, &cancel)
         })
         .await
         .map_err(|error| format!("session diff summary task failed: {error}"))?
