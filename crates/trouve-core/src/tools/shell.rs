@@ -1040,6 +1040,20 @@ impl JobRegistry {
     /// every daemon released from a shell call belonging to a worktree being
     /// removed. Closing a call or job without proving its tree empty spares
     /// the caller a wait; it does not release ownership.
+    /// Ids of the background jobs started from `worktree` that have not
+    /// exited.
+    pub fn running_jobs(&self, worktree: &Path) -> Vec<String> {
+        let jobs = self.jobs.lock().unwrap();
+        let mut running = jobs
+            .iter()
+            .filter(|(_, job)| job.handle.worktree == worktree)
+            .filter(|(_, job)| job.handle.output.lock().unwrap().exit_code.is_none())
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        running.sort();
+        running
+    }
+
     pub async fn kill_worktree(&self, worktree: &Path) -> Result<(), String> {
         let _foreground_eviction = self.foreground_handoffs.begin_eviction(worktree).await;
         self.reap_settled_pending();

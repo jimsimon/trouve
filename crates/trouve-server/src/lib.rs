@@ -33,26 +33,26 @@ use trouve_protocol::{
     CodeReviewJobList, CodeReviewRepository, CodeReviewSettings, CodeReviewStats,
     CodeReviewStatsRange, CodeReviewTask, CompleteLoginRequest, ConfigureGithubAppRequest,
     CreatePrRequest, CreateSessionRequest, CreateThreadRequest, DirEntry,
-    ERROR_CODE_GITHUB_REAUTHENTICATION_REQUIRED, ERROR_CODE_SESSION_DIFF_TOO_LARGE,
-    EVENT_CURSOR_HEADER, ErrorBody, FileContent, ForkCheckpointResponse, GenerateTitleRequest,
-    GeneratedTitle, GithubAppStatus, GithubIntegration, GithubPrList, KnownProvider,
-    LocalSearchResult, LocalStatus, LoginStarted, LoginStatus, McpLogs, McpServerInfo,
-    MergePrRequest, ModelInfo, OpenTerminalRequest, PROTOCOL_VERSION, PersonaInfo, PrActionRequest,
-    PrDetail, PrDetailSection, PrFileDiff, PrInfo, ProviderInfo, ProvidersResponse, QueuedPrompt,
-    RefreshGithubPrsQuery, RegisterWorkspaceRequest, ReorderQueueRequest, RepositoryRemote,
-    RequestCodeReviewRequest, ResolveApprovalRequest, ResolveQuestionRequest, ReviewerProfile,
-    RoutedModelInfo, Scope, SendMessageRequest, ServerInfo, ServerProjection, Session, SessionDiff,
-    SessionDiffFileSummary, SessionDiffSummary, SessionFileDiff, SessionNamingSettings,
-    SessionRepository, SessionSummariesSnapshot, SetAutomationEnabledRequest,
-    SetCodeReviewSettingsRequest, SetDefaultModelRequest, SetDefaultPermissionModeRequest,
-    SetGlobalDefaultsRequest, SetLocalEnabledRequest, SetMcpServerEnabledRequest,
-    SetProviderOrderRequest, SetSessionNamingSettingsRequest, SteerAccepted, SteerTurnRequest,
-    SubscriptionHealth, TerminalInfo, TerminalInputRequest, TerminalReplayStart,
-    TerminalResizeRequest, Thread, ThreadStatus, ThreadToolDetails, ThreadViewQuery,
-    ThreadViewSnapshot, TurnAccepted, UpdateCodeReviewRepositoryRequest, UpdateQueuedPromptRequest,
-    UpdateSessionRequest, UpdateThreadRequest, UpsertAutomationRequest, UpsertMcpServerRequest,
-    UpsertPersonaRequest, UpsertProviderRequest, UsageSummary, WorkspaceKind, WorkspaceListItem,
-    WorkspaceRepository, WorkspaceRepositoryList,
+    ERROR_CODE_DISCARD_REQUIRED, ERROR_CODE_GITHUB_REAUTHENTICATION_REQUIRED,
+    ERROR_CODE_SESSION_DIFF_TOO_LARGE, EVENT_CURSOR_HEADER, ErrorBody, FileContent,
+    ForkCheckpointResponse, GenerateTitleRequest, GeneratedTitle, GithubAppStatus,
+    GithubIntegration, GithubPrList, KnownProvider, LocalSearchResult, LocalStatus, LoginStarted,
+    LoginStatus, McpLogs, McpServerInfo, MergePrRequest, ModelInfo, OpenTerminalRequest,
+    PROTOCOL_VERSION, PersonaInfo, PrActionRequest, PrDetail, PrDetailSection, PrFileDiff, PrInfo,
+    ProviderInfo, ProvidersResponse, QueuedPrompt, RefreshGithubPrsQuery, RegisterWorkspaceRequest,
+    ReorderQueueRequest, RepositoryRemote, RequestCodeReviewRequest, ResolveApprovalRequest,
+    ResolveQuestionRequest, ReviewerProfile, RoutedModelInfo, Scope, SendMessageRequest,
+    ServerInfo, ServerProjection, Session, SessionDiff, SessionDiffFileSummary, SessionDiffSummary,
+    SessionFileDiff, SessionNamingSettings, SessionRepository, SessionSummariesSnapshot,
+    SetAutomationEnabledRequest, SetCodeReviewSettingsRequest, SetDefaultModelRequest,
+    SetDefaultPermissionModeRequest, SetGlobalDefaultsRequest, SetLocalEnabledRequest,
+    SetMcpServerEnabledRequest, SetProviderOrderRequest, SetSessionNamingSettingsRequest,
+    SteerAccepted, SteerTurnRequest, SubscriptionHealth, TerminalInfo, TerminalInputRequest,
+    TerminalReplayStart, TerminalResizeRequest, Thread, ThreadStatus, ThreadToolDetails,
+    ThreadViewQuery, ThreadViewSnapshot, TurnAccepted, UpdateCodeReviewRepositoryRequest,
+    UpdateQueuedPromptRequest, UpdateSessionRequest, UpdateThreadRequest, UpsertAutomationRequest,
+    UpsertMcpServerRequest, UpsertPersonaRequest, UpsertProviderRequest, UsageSummary,
+    WorkspaceKind, WorkspaceListItem, WorkspaceRepository, WorkspaceRepositoryList,
 };
 use trouve_protocol::{
     CloneRepositoryRequest, RemoteRepository, UpdateWorkspaceRepositoryRequest,
@@ -85,6 +85,7 @@ impl IntoResponse for ApiError {
             EngineError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
             EngineError::BadRequest(_) => (StatusCode::BAD_REQUEST, "bad_request"),
             EngineError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
+            EngineError::DiscardRequired(_) => (StatusCode::CONFLICT, ERROR_CODE_DISCARD_REQUIRED),
             EngineError::SessionDiffTooLarge(_) => (
                 StatusCode::PAYLOAD_TOO_LARGE,
                 ERROR_CODE_SESSION_DIFF_TOO_LARGE,
@@ -1468,19 +1469,37 @@ async fn attach_session_repository(
     Ok(Json(engine.attach_session_repository(&id, req).await?))
 }
 
+#[derive(serde::Deserialize)]
+struct DetachRepositoryQuery {
+    /// Delete the worktree's git-ignored files with it. Without this the
+    /// detach is refused while any exist.
+    #[serde(default)]
+    discard_ignored: bool,
+}
+
 #[utoipa::path(delete, path = "/v1/sessions/{id}/repositories/{name}",
-    params(("id" = String, Path,), ("name" = String, Path,)),
+    params(
+        ("id" = String, Path,),
+        ("name" = String, Path,),
+        ("discard_ignored" = Option<bool>, Query,
+            description = "Delete the worktree's git-ignored files with it"),
+    ),
     responses(
         (status = 204),
         (status = 400, body = ErrorBody),
         (status = 404, body = ErrorBody),
-        (status = 409, body = ErrorBody, description = "The session has an active turn"),
+        (status = 409, body = ErrorBody, description = "The session has an active turn or \
+            running background jobs, or (code `discard_required`) the worktree holds \
+            git-ignored files and `discard_ignored` was not set"),
     ))]
 async fn detach_session_repository(
     State(engine): State<Arc<Engine>>,
     Path((id, name)): Path<(String, String)>,
+    Query(query): Query<DetachRepositoryQuery>,
 ) -> Result<StatusCode, ApiError> {
-    engine.detach_session_repository(&id, &name).await?;
+    engine
+        .detach_session_repository(&id, &name, query.discard_ignored)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

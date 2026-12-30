@@ -417,6 +417,9 @@ pub use requests::*;
 pub const PROTOCOL_VERSION: &str = "9.13";
 pub const EVENT_CURSOR_HEADER: &str = "x-trouve-event-cursor";
 pub const ERROR_CODE_SESSION_DIFF_TOO_LARGE: &str = "session_diff_too_large";
+/// The request would delete files kept nowhere else and must be repeated with
+/// an explicit instruction to discard them.
+pub const ERROR_CODE_DISCARD_REQUIRED: &str = "discard_required";
 pub const ERROR_CODE_GITHUB_REAUTHENTICATION_REQUIRED: &str = "github_reauthentication_required";
 
 pub type WorkspaceId = String;

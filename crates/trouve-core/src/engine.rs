@@ -1690,6 +1690,10 @@ pub enum EngineError {
     BadRequest(String),
     #[error("{0}")]
     Conflict(String),
+    /// The request would delete files that are kept nowhere else; it has to
+    /// be repeated with an explicit instruction to discard them.
+    #[error("{0}")]
+    DiscardRequired(String),
     #[error("{0}")]
     SessionDiffTooLarge(String),
     #[error("{0}")]
@@ -4549,20 +4553,28 @@ impl Engine {
                     continue;
                 }
             };
-            if let Err(error) = self
-                .executor
-                .reconcile_checkpoint_worktree_refs(
-                    &session_checkout_path(&session),
-                    &session.id,
-                    &live,
-                )
-                .await
-            {
-                tracing::warn!(
-                    session_id = %session.id,
-                    %error,
-                    "failed to reconcile checkpoint refs at startup"
-                );
+            // One worktree per attached repository; a single-repository
+            // session's root is its one worktree.
+            let worktrees = match self.store.session_mounts(&session.id) {
+                Ok(mounts) if !mounts.is_empty() => mounts
+                    .into_iter()
+                    .map(|mount| PathBuf::from(mount.worktree_path))
+                    .collect(),
+                Ok(_) if self.session_is_multi_repository(&session).unwrap_or(false) => Vec::new(),
+                _ => vec![session_checkout_path(&session)],
+            };
+            for worktree in worktrees {
+                if let Err(error) = self
+                    .executor
+                    .reconcile_checkpoint_worktree_refs(&worktree, &session.id, &live)
+                    .await
+                {
+                    tracing::warn!(
+                        session_id = %session.id,
+                        %error,
+                        "failed to reconcile checkpoint refs at startup"
+                    );
+                }
             }
         }
     }
@@ -13146,6 +13158,10 @@ impl Engine {
                     "stale: review job cannot adopt the idempotent session".into(),
                 ));
             }
+            if !req.repositories.is_empty() && self.session_is_multi_repository(&existing)? {
+                self.attach_requested_repositories(&existing.id, &req)
+                    .await?;
+            }
             return self.get_session(&existing.id);
         }
         let ws =
@@ -14391,44 +14407,11 @@ impl Engine {
             source_session.title, checkpoint.turn
         );
         let session = if self.session_is_multi_repository(&source_session)? {
-            // Fork every repository the checkpoint captured at its commit.
+            // Fork every repository the checkpoint captured at its commit,
+            // including one the source has detached since.
             let commits = self.store.checkpoint_commits(&checkpoint.id)?;
-            let mounts = self.store.session_mounts(&source_session.id)?;
-            let fork = self
-                .create_session(CreateSessionRequest {
-                    repositories: Vec::new(),
-                    workspace_id: source_session.workspace_id.clone(),
-                    idempotency_key: None,
-                    title: Some(title),
-                    base_ref: None,
-                    checkout_ref: None,
-                    fetch_latest: false,
-                })
-                .await?;
-            for (name, commit) in commits {
-                let Some(mount) = mounts.iter().find(|mount| mount.mount_path == name) else {
-                    continue;
-                };
-                if let Err(error) = self
-                    .attach_session_repository_at(
-                        &fork.id,
-                        &name,
-                        Some(mount.base_ref.clone()),
-                        Some(commit),
-                        false,
-                    )
-                    .await
-                {
-                    if let Err(cleanup_error) = self.delete_session(&fork.id).await {
-                        tracing::warn!(
-                            session_id = %fork.id,
-                            "failed to clean up checkpoint fork after attaching {name} failed: {cleanup_error}"
-                        );
-                    }
-                    return Err(error);
-                }
-            }
-            self.get_session(&fork.id)?
+            self.create_directory_session_at(&source_session, title, commits)
+                .await?
         } else {
             self.create_session(CreateSessionRequest {
                 repositories: Vec::new(),
@@ -20417,7 +20400,6 @@ impl Engine {
                 | "search_transcript"
                 | "list_repositories"
                 | "attach_repository"
-                | "detach_repository"
                 | "search_workspace"
         ) {
             self.store
@@ -20442,10 +20424,7 @@ impl Engine {
                 self.handle_search_transcript(session, thread, &call.arguments)
             } else if matches!(
                 call.name.as_str(),
-                "list_repositories"
-                    | "attach_repository"
-                    | "detach_repository"
-                    | "search_workspace"
+                "list_repositories" | "attach_repository" | "search_workspace"
             ) {
                 self.handle_repository_tool(session, &call.name, &call.arguments)
                     .await
@@ -20504,7 +20483,14 @@ impl Engine {
             return Ok((model_result, Vec::new()));
         }
 
-        let known = self.executor.tool_mutates(&call.name);
+        // Detaching removes a worktree, so it passes the same gate as every
+        // other mutation; the engine serves it once the gate allows it.
+        let detach_repository = call.name == "detach_repository" && ctx.repository_mounts.is_some();
+        let known = if detach_repository {
+            Some(true)
+        } else {
+            self.executor.tool_mutates(&call.name)
+        };
         let allowed_by_mode =
             mode.allowed_tools.is_empty() || mode.allowed_tools.contains(&call.name);
         let mutates = call_mutates(
@@ -20728,7 +20714,13 @@ impl Engine {
                 })
             })
             .flatten();
+            let detach_request = detach_repository.then(|| (self.clone(), session.id.clone()));
             let mut execute = Box::pin(async move {
+                if let Some((engine, session_id)) = detach_request {
+                    return engine
+                        .detach_repository_tool(&session_id, &tool_arguments)
+                        .await;
+                }
                 if let Some(request) = clone_request {
                     return match executor.clone_workspace_repository(&request).await {
                         Ok(name) => crate::tools::ToolResult::ok(serde_json::json!({
@@ -21069,32 +21061,63 @@ impl Engine {
             // never move the session branch, so basing on the branch would
             // show the child none of the parent's work. Fall back to the
             // branch when there is no checkpoint yet.
-            let base_ref = match self.store.latest_checkpoint_seq(&session.id)? {
-                Some(seq) => self
+            if self.session_is_multi_repository(session)? {
+                // A chat across repositories has one checkpoint commit per
+                // repository: the child gets each attached repository at
+                // its commit.
+                let commits = self.store.current_checkpoint_commits(&session.id)?;
+                let attached = self
                     .store
-                    .checkpoint_at(&session.id, seq)?
-                    .map(|c| c.commit_hash)
-                    .unwrap_or_else(|| session.branch.clone()),
-                None => session.branch.clone(),
-            };
-            let child_session = self
-                .create_session(CreateSessionRequest {
-                    repositories: Vec::new(),
-                    workspace_id: session.workspace_id.clone(),
-                    idempotency_key: None,
-                    title: Some(title),
-                    base_ref: Some(base_ref.clone()),
-                    checkout_ref: None,
-                    fetch_latest: true,
-                })
-                .await
-                .map_err(|e| anyhow!(e.to_string()))?;
-            let extra = serde_json::json!({
-                "branch": child_session.branch,
-                "based_on": base_ref,
-                "worktree": child_session.worktree_path,
-            });
-            (child_session.id, Some(extra))
+                    .session_mounts(&session.id)?
+                    .into_iter()
+                    .map(|mount| mount.mount_path)
+                    .collect::<HashSet<_>>();
+                let commits = commits
+                    .into_iter()
+                    .filter(|(name, _)| attached.contains(name))
+                    .collect::<Vec<_>>();
+                let child_session = self
+                    .create_directory_session_at(session, title, commits)
+                    .await
+                    .map_err(|e| anyhow!(e.to_string()))?;
+                let extra = serde_json::json!({
+                    "branch": child_session.branch,
+                    "repositories": child_session
+                        .repositories
+                        .iter()
+                        .map(|repository| repository.name.as_str())
+                        .collect::<Vec<_>>(),
+                    "worktree": child_session.worktree_path,
+                });
+                (child_session.id, Some(extra))
+            } else {
+                let base_ref = match self.store.latest_checkpoint_seq(&session.id)? {
+                    Some(seq) => self
+                        .store
+                        .checkpoint_at(&session.id, seq)?
+                        .map(|c| c.commit_hash)
+                        .unwrap_or_else(|| session.branch.clone()),
+                    None => session.branch.clone(),
+                };
+                let child_session = self
+                    .create_session(CreateSessionRequest {
+                        repositories: Vec::new(),
+                        workspace_id: session.workspace_id.clone(),
+                        idempotency_key: None,
+                        title: Some(title),
+                        base_ref: Some(base_ref.clone()),
+                        checkout_ref: None,
+                        fetch_latest: true,
+                    })
+                    .await
+                    .map_err(|e| anyhow!(e.to_string()))?;
+                let extra = serde_json::json!({
+                    "branch": child_session.branch,
+                    "based_on": base_ref,
+                    "worktree": child_session.worktree_path,
+                });
+                (child_session.id, Some(extra))
+            }
         } else {
             (session.id.clone(), None)
         };
@@ -21690,25 +21713,45 @@ impl Engine {
             _ = cancel.cancelled() => return Ok(None),
             guard = self.tool_mutation_permit(&session.id) => guard,
         };
-        // A checkpoint is a set of per-mount commits (ADR 0059). Only dirty
-        // mounts get a new snapshot; clean ones carry their previous commit
-        // forward so every checkpoint describes all attached repositories.
+        // A checkpoint is a set of per-mount commits (ADR 0059). A mount is
+        // snapshotted when its worktree is dirty or its HEAD has moved off
+        // the content of its previous snapshot (the agent committed or
+        // switched commits); an unchanged one carries its commit forward.
+        // Either way every checkpoint describes all attached repositories.
         let mounts = self.store.session_mounts(&session.id)?;
         let single_root = mounts.len() == 1 && mounts[0].is_session_root();
-        let dirty = {
+        let previous = if single_root {
+            HashMap::new()
+        } else {
+            self.store
+                .current_checkpoint_commits(&session.id)?
+                .into_iter()
+                .collect::<HashMap<_, _>>()
+        };
+        let changed = {
             let worktrees = mounts
                 .iter()
-                .map(|mount| PathBuf::from(&mount.worktree_path))
+                .map(|mount| {
+                    (
+                        PathBuf::from(&mount.worktree_path),
+                        previous.get(&mount.mount_path).cloned(),
+                    )
+                })
                 .collect::<Vec<_>>();
             tokio::task::spawn_blocking(move || -> Result<Vec<bool>> {
                 worktrees
                     .iter()
-                    .map(|worktree| git::has_changes(worktree))
+                    .map(|(worktree, previous)| {
+                        Ok(git::has_changes(worktree)?
+                            || previous.as_ref().is_some_and(|snapshot| {
+                                !git::snapshot_matches_head(worktree, snapshot)
+                            }))
+                    })
                     .collect()
             })
             .await??
         };
-        if !dirty.iter().any(|dirty| *dirty) {
+        if !changed.iter().any(|changed| *changed) {
             return Ok(None);
         }
         let seq = match retry_checkpoint_sqlite(
@@ -21733,22 +21776,17 @@ impl Engine {
             }
             Err(error) => return Err(error),
         };
-        let previous = if single_root {
-            HashMap::new()
-        } else {
-            self.store
-                .current_checkpoint_commits(&session.id)?
-                .into_iter()
-                .collect::<HashMap<_, _>>()
-        };
         let message = format!("trouve: turn {turn} of {}", thread.id);
         let checkpoint_id = new_id("cp");
         // Snapshots taken by this attempt, for rollback if it cannot be
         // recorded.
         let mut created: Vec<(PathBuf, String)> = Vec::new();
         let mut commits: Vec<(String, String)> = Vec::new();
-        for (mount, dirty) in mounts.iter().zip(&dirty) {
-            if *dirty {
+        for (mount, changed) in mounts.iter().zip(&changed) {
+            // A mount the selected checkpoint does not describe (it was
+            // attached after the checkpoint an undo returned to) is
+            // snapshotted too, so the new history covers it.
+            if *changed || !previous.contains_key(&mount.mount_path) {
                 let worktree = PathBuf::from(&mount.worktree_path);
                 match self
                     .executor
@@ -27085,6 +27123,280 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repository_history_survives_undo_commits_and_detach() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        init_engine_test_repo(&directory.join("alpha"));
+        init_engine_test_repo(&directory.join("beta"));
+        let store = Store::open_in_memory().unwrap();
+        let config = Config {
+            local_enabled: Some(false),
+            ..Default::default()
+        };
+        let engine = Arc::new(
+            Engine::new(store.clone(), temp.path().join("data"), &config).with_config_dir(None),
+        );
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        let session = engine
+            .create_session(CreateSessionRequest {
+                repositories: vec!["alpha".into()],
+                workspace_id: workspace.id.clone(),
+                idempotency_key: None,
+                title: None,
+                base_ref: None,
+                checkout_ref: None,
+                fetch_latest: false,
+            })
+            .await
+            .unwrap();
+        let root = PathBuf::from(&session.worktree_path);
+        let thread = engine
+            .create_thread(CreateThreadRequest {
+                session_id: session.id.clone(),
+                title: None,
+                mode: Some("code".into()),
+                model: None,
+                model_options: serde_json::Map::new(),
+                permission_mode: Some(trouve_protocol::PermissionMode::Yolo),
+            })
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut turn = 0;
+        let mut checkpoint = || {
+            turn += 1;
+            let (engine, session, thread, cancel) = (
+                engine.clone(),
+                session.clone(),
+                thread.clone(),
+                cancel.clone(),
+            );
+            async move {
+                engine
+                    .maybe_checkpoint(&session, &thread, turn, &cancel)
+                    .await
+                    .unwrap()
+            }
+        };
+        let commits = |checkpoint: &str| {
+            store
+                .checkpoint_commits(checkpoint)
+                .unwrap()
+                .into_iter()
+                .collect::<HashMap<_, _>>()
+        };
+        let attach = |name: &'static str| {
+            let (engine, session_id) = (engine.clone(), session.id.clone());
+            async move {
+                engine
+                    .attach_session_repository(
+                        &session_id,
+                        trouve_protocol::AttachRepositoryRequest {
+                            name: name.into(),
+                            base_ref: None,
+                            fetch_latest: false,
+                        },
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // A repository the agent committed in is clean, but its checkpoint
+        // must still describe the committed content.
+        std::fs::write(root.join("alpha").join("a.txt"), "one").unwrap();
+        let first = checkpoint().await.unwrap();
+        std::fs::write(root.join("alpha").join("c.txt"), "committed").unwrap();
+        for args in [
+            &["add", "-A"][..],
+            &[
+                "-c",
+                "user.name=trouve test",
+                "-c",
+                "user.email=trouve@example.invalid",
+                "commit",
+                "-m",
+                "agent commit",
+            ],
+        ] {
+            let mut command = std::process::Command::new("git");
+            command.arg("-C").arg(root.join("alpha")).args(args);
+            assert!(
+                trouve_process::output(&mut command)
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        let second = checkpoint().await.expect("a moved HEAD is a change");
+        assert_ne!(commits(&first)["alpha"], commits(&second)["alpha"]);
+        // Nothing moved since: no checkpoint.
+        assert!(checkpoint().await.is_none());
+        engine.restore_checkpoint_by_id(&first).await.unwrap();
+        assert!(!root.join("alpha").join("c.txt").exists());
+        engine.restore_checkpoint_by_id(&second).await.unwrap();
+        assert!(root.join("alpha").join("c.txt").exists());
+
+        // Attach a second repository, work in it, then undo past the attach.
+        attach("beta").await;
+        let attach_checkpoint = store.checkpoint_ids(&session.id).unwrap().pop().unwrap();
+        std::fs::write(root.join("beta").join("b.txt"), "two").unwrap();
+        checkpoint().await.unwrap();
+        engine.restore_checkpoint_by_id(&second).await.unwrap();
+        assert!(!root.join("beta").join("b.txt").exists());
+
+        // New work replaces the undone history, including the checkpoint
+        // that recorded the attach. The baseline has to outlive it.
+        std::fs::write(root.join("beta").join("n.txt"), "after undo").unwrap();
+        let third = checkpoint().await.unwrap();
+        assert!(
+            git::checkpoint_ref_exists(&directory.join("beta"), &session.id, &attach_checkpoint)
+                .unwrap(),
+            "the attach baseline keeps its git anchor"
+        );
+        engine.restore_checkpoint_by_id(&second).await.unwrap();
+        assert!(
+            !root.join("beta").join("n.txt").exists(),
+            "undo past the attach returns the repository to its attach baseline"
+        );
+
+        // A turn that leaves the repository alone still records it, so
+        // later undo and fork cover it.
+        std::fs::write(root.join("alpha").join("x.txt"), "alpha only").unwrap();
+        let fourth = checkpoint().await.unwrap();
+        assert!(
+            commits(&fourth).contains_key("beta"),
+            "{:?}",
+            commits(&fourth)
+        );
+        engine.restore_checkpoint_by_id(&second).await.unwrap();
+        engine.restore_checkpoint_by_id(&fourth).await.unwrap();
+        let _ = third;
+
+        // A session the agent spawns gets every attached repository at its
+        // checkpoint commit.
+        let spawned = engine
+            .handle_spawn_tool(
+                &session,
+                &thread,
+                personas::find_persona(&personas::builtin_personas(), "code").unwrap(),
+                "spawn_session",
+                &serde_json::json!({ "prompt": "check the work", "title": "Child" }),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            spawned["repositories"],
+            serde_json::json!(["alpha", "beta"]),
+            "{spawned}"
+        );
+        let child_root = PathBuf::from(spawned["worktree"].as_str().unwrap());
+        assert!(child_root.join("alpha").join("x.txt").exists());
+        assert!(child_root.join("beta").join("README.md").exists());
+
+        // Work saved at detach comes back even when the checkpoint that
+        // held it was undone and replaced.
+        std::fs::write(root.join("beta").join("wip.txt"), "unsaved").unwrap();
+        engine
+            .detach_session_repository(&session.id, "beta", false)
+            .await
+            .unwrap();
+        engine.restore_checkpoint_by_id(&fourth).await.unwrap();
+        std::fs::write(root.join("alpha").join("y.txt"), "more").unwrap();
+        checkpoint().await.unwrap();
+
+        // A fork of a checkpoint that captured the now detached repository
+        // still gets it.
+        let fork = engine.fork_checkpoint(&fourth).await.unwrap();
+        assert_eq!(
+            fork.session
+                .repositories
+                .iter()
+                .map(|repository| repository.name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "beta"]
+        );
+
+        attach("beta").await;
+        assert_eq!(
+            std::fs::read_to_string(root.join("beta").join("wip.txt")).unwrap(),
+            "unsaved"
+        );
+    }
+
+    #[tokio::test]
+    async fn replayed_directory_session_creation_completes_its_attachments() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        init_engine_test_repo(&directory.join("alpha"));
+        // A repository with no commit yet cannot be attached.
+        std::fs::create_dir_all(directory.join("beta")).unwrap();
+        let beta_git = |args: &[&str]| {
+            let mut command = std::process::Command::new("git");
+            command.arg("-C").arg(directory.join("beta")).args(args);
+            assert!(
+                trouve_process::output(&mut command)
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        beta_git(&["init", "-q", "-b", "main"]);
+        let engine = Arc::new(
+            Engine::new(
+                Store::open_in_memory().unwrap(),
+                temp.path().join("data"),
+                &Config {
+                    local_enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .with_config_dir(None),
+        );
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        let create = || {
+            engine.create_session(CreateSessionRequest {
+                repositories: vec!["alpha".into(), "beta".into()],
+                workspace_id: workspace.id.clone(),
+                idempotency_key: Some("create-both".into()),
+                title: None,
+                base_ref: None,
+                checkout_ref: None,
+                fetch_latest: false,
+            })
+        };
+        let failed = create().await.unwrap_err().to_string();
+        assert!(failed.contains("attaching beta failed"), "{failed}");
+
+        // The same request again must not report the half-made chat as done.
+        std::fs::write(directory.join("beta").join("README.md"), "beta\n").unwrap();
+        beta_git(&["add", "README.md"]);
+        beta_git(&[
+            "-c",
+            "user.name=trouve test",
+            "-c",
+            "user.email=trouve@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "initial",
+        ]);
+        let session = create().await.unwrap();
+        assert_eq!(
+            session
+                .repositories
+                .iter()
+                .map(|repository| repository.name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "beta"]
+        );
+    }
+
+    #[tokio::test]
     async fn detached_repositories_keep_their_work_and_follow_branch_renames() {
         let temp = tempfile::tempdir().unwrap();
         let directory = temp.path().join("git");
@@ -27126,8 +27438,20 @@ mod tests {
 
         // Work that was never committed or checkpointed survives a detach.
         std::fs::write(root.join("alpha").join("wip.txt"), "wip").unwrap();
+        // Files git ignores are in no snapshot, so a detach that would
+        // delete them is refused until it is told to discard them.
+        std::fs::write(root.join("alpha").join(".gitignore"), "local.env\n").unwrap();
+        std::fs::write(root.join("alpha").join("local.env"), "secret").unwrap();
+        let refused = engine
+            .detach_session_repository(&session.id, "alpha", false)
+            .await;
+        assert!(
+            matches!(&refused, Err(EngineError::DiscardRequired(message)) if message.contains("local.env")),
+            "{refused:?}"
+        );
+        assert!(root.join("alpha").join("local.env").exists());
         engine
-            .detach_session_repository(&session.id, "alpha")
+            .detach_session_repository(&session.id, "alpha", true)
             .await
             .unwrap();
         assert!(!root.join("alpha").exists());
@@ -27140,7 +27464,9 @@ mod tests {
         );
         assert!(!directory.join("alpha").join("wip.txt").exists());
         assert!(matches!(
-            engine.detach_session_repository(&session.id, "alpha").await,
+            engine
+                .detach_session_repository(&session.id, "alpha", false)
+                .await,
             Err(EngineError::NotFound(_))
         ));
 
@@ -27162,8 +27488,8 @@ mod tests {
         assert!(beta_branches.contains(&renamed.branch));
         assert!(!beta_branches.contains(&short_branch));
 
-        let again = engine
-            .attach_session_repository(
+        let attach_alpha = || {
+            engine.attach_session_repository(
                 &session.id,
                 trouve_protocol::AttachRepositoryRequest {
                     name: "alpha".into(),
@@ -27171,8 +27497,41 @@ mod tests {
                     fetch_latest: false,
                 },
             )
-            .await
-            .unwrap();
+        };
+        let alpha_git = |args: &[&str]| {
+            let mut command = std::process::Command::new("git");
+            command.arg("-C").arg(directory.join("alpha")).args(args);
+            let output = trouve_process::output(&mut command).unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        // A re-attach that fails after renaming the detached branch puts the
+        // name back, so the next attempt still finds the branch and its work.
+        alpha_git(&["checkout", "-q", &short_branch]);
+        assert!(
+            attach_alpha().await.is_err(),
+            "a branch checked out in the user's checkout cannot get a second worktree"
+        );
+        let alpha_branches = git::list_branches(&directory.join("alpha")).unwrap();
+        assert!(alpha_branches.contains(&short_branch), "{alpha_branches:?}");
+        assert!(
+            !alpha_branches.contains(&renamed.branch),
+            "{alpha_branches:?}"
+        );
+        alpha_git(&["checkout", "-q", "main"]);
+        // A detach interrupted after it was recorded leaves the worktree on
+        // disk; attaching finishes that removal first.
+        alpha_git(&[
+            "worktree",
+            "add",
+            "-q",
+            root.join("alpha").to_str().unwrap(),
+            &short_branch,
+        ]);
+        let again = attach_alpha().await.unwrap();
         assert_eq!(again.branch, renamed.branch);
         assert_eq!(
             std::fs::read_to_string(root.join("alpha").join("wip.txt")).unwrap(),
@@ -27187,29 +27546,66 @@ mod tests {
             ["alpha", "beta"]
         );
 
-        // Deleting the session also cleans a repository it had detached,
-        // here through the agent's own tool.
-        let live = engine.get_session(&session.id).unwrap();
-        let detached = engine
-            .handle_repository_tool(
-                &live,
-                "detach_repository",
-                &serde_json::json!({ "name": "beta" }),
-            )
-            .await
+        // The agent's own detach is a mutation: a read-only persona is
+        // denied, and in ask mode it waits for the user's decision.
+        let thread = engine
+            .create_thread(CreateThreadRequest {
+                session_id: session.id.clone(),
+                title: None,
+                mode: Some("code".into()),
+                model: None,
+                model_options: serde_json::Map::new(),
+                permission_mode: Some(trouve_protocol::PermissionMode::Ask),
+            })
             .unwrap();
-        assert_eq!(detached["detached"], true);
-        assert!(!root.join("beta").exists());
-        assert!(
-            engine
-                .handle_repository_tool(
-                    &live,
-                    "detach_repository",
-                    &serde_json::json!({ "name": "beta" }),
-                )
+        let (live, thread, mode, ctx) = engine
+            .bridged_context_with_cancel(&thread.id, tokio_util::sync::CancellationToken::new())
+            .unwrap();
+        let detach = |id: &str, mode: AgentPersona| {
+            let engine = engine.clone();
+            let (live, thread, ctx) = (live.clone(), thread.clone(), ctx.clone());
+            let call = trouve_providers::ToolCallRequest {
+                id: id.into(),
+                name: "detach_repository".into(),
+                arguments: serde_json::json!({ "name": "beta" }),
+            };
+            tokio::spawn(async move {
+                let cancel = tokio_util::sync::CancellationToken::new();
+                engine
+                    .handle_tool_call(&live, &thread, 1, &mode, &ctx, &call, &cancel)
+                    .await
+                    .unwrap()
+                    .0
+            })
+        };
+        let decide = |id: &'static str, decision: ApprovalDecision| {
+            let engine = engine.clone();
+            let thread_id = thread.id.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while engine.resolve_approval(&thread_id, id, decision).is_err() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
                 .await
-                .is_err()
-        );
+                .expect("the detach asks for approval");
+            }
+        };
+        let mut read_only = mode.clone();
+        read_only.read_only = true;
+        read_only.allowed_tools.clear();
+        let denied = detach("call-read-only", read_only).await.unwrap();
+        assert!(denied.contains("not permitted in this mode"), "{denied}");
+        let refused = detach("call-denied", mode.clone());
+        decide("call-denied", ApprovalDecision::Deny).await;
+        assert!(refused.await.unwrap().contains("denied by the user"));
+        assert!(root.join("beta").exists());
+        let approved = detach("call-approved", mode.clone());
+        decide("call-approved", ApprovalDecision::Approve).await;
+        let detached: serde_json::Value = serde_json::from_str(&approved.await.unwrap()).unwrap();
+        assert_eq!(detached["detached"], true, "{detached}");
+        assert!(!root.join("beta").exists());
+        // Deleting the session also cleans a repository it had detached.
         engine.delete_session(&session.id).await.unwrap();
         tokio::time::timeout(Duration::from_secs(20), async {
             while root.exists() {

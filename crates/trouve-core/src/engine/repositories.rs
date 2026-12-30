@@ -189,9 +189,33 @@ impl Engine {
             return Err(error.into());
         }
 
-        for name in &req.repositories {
+        self.attach_requested_repositories(&session_id, &req)
+            .await?;
+        self.get_session(&session_id)
+    }
+
+    /// Attach the repositories a create request asked for. Also run when
+    /// the request is replayed under its idempotency key, so a creation
+    /// that failed part-way is completed instead of being reported as done.
+    /// A repository the chat has detached since is left detached.
+    pub(super) async fn attach_requested_repositories(
+        &self,
+        session_id: &str,
+        req: &CreateSessionRequest,
+    ) -> Result<(), EngineError> {
+        let detached = self
+            .store
+            .detached_session_mounts(session_id)?
+            .into_iter()
+            .map(|mount| mount.mount_path)
+            .collect::<HashSet<_>>();
+        for name in req
+            .repositories
+            .iter()
+            .filter(|name| !detached.contains(*name))
+        {
             self.attach_session_repository(
-                &session_id,
+                session_id,
                 AttachRepositoryRequest {
                     name: name.clone(),
                     base_ref: req.base_ref.clone(),
@@ -205,7 +229,62 @@ impl Engine {
                 ))
             })?;
         }
-        self.get_session(&session_id)
+        Ok(())
+    }
+
+    /// Create a session next to `source` in the workspace directory that
+    /// holds the given repositories, each on the new session's branch at the
+    /// commit recorded for it. This is how a checkpoint is forked and how
+    /// `spawn_session` hands the parent's work to a child. A repository
+    /// `source` has detached is still resolved; the new session is removed
+    /// again when one cannot be attached.
+    pub(super) async fn create_directory_session_at(
+        &self,
+        source: &Session,
+        title: String,
+        commits: Vec<(String, String)>,
+    ) -> Result<Session, EngineError> {
+        let mut mounts = self.store.session_mounts(&source.id)?;
+        mounts.extend(self.store.detached_session_mounts(&source.id)?);
+        if let Some((unknown, _)) = commits
+            .iter()
+            .find(|(name, _)| !mounts.iter().any(|mount| mount.mount_path == *name))
+        {
+            return Err(EngineError::Internal(anyhow!(
+                "session {} has no record of repository {unknown}",
+                source.id
+            )));
+        }
+        let session = self
+            .create_session(CreateSessionRequest {
+                repositories: Vec::new(),
+                workspace_id: source.workspace_id.clone(),
+                idempotency_key: None,
+                title: Some(title),
+                base_ref: None,
+                checkout_ref: None,
+                fetch_latest: false,
+            })
+            .await?;
+        for (name, commit) in commits {
+            let base_ref = mounts
+                .iter()
+                .find(|mount| mount.mount_path == name)
+                .map(|mount| mount.base_ref.clone());
+            if let Err(error) = self
+                .attach_session_repository_at(&session.id, &name, base_ref, Some(commit), false)
+                .await
+            {
+                if let Err(cleanup_error) = self.delete_session(&session.id).await {
+                    tracing::warn!(
+                        session_id = %session.id,
+                        "failed to clean up a session after attaching {name} failed: {cleanup_error}"
+                    );
+                }
+                return Err(error);
+            }
+        }
+        self.get_session(&session.id)
     }
 
     /// Attach a repository of the workspace directory to a session: create
@@ -268,12 +347,18 @@ impl Engine {
                 "session {session_id} is being deleted"
             )));
         }
+        // A branch rename holds the same permit, so the branch is only
+        // current once it is read under it.
+        let session = self.get_session(session_id)?;
         if let Some(existing) = self
             .store
             .session_mounts(session_id)?
             .iter()
             .find(|mount| mount.mount_path == name)
         {
+            // An earlier attempt may have been dropped after it committed
+            // and before it told the running tools.
+            self.refresh_tool_repository_mounts(session_id)?;
             return Ok(session_repository(existing));
         }
         let repository_lock = self.repository_git_lock(&repository);
@@ -289,10 +374,28 @@ impl Engine {
             .detached_session_mounts(session_id)?
             .into_iter()
             .find(|mount| mount.mount_path == name);
+        // A detach that recorded the repository as detached but was
+        // interrupted before its worktree was removed is finished first.
+        if detached.is_some() && worktree.exists() {
+            self.executor
+                .remove_session_repository_worktree(&crate::tools::SessionRepositoryDetach {
+                    managed_worktree_root: self.data_dir.join("worktrees"),
+                    worktree: worktree.clone(),
+                    repository: repository.clone(),
+                    session_id: session_id.to_string(),
+                })
+                .await
+                .map_err(|error| {
+                    EngineError::Conflict(format!(
+                        "the earlier detach of {name} left its worktree behind and it could not \
+                         be removed: {error}"
+                    ))
+                })?;
+        }
         let reuse_branch = match (&detached, &checkout_ref) {
             (Some(previous), None) => Some(crate::tools::SessionBranchReuse {
                 rename_from: Some(previous.branch.clone()),
-                restore_commit: self.store.latest_mount_commit(session_id, name)?,
+                restore_commit: self.store.detached_mount_snapshot(session_id, name)?,
             }),
             _ => None,
         };
@@ -366,8 +469,12 @@ impl Engine {
         })();
         match persisted {
             Ok(()) => {
-                // Intentionally synchronous and immediately after commit.
+                // Intentionally synchronous and immediately after commit, so
+                // a caller dropped at the next await leaves nothing half
+                // done: the worktree is durable and the running tools know
+                // the repository.
                 creation.mark_durable();
+                self.refresh_tool_repository_mounts(session_id)?;
             }
             Err(error) => {
                 self.rollback_failed_session_creation(&worktree, session_id, creation)
@@ -378,7 +485,6 @@ impl Engine {
         if let Err(error) = self.executor.finalize_session_worktree(creation).await {
             tracing::warn!(session_id, %error, "failed to remove repository attach marker");
         }
-        self.refresh_tool_repository_mounts(session_id)?;
         if self.index_hooks {
             crate::tools::warm_index_in_background(worktree);
         }
@@ -386,12 +492,14 @@ impl Engine {
     }
 
     /// Detach a repository from a multi-repository session. Its work is
-    /// snapshotted into a checkpoint first and its branch stays in the
-    /// repository, so nothing is lost: attaching it again restores both.
+    /// snapshotted first and its branch stays in the repository, so attaching
+    /// it again restores both. Files git ignores are in no snapshot: the
+    /// detach is refused while any exist unless `discard_ignored` is set.
     pub async fn detach_session_repository(
         &self,
         session_id: &str,
         name: &str,
+        discard_ignored: bool,
     ) -> Result<(), EngineError> {
         let lifecycle = self.session_lock(session_id);
         let _lifecycle = lifecycle.read().await;
@@ -409,17 +517,20 @@ impl Engine {
                 "session {session_id} has an active turn"
             )));
         }
-        self.detach_session_repository_in_turn(session_id, name)
+        let _mutation = self.tool_mutation_permit(session_id).await;
+        self.detach_session_repository_locked(session_id, name, discard_ignored)
             .await
     }
 
-    /// Detach without the lifecycle lease or the active-turn check: the
-    /// caller is a turn of this session, which already holds the lease. The
-    /// worktree lane still serializes it with every other tool call.
-    pub(super) async fn detach_session_repository_in_turn(
+    /// Detach while the caller holds the session's mutation permit: either
+    /// [`Self::detach_session_repository`], or a turn of this session running
+    /// the gated `detach_repository` tool, which also holds the lifecycle
+    /// lease.
+    pub(super) async fn detach_session_repository_locked(
         &self,
         session_id: &str,
         name: &str,
+        discard_ignored: bool,
     ) -> Result<(), EngineError> {
         let session = self.get_session(session_id)?;
         if !self.session_is_multi_repository(&session)? {
@@ -427,7 +538,6 @@ impl Engine {
                 "session {session_id} belongs to a single repository; it cannot be detached"
             )));
         }
-        let _mutation = self.tool_mutation_permit(session_id).await;
         if self.deleting_sessions.lock().unwrap().contains(session_id) {
             return Err(EngineError::Conflict(format!(
                 "session {session_id} is being deleted"
@@ -435,6 +545,48 @@ impl Engine {
         }
         let mount = self.session_mount(&session, Some(name))?;
         let worktree = PathBuf::from(&mount.worktree_path);
+        // Background jobs are started from the session root and cannot be
+        // tied to one repository, so none may be running when a worktree
+        // goes away.
+        let mut jobs = self
+            .executor
+            .running_background_jobs(Path::new(&session.worktree_path));
+        jobs.extend(self.executor.running_background_jobs(&worktree));
+        if !jobs.is_empty() {
+            return Err(EngineError::Conflict(format!(
+                "background jobs are still running in this chat ({}); stop them before \
+                 detaching {name}",
+                jobs.join(", ")
+            )));
+        }
+        if !discard_ignored {
+            let ignored = {
+                let worktree = worktree.clone();
+                tokio::task::spawn_blocking(move || git::ignored_paths(&worktree))
+                    .await
+                    .map_err(|error| EngineError::Internal(anyhow!(error)))?
+                    .map_err(EngineError::Internal)?
+            };
+            if !ignored.is_empty() {
+                const LISTED: usize = 12;
+                let more = ignored.len().saturating_sub(LISTED);
+                return Err(EngineError::DiscardRequired(format!(
+                    "detaching {name} would delete files git ignores, which no snapshot keeps: \
+                     {}{}. Detach again with discard_ignored to delete them.",
+                    ignored
+                        .iter()
+                        .take(LISTED)
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    if more == 0 {
+                        String::new()
+                    } else {
+                        format!(" and {more} more")
+                    }
+                )));
+            }
+        }
 
         // Snapshot the repository so uncommitted work survives the detach.
         let checkpoint_id = new_id("cp");
@@ -566,8 +718,10 @@ impl Engine {
         if self.store.workspace_kind(&session.workspace_id)? != Some(WorkspaceKind::Directory) {
             return Ok(None);
         }
-        let names = self.session_mount_names_from_store(&session.id)?;
+        // The store is read under the lock a refresh also takes, so an older
+        // snapshot can never be published over a newer one.
         let mut shared = self.session_mount_names.lock().unwrap();
+        let names = self.session_mount_names_from_store(&session.id)?;
         // Entries live only while a tool context still holds them.
         shared.retain(|id, names| *id == session.id || Arc::strong_count(names) > 1);
         let entry = shared.entry(session.id.clone()).or_default().clone();
@@ -588,14 +742,9 @@ impl Engine {
 
     /// Publish a changed mount set to the session's live tool contexts.
     fn refresh_tool_repository_mounts(&self, session_id: &str) -> Result<()> {
-        let shared = self
-            .session_mount_names
-            .lock()
-            .unwrap()
-            .get(session_id)
-            .cloned();
-        if let Some(shared) = shared {
-            *shared
+        let shared = self.session_mount_names.lock().unwrap();
+        if let Some(entry) = shared.get(session_id) {
+            *entry
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 self.session_mount_names_from_store(session_id)?;
@@ -623,8 +772,40 @@ impl Engine {
         .collect())
     }
 
-    /// Serve `list_repositories` and `attach_repository`. Errors become tool
-    /// results, never turn failures.
+    /// Serve the `detach_repository` tool for a call that passed the
+    /// permission gate and holds the session's mutation permit.
+    pub(super) async fn detach_repository_tool(
+        &self,
+        session_id: &str,
+        args: &serde_json::Value,
+    ) -> crate::tools::ToolResult {
+        let Some(name) = args
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        else {
+            return crate::tools::ToolResult::error("missing required argument: name");
+        };
+        let discard_ignored = args
+            .get("discard_ignored")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        match self
+            .detach_session_repository_locked(session_id, name, discard_ignored)
+            .await
+        {
+            Ok(()) => crate::tools::ToolResult::ok(serde_json::json!({
+                "repository": name,
+                "detached": true,
+                "note": "its branch and tracked work are kept; attach_repository brings them back",
+            })),
+            Err(error) => crate::tools::ToolResult::error(error.to_string()),
+        }
+    }
+
+    /// Serve `list_repositories`, `search_workspace` and `attach_repository`.
+    /// Errors become tool results, never turn failures.
     pub(super) async fn handle_repository_tool(
         &self,
         session: &Session,
@@ -741,16 +922,6 @@ impl Engine {
         let Some(repository) = text("name") else {
             bail!("missing required argument: name");
         };
-        if name == "detach_repository" {
-            self.detach_session_repository_in_turn(&session.id, repository)
-                .await
-                .map_err(|error| anyhow!(error.to_string()))?;
-            return Ok(serde_json::json!({
-                "repository": repository,
-                "detached": true,
-                "note": "its branch and work are kept; attach_repository brings them back",
-            }));
-        }
         let attached = self
             .attach_session_repository_at(
                 &session.id,
@@ -920,7 +1091,10 @@ pub fn detach_repository_spec() -> ToolSpec {
         description: "Detach a repository from this chat when it is no longer needed. Removes \
                       this chat's worktree of it; its branch and a snapshot of its work, \
                       including uncommitted changes, stay in the repository and return when it \
-                      is attached again."
+                      is attached again. Files git ignores (build output, local settings) are \
+                      in no snapshot: the call is refused and lists them while any exist, \
+                      unless `discard_ignored` is true. It is also refused while background \
+                      jobs are running."
             .into(),
         parameters: serde_json::json!({
             "type": "object",
@@ -928,6 +1102,11 @@ pub fn detach_repository_spec() -> ToolSpec {
                 "name": {
                     "type": "string",
                     "description": "Name of an attached repository."
+                },
+                "discard_ignored": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Delete the repository worktree's git-ignored files with it."
                 }
             },
             "required": ["name"]

@@ -1201,6 +1201,11 @@ pub trait ToolExecutor: Send + Sync {
     async fn evict_worktree(&self, _worktree: &Path) -> Result<(), String> {
         Ok(())
     }
+    /// Ids of the background shell jobs started from `worktree` that are
+    /// still running.
+    fn running_background_jobs(&self, _worktree: &Path) -> Vec<String> {
+        Vec::new()
+    }
     /// Persist one user-managed MCP config mutation and then quarantine every
     /// cached or in-flight instance of the affected server. Both effects
     /// remain behind the executor boundary; custom executors fail closed
@@ -3240,16 +3245,15 @@ impl ToolExecutor for LocalToolExecutor {
                 let detached_session_id = session_id.clone();
                 return tokio::task::spawn_blocking(move || {
                     if let Some(repository) = detached_repository {
-                        if let Err(error) = crate::git::delete_session_checkpoint_refs(
+                        // Fail the job so it is retried: refs left behind
+                        // would pin the session's snapshots for good.
+                        crate::git::delete_session_checkpoint_refs(
                             &repository,
                             &detached_session_id,
-                        ) {
-                            tracing::warn!(
-                                session_id = detached_session_id,
-                                %error,
-                                "could not remove checkpoint refs of a detached repository"
-                            );
-                        }
+                        )
+                        .map_err(|error| {
+                            format!("removing checkpoint refs of a detached repository: {error:#}")
+                        })?;
                         let _ = crate::git::prune_worktrees(&repository);
                     }
                     let cleanup = cleanup_attachments_secure_controlled(
@@ -3967,37 +3971,70 @@ impl ToolExecutor for LocalToolExecutor {
                 anyhow::bail!("generated worktree path already exists: {}", worktree.display());
             }
             if let Some((rename_from, restore_commit)) = reuse_branch {
+                let mut renamed_from = None;
                 if !crate::git::local_branch_exists(&repository, &branch)?
                     && let Some(previous) = rename_from.filter(|previous| *previous != branch)
                     && crate::git::local_branch_exists(&repository, &previous)?
                 {
                     crate::git::rename_branch(&repository, &previous, &branch)?;
+                    renamed_from = Some(previous);
                 }
                 if crate::git::local_branch_exists(&repository, &branch)? {
-                    if crate::git::checkpoint_ref_exists(&repository, &session_id, &checkpoint_id)? {
-                        anyhow::bail!(
-                            "generated session checkpoint ref already exists: {session_id}/{checkpoint_id}"
-                        );
-                    }
-                    crate::git::add_worktree_for_existing_branch(&repository, &worktree, &branch)?;
-                    let prepared = (|| -> anyhow::Result<String> {
-                        if let Some(commit) = &restore_commit {
-                            crate::git::restore(&worktree, commit)?;
+                    // The detached mount still records the old branch name,
+                    // so an attempt that fails puts the name back; the next
+                    // one then finds the branch again.
+                    let undo_rename = {
+                        let (repository, branch) = (repository.clone(), branch.clone());
+                        move || {
+                            if let Some(previous) = &renamed_from
+                                && let Err(error) =
+                                    crate::git::rename_branch(&repository, &branch, previous)
+                            {
+                                tracing::warn!(
+                                    %error,
+                                    "could not restore the branch name of a failed re-attach"
+                                );
+                            }
                         }
-                        crate::git::checkpoint(
-                            &worktree,
+                    };
+                    let prepared = (|| -> anyhow::Result<String> {
+                        if crate::git::checkpoint_ref_exists(
+                            &repository,
                             &session_id,
                             &checkpoint_id,
-                            "trouve: repository re-attached",
-                        )
+                        )? {
+                            anyhow::bail!(
+                                "generated session checkpoint ref already exists: {session_id}/{checkpoint_id}"
+                            );
+                        }
+                        crate::git::add_worktree_for_existing_branch(
+                            &repository,
+                            &worktree,
+                            &branch,
+                        )?;
+                        let restored = (|| -> anyhow::Result<String> {
+                            if let Some(commit) = &restore_commit {
+                                crate::git::restore(&worktree, commit)?;
+                            }
+                            crate::git::checkpoint(
+                                &worktree,
+                                &session_id,
+                                &checkpoint_id,
+                                "trouve: repository re-attached",
+                            )
+                        })();
+                        if restored.is_err() {
+                            // The branch predates this attempt; only the
+                            // worktree it just added is removed.
+                            let _ = crate::git::remove_worktree(&repository, &worktree);
+                        }
+                        restored.context("restoring re-attached repository")
                     })();
                     let checkpoint_commit = match prepared {
                         Ok(commit) => commit,
                         Err(error) => {
-                            // The branch predates this attempt; only the
-                            // worktree it just added is removed.
-                            let _ = crate::git::remove_worktree(&repository, &worktree);
-                            return Err(error).context("restoring re-attached repository");
+                            undo_rename();
+                            return Err(error);
                         }
                     };
                     let rollback_repository = repository.clone();
@@ -4017,6 +4054,7 @@ impl ToolExecutor for LocalToolExecutor {
                             );
                             let removed =
                                 crate::git::remove_worktree(&rollback_repository, &rollback_worktree);
+                            undo_rename();
                             anchor.and(removed).map_err(|error| format!("{error:#}"))
                         },
                         || Ok(()),
@@ -4201,6 +4239,10 @@ impl ToolExecutor for LocalToolExecutor {
         tokio::task::spawn_blocking(move || request.creation.rollback())
             .await
             .map_err(|error| format!("session worktree rollback worker failed: {error}"))?
+    }
+
+    fn running_background_jobs(&self, worktree: &Path) -> Vec<String> {
+        self.jobs.running_jobs(worktree)
     }
 
     async fn evict_worktree(&self, worktree: &Path) -> Result<(), String> {

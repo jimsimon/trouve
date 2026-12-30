@@ -86,6 +86,14 @@ CREATE TABLE IF NOT EXISTS session_repositories (
   -- survive in the repository so re-attaching restores the work, and
   -- session deletion still cleans its checkpoint refs.
   detached INTEGER NOT NULL DEFAULT 0,
+  -- The commit the worktree had when it was attached, and the snapshot taken
+  -- when it was detached, each with the checkpoint id its git anchor is
+  -- filed under. They are kept here because undo history is truncated when
+  -- work continues after an undo, and both must outlive that.
+  baseline_checkpoint_id TEXT NOT NULL DEFAULT '',
+  baseline_commit TEXT NOT NULL DEFAULT '',
+  detach_checkpoint_id TEXT NOT NULL DEFAULT '',
+  detach_commit TEXT NOT NULL DEFAULT '',
   PRIMARY KEY (session_id, mount_path)
 );
 -- Per-repository settings of the workspace directory (ADR 0059). Keyed by
@@ -846,6 +854,10 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE workspaces ADD COLUMN review_registration_generation INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE workspaces ADD COLUMN kind TEXT NOT NULL DEFAULT 'repository'",
     "ALTER TABLE session_repositories ADD COLUMN detached INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE session_repositories ADD COLUMN baseline_checkpoint_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE session_repositories ADD COLUMN baseline_commit TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE session_repositories ADD COLUMN detach_checkpoint_id TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE session_repositories ADD COLUMN detach_commit TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE queued_prompts ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'",
     "ALTER TABLE queued_prompts ADD COLUMN claimed INTEGER NOT NULL DEFAULT 0",
@@ -5751,6 +5763,16 @@ fn insert_root_checkpoint_commit(conn: &Connection, checkpoint: &CheckpointRow) 
     Ok(())
 }
 
+/// The commit a checkpoint records for one mount, or `""`.
+fn checkpoint_mount_commit<'a>(checkpoint: &'a CheckpointRow, mount_path: &str) -> &'a str {
+    checkpoint
+        .commits
+        .iter()
+        .find(|(path, _)| path == mount_path)
+        .map(|(_, commit)| commit.as_str())
+        .unwrap_or_default()
+}
+
 fn insert_session_mount_row(
     conn: &Connection,
     mount: &SessionMount,
@@ -6325,6 +6347,19 @@ fn apply_store_mutation(
         StoreMutation::AttachRepository { mount, checkpoint } => {
             insert_session_mount_row(conn, mount, timestamp)?;
             append_checkpoint_row(conn, checkpoint, timestamp)?;
+            // The attach baseline, and the end of any earlier detachment.
+            conn.execute(
+                "UPDATE session_repositories
+                 SET baseline_checkpoint_id = ?3, baseline_commit = ?4,
+                     detach_checkpoint_id = '', detach_commit = ''
+                 WHERE session_id = ?1 AND mount_path = ?2",
+                params![
+                    mount.session_id,
+                    mount.mount_path,
+                    checkpoint.id,
+                    checkpoint_mount_commit(checkpoint, &mount.mount_path)
+                ],
+            )?;
         }
         StoreMutation::DetachRepository {
             session_id,
@@ -6333,9 +6368,15 @@ fn apply_store_mutation(
         } => {
             append_checkpoint_row(conn, checkpoint, timestamp)?;
             let detached = conn.execute(
-                "UPDATE session_repositories SET detached = 1
+                "UPDATE session_repositories
+                 SET detached = 1, detach_checkpoint_id = ?3, detach_commit = ?4
                  WHERE session_id = ?1 AND mount_path = ?2 AND detached = 0",
-                params![session_id, mount_path],
+                params![
+                    session_id,
+                    mount_path,
+                    checkpoint.id,
+                    checkpoint_mount_commit(checkpoint, mount_path)
+                ],
             )?;
             anyhow::ensure!(
                 detached == 1,
@@ -18345,14 +18386,26 @@ impl Store {
         )?)
     }
 
-    /// The newest checkpoint commit recorded for a mount: the state its
-    /// worktree had when it was last snapshotted, including at detach.
-    pub fn latest_mount_commit(
+    /// The snapshot a detached repository comes back with: the one taken
+    /// when it was detached. Rows written before that was recorded on the
+    /// mount fall back to its newest surviving checkpoint commit.
+    pub fn detached_mount_snapshot(
         &self,
         session_id: &str,
         mount_path: &str,
     ) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
+        let recorded: Option<String> = conn
+            .query_row(
+                "SELECT detach_commit FROM session_repositories
+                 WHERE session_id = ?1 AND mount_path = ?2 AND detach_commit != ''",
+                params![session_id, mount_path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if recorded.is_some() {
+            return Ok(recorded);
+        }
         conn.query_row(
             "SELECT checkpoint_commits.commit_hash
              FROM checkpoint_commits
@@ -18408,15 +18461,27 @@ impl Store {
             .map_err(Into::into)
     }
 
-    /// Commit a mount had when it was attached: its entry in the earliest
-    /// checkpoint that captured it. Restoring to a checkpoint older than the
-    /// attachment resets the mount to this baseline.
+    /// Commit a mount had when it was attached. Restoring to a checkpoint
+    /// older than the attachment resets the mount to this baseline. Rows
+    /// written before the baseline was recorded on the mount fall back to
+    /// its entry in the earliest surviving checkpoint.
     pub fn mount_baseline_commit(
         &self,
         session_id: &str,
         mount_path: &str,
     ) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
+        let recorded: Option<String> = conn
+            .query_row(
+                "SELECT baseline_commit FROM session_repositories
+                 WHERE session_id = ?1 AND mount_path = ?2 AND baseline_commit != ''",
+                params![session_id, mount_path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if recorded.is_some() {
+            return Ok(recorded);
+        }
         conn.query_row(
             "SELECT checkpoint_commits.commit_hash
              FROM checkpoint_commits
@@ -18457,10 +18522,22 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// Checkpoint ids whose git anchors a session still needs: every
+    /// checkpoint in its history, plus the ones holding a mount's attach
+    /// baseline or detach snapshot after history dropped them.
     pub fn checkpoint_ids(&self, session_id: &str) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
-        let mut statement =
-            conn.prepare("SELECT id FROM checkpoints WHERE session_id = ?1 ORDER BY seq")?;
+        let mut statement = conn.prepare(
+            "SELECT id FROM (
+               SELECT id, seq FROM checkpoints WHERE session_id = ?1
+               UNION
+               SELECT baseline_checkpoint_id, -1 FROM session_repositories
+                 WHERE session_id = ?1 AND baseline_checkpoint_id != ''
+               UNION
+               SELECT detach_checkpoint_id, -1 FROM session_repositories
+                 WHERE session_id = ?1 AND detach_checkpoint_id != ''
+             ) GROUP BY id ORDER BY MAX(seq)",
+        )?;
         let rows = statement.query_map(params![session_id], |row| row.get(0))?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(Into::into)

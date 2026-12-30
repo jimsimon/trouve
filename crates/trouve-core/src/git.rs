@@ -2497,6 +2497,39 @@ pub fn checkpoint(
     Ok(commit)
 }
 
+/// Whether a checkpoint snapshot still describes a worktree that has no
+/// uncommitted changes: its tree is the tree of the worktree's HEAD. False
+/// once HEAD has moved to different content, for example after a commit.
+pub fn snapshot_matches_head(worktree: &Path, snapshot: &str) -> bool {
+    let tree = |revision: &str| git(worktree, &["rev-parse", "--verify", revision]).ok();
+    match (tree(&format!("{snapshot}^{{tree}}")), tree("HEAD^{tree}")) {
+        (Some(snapshot), Some(head)) => snapshot.trim() == head.trim(),
+        _ => false,
+    }
+}
+
+/// Untracked paths git ignores in a worktree, with a wholly ignored directory
+/// reported once (`target/`). A checkpoint does not capture them, so they
+/// are lost when the worktree is removed.
+pub fn ignored_paths(worktree: &Path) -> Result<Vec<String>> {
+    Ok(git(
+        worktree,
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "--no-empty-directory",
+            "-z",
+        ],
+    )?
+    .split('\0')
+    .filter(|path| !path.is_empty() && !path.starts_with(".trouve/attachments"))
+    .map(str::to_owned)
+    .collect())
+}
+
 /// Whether the worktree has any changes (staged, unstaged, or untracked)
 /// relative to HEAD.
 pub fn has_changes(worktree: &Path) -> Result<bool> {
