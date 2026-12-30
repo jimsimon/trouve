@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  foldedRepositoryName,
   newChatWorkspaceId,
   workspaceDirectoryLayout,
 } from "./workspace-directory-model.js";
@@ -37,11 +36,5 @@ describe("workspace directory layout", () => {
     // New chats always start in the workspace directory.
     expect(newChatWorkspaceId(layout, "elsewhere")).toBe("dir");
     expect(newChatWorkspaceId(layout, undefined)).toBe("dir");
-  });
-
-  it("names a folded repository by its folder", () => {
-    expect(foldedRepositoryName(workspace("ws_1", "/home/me/git/simonfamily.io/")))
-      .toBe("simonfamily.io");
-    expect(foldedRepositoryName(workspace("ws_2", "C:\\git\\trouve"))).toBe("trouve");
   });
 });

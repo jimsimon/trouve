@@ -2765,6 +2765,7 @@ impl Engine {
             HashMap::<String, tokio_util::sync::CancellationToken>::new();
         let mut backend_mutation_permits = HashMap::<String, SessionMutationPermit>::new();
         let mut suppressed_bridge_calls = HashSet::new();
+        let mut mirrored_bridge_calls = HashMap::<String, (String, serde_json::Value)>::new();
         let mut persisted = Vec::new();
         let mut persist_deadline = None;
         let mut pending_steer = None;
@@ -3065,10 +3066,24 @@ impl Engine {
                         )));
                         break;
                     }
-                    // First-party MCP calls reserve inside handle_tool_call;
-                    // Claude mirrors them here under mcp__trouve__*. Native
-                    // reads on a backend without a true tool-free mode are
-                    // confined but intentionally outside the zero-call cap.
+                    if trouve_direct_bridge_call(&tool) {
+                        // The bridge call that follows writes the card, so
+                        // the text before it has to be durable first.
+                        side_effect_started = true;
+                        if !segment.is_empty() {
+                            persisted.push(Event::AssistantMessage {
+                                turn,
+                                content: std::mem::take(&mut segment),
+                            });
+                        }
+                        flush_backend_event_batch(&self.store, &scope, &mut persisted).await?;
+                        mirrored_bridge_calls
+                            .entry(call_id)
+                            .or_insert((tool, args));
+                        continue;
+                    }
+                    // Native reads on a backend without a true tool-free mode
+                    // are confined but intentionally outside the zero-call cap.
                     open_tools.insert(call_id.clone());
                     let first_start = seen_tool_cards.insert(call_id.clone());
                     if vendor_tool_uses_automated_review_budget(
@@ -3123,7 +3138,9 @@ impl Engine {
                     persisted.push(Event::ToolStarted { call_id });
                 }
                 BackendEvent::ToolOutput { call_id, chunk } => {
-                    if suppressed_bridge_calls.contains(&call_id) {
+                    if suppressed_bridge_calls.contains(&call_id)
+                        || mirrored_bridge_calls.contains_key(&call_id)
+                    {
                         continue;
                     }
                     if github_repository.is_some()
@@ -3364,6 +3381,12 @@ impl Engine {
                         // The bridged execution path owns persistence and PR
                         // evidence for this duplicate vendor lifecycle card.
                         backend_mutation_permits.remove(&call_id);
+                        continue;
+                    }
+                    if let Some((tool, args)) = mirrored_bridge_calls.remove(&call_id) {
+                        persisted.extend(unserved_bridge_call_events(
+                            turn, call_id, tool, args, ok, result,
+                        ));
                         continue;
                     }
                     open_tools.remove(&call_id);

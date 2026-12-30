@@ -14,7 +14,6 @@ const session = (id: string, workspaceId: string): SessionListItem => ({
   workspaceId,
   title: id,
   branch: "main",
-  repositories: [],
   archived: false,
   active: false,
   attention: "none",
@@ -45,14 +44,14 @@ describe("session list component contract", () => {
         session("se_other", "ws_elsewhere"),
       ],
       "ws_directory",
-      new Map([["ws_trouve", "trouve"]]),
+      new Set(["ws_trouve"]),
     );
-    // A folded workspace's chat is labelled with its repository; a chat in
-    // the directory keeps the repositories it has attached.
-    expect(enriched.map(({ id, repositories }) => [id, repositories])).toEqual([
-      ["se_directory", []],
-      ["se_folded", ["trouve"]],
-    ]);
+    expect(enriched.map(({ id }) => id)).toEqual(["se_directory", "se_folded"]);
+  });
+
+  it("leaves a chat's repositories to the Details pane", () => {
+    expect(component).not.toContain("session-repositor");
+    expect(styles).not.toContain(".session-repositor");
   });
 
   it("filters by workspace before deriving metadata and pull-request state", () => {

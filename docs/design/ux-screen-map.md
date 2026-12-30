@@ -32,7 +32,7 @@ Four levels, consistent on every platform (mirrors the session model):
 | Level | What it is | Key UI signal |
 | --- | --- | --- |
 | Workspace | the workspace directory of a server: the folder whose immediate child repositories chats work across (ADR 0059). Single-repository workspaces registered earlier remain | workspace group in the navigation |
-| Session | unit of work; own branch, with one worktree per attached repository | status: running / **needs attention** / idle / done; repository chips |
+| Session | unit of work; own branch, with one worktree per attached repository | status: running / **needs attention** / idle / done |
 | Thread | parallel conversation in a session | tab strip; own mode + model + options |
 | Session detail | the main screen | chat stream + inspection tabs |
 
@@ -43,15 +43,16 @@ signal and the sort key of every session list.
 
 - **S1 Session inbox** — session list across workspaces, status badges,
   branch names. Once a workspace directory is registered the list is titled
-  Chats and has one group: chats show chips for the repositories they have
-  attached, chats of single-repository workspaces inside the directory are
-  listed with it under their repository's chip, and repositories registered
-  elsewhere appear under Other repositories with their existing chats and no
-  new-chat action. Desktop: column 1. Mobile: home screen.
+  Chats and has one group: chats of single-repository workspaces inside the
+  directory are listed with it, and repositories registered elsewhere appear
+  under Other repositories with their existing chats and no new-chat action.
+  A chat's repositories are listed in the Details tab, not in this list.
+  Desktop: column 1. Mobile: home screen.
 - **S2 Session detail** — active thread chat + thread tabs. Desktop:
   column 2. Mobile: full-screen view.
 - **S3 Inspection panel** — tabs: Details, Diff, Files, Repos, Pull Requests,
-  Terminal. Diff and Files paths start with the repository name in
+  Terminal. Details lists the chat's repositories with its branch, changes,
+  and pull requests. Diff and Files paths start with the repository name in
   a chat that works across several, so the tree groups them by repository.
   The Repos tab lists the workspace directory's repositories with
   attach and detach, per-repository inclusion in workspace search, a code

@@ -38,14 +38,13 @@ type OrganizedSessionListItem = SessionListItem & WorkspaceSessionListFields & {
   readonly pullRequestBadge: SessionPullRequestBadge | undefined;
 };
 
-/** `memberWorkspaces` maps single-repository workspaces folded into this
- * list's workspace directory to their repository name (ADR 0059). Their
- * chats are listed here too, labelled with that repository. */
+/** `memberWorkspaces` holds the single-repository workspaces folded into this
+ * list's workspace directory (ADR 0059). Their chats are listed here too. */
 export const enrichWorkspaceSessions = (
   store: Pick<AppStore, "sessionMetadata" | "sessionPullRequests">,
   sessions: readonly SessionListItem[],
   workspaceId: string,
-  memberWorkspaces: ReadonlyMap<string, string> = new Map(),
+  memberWorkspaces: ReadonlySet<string> = new Set(),
 ): readonly OrganizedSessionListItem[] => sessions
   .filter((session) =>
     workspaceId === ""
@@ -54,12 +53,8 @@ export const enrichWorkspaceSessions = (
   )
   .map((session) => {
     const pullRequests = store.sessionPullRequests(session.id);
-    const memberRepository = memberWorkspaces.get(session.workspaceId);
     return {
       ...session,
-      ...(memberRepository === undefined || session.repositories.length > 0
-        ? {}
-        : { repositories: [memberRepository] }),
       createdAt: store.sessionMetadata(session.id)?.created_at ?? session.updatedAt,
       pullRequestKind: pullRequestKind(pullRequests),
       pullRequestBadge: visibleSessionPullRequestBadge(pullRequests),
@@ -83,7 +78,7 @@ export class TrouveSessionList extends withSignalTracking(LitElement) {
 
   workspaceId = "";
   /** Folded single-repository workspaces whose chats this list also shows. */
-  memberWorkspaces: ReadonlyMap<string, string> = new Map();
+  memberWorkspaces: ReadonlySet<string> = new Set();
   showArchived = false;
   grouping: WorkspaceSessionGrouping = "repository";
   ordering: WorkspaceSessionOrdering = "updated";
@@ -361,12 +356,6 @@ export class TrouveSessionList extends withSignalTracking(LitElement) {
                     ${this.showBranches
                       ? html`<small class="session-branch" title=${session.branch}>${session.branch}</small>`
                       : nothing}
-                    ${session.repositories.length === 0
-                      ? nothing
-                      : html`<small
-                          class="session-repositories"
-                          title=${`Repositories: ${session.repositories.join(", ")}`}
-                        >${session.repositories.map((name) => html`<span class="session-repository">${name}</span>`)}</small>`}
                     <span class="session-status-text visually-hidden">Status: ${sessionStatusText(session)}</span>
                   </span>
                   ${!this.showStatus || pullRequestBadge === undefined

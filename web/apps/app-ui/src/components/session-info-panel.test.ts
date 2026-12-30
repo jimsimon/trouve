@@ -6,6 +6,7 @@ import {
   completedThreadDurationMs,
   mcpServersNeedHealthReconciliation,
   sessionMcpAvailability,
+  sessionRepositoryOverview,
 } from "./session-info-panel.js";
 
 const source = readFileSync(new URL("./session-info-panel.ts", import.meta.url), "utf8");
@@ -111,6 +112,34 @@ describe("session information overview", () => {
     expect(source).toContain(
       '<section class="session-info-session-group" aria-labelledby="session-info-pr-title">',
     );
+  });
+
+  it("lists the repositories a chat works in", () => {
+    const mount = (name: string, branch: string, repositoryPath: string) => ({
+      name,
+      branch,
+      base_ref: "main",
+      repository_path: repositoryPath,
+      worktree_path: `/sessions/se_1/${name}`,
+    });
+    // Attached repositories share the chat's branch, so only a differing
+    // branch is spelled out.
+    expect(sessionRepositoryOverview([
+      mount("trouve", "trouve/abc", "/home/me/git/trouve"),
+      mount("simonfamily.io", "trouve/renamed", "/home/me/git/simonfamily.io"),
+    ], "trouve/abc")).toEqual([
+      { name: "trouve", detail: "Based on main" },
+      { name: "simonfamily.io", detail: "trouve/renamed · Based on main" },
+    ]);
+    // A single-repository chat has one unnamed mount: name it by its folder.
+    expect(sessionRepositoryOverview(
+      [mount("", "trouve/abc", "/home/me/git/trouve/")],
+      "trouve/abc",
+    )).toEqual([{ name: "trouve", detail: "Based on main" }]);
+    expect(source).toMatch(
+      /#renderRepositories\(repositories, workspaceIsDirectory\)[\s\S]*#renderChanges\(\)/u,
+    );
+    expect(source).toContain('this.#openInspection("repos")');
   });
 
   it("uses consistent TODO terminology in the thread overview", () => {

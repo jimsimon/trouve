@@ -41,7 +41,6 @@ export interface SessionListItem {
   readonly branch: string;
   /** Repositories attached to a chat that works across several (ADR 0059).
    * Empty for a single-repository session. */
-  readonly repositories: readonly string[];
   readonly archived: boolean;
   readonly active: boolean;
   readonly attention: ProtocolSessionSummary["attention"];
@@ -151,9 +150,6 @@ const toListItem = (
     workspaceId: summary.workspace_id,
     title: metadata?.title ?? "Untitled session",
     branch: metadata?.branch ?? summary.session_id,
-    repositories: (metadata?.repositories ?? [])
-      .map((repository) => repository.name)
-      .filter((name) => name !== ""),
     archived: summary.archived,
     active: summary.active,
     attention: summary.attention,

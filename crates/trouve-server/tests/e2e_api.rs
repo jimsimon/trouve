@@ -5774,6 +5774,225 @@ async fn session_naming_settings_persist_and_publish() {
     assert_eq!(conflict.status(), reqwest::StatusCode::CONFLICT);
 }
 
+/// Vendor backend that, like Claude, reports each first-party bridge call in
+/// its own stream as well: one call the bridge serves, then one refused
+/// before it reaches the bridge.
+struct MirroringBackend;
+
+#[async_trait::async_trait]
+impl trouve_agents::AgentBackend for MirroringBackend {
+    fn id(&self) -> &str {
+        "mirror-agent"
+    }
+
+    fn shared_model_identity(&self, model: &str) -> Option<String> {
+        (model == "m").then(|| model.to_string())
+    }
+
+    fn models(&self) -> Vec<trouve_protocol::ModelInfo> {
+        vec![trouve_protocol::ModelInfo {
+            id: "mirror-agent/m".into(),
+            display_name: "Mirror".into(),
+            context_window: 100_000,
+            supports_tools: true,
+            supports_images: false,
+            input_price_per_mtok: None,
+            output_price_per_mtok: None,
+            options_schema: serde_json::json!({"type": "object", "properties": {}}),
+        }]
+    }
+
+    fn status(&self) -> trouve_agents::BackendStatus {
+        trouve_agents::BackendStatus {
+            installed: true,
+            has_credentials: true,
+        }
+    }
+
+    async fn start_login(
+        &self,
+    ) -> Result<trouve_agents::BackendLogin, trouve_agents::BackendError> {
+        Err(trouve_agents::BackendError::Auth("not needed".into()))
+    }
+
+    async fn run_turn(
+        &self,
+        turn: trouve_agents::BackendTurn,
+    ) -> Result<trouve_agents::BackendEventStream, trouve_agents::BackendError> {
+        let bridge_url = turn
+            .mcp_bridge
+            .as_ref()
+            .map(|bridge| bridge.url.clone())
+            .expect("the turn receives a tool bridge");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(async move {
+            use trouve_agents::BackendEvent as E;
+            let _ = tx.send(Ok(E::TextDelta("Listing. ".into()))).await;
+            let _ = tx
+                .send(Ok(E::ToolStarted {
+                    call_id: "toolu_served".into(),
+                    tool: "mcp__trouve__list_dir".into(),
+                    args: serde_json::json!({"path": "."}),
+                }))
+                .await;
+            let served: serde_json::Value = reqwest::Client::new()
+                .post(&bridge_url)
+                .json(&serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "list_dir", "arguments": {"path": "."}}
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(served["result"]["isError"], false, "{served}");
+            let _ = tx
+                .send(Ok(E::ToolCompleted {
+                    call_id: "toolu_served".into(),
+                    ok: true,
+                    result: served["result"]["content"].clone(),
+                }))
+                .await;
+            let _ = tx
+                .send(Ok(E::ToolStarted {
+                    call_id: "toolu_refused".into(),
+                    tool: "mcp__trouve__list_dir".into(),
+                    args: serde_json::json!({"path": "elsewhere"}),
+                }))
+                .await;
+            let _ = tx
+                .send(Ok(E::ToolCompleted {
+                    call_id: "toolu_refused".into(),
+                    ok: false,
+                    result: serde_json::json!("the bridge is unavailable"),
+                }))
+                .await;
+            let _ = tx.send(Ok(E::TextDelta("Done.".into()))).await;
+            let _ = tx
+                .send(Ok(E::Completed {
+                    usage: Usage::default(),
+                }))
+                .await;
+        });
+        let stream = futures::stream::poll_fn(move |cx| rx.poll_recv(cx));
+        Ok(Box::pin(stream))
+    }
+}
+
+/// A bridged call has one card: the one its execution wrote. The vendor's own
+/// report of the same call adds a card only when the bridge never ran it.
+#[tokio::test]
+async fn vendor_reports_of_bridged_calls_do_not_duplicate_tool_cards() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    init_repo(&repo);
+    let store = Store::open(&tmp.path().join("db/trouve.db")).unwrap();
+    let mut config = Config::default();
+    config.providers.insert(
+        "mirror-agent".into(),
+        trouve_core::config::ProviderConfig {
+            kind: "claude-cli".into(),
+            command: Some("/definitely/not/a/mirror-agent-test-binary".into()),
+            ..Default::default()
+        },
+    );
+    let engine = Arc::new(
+        Engine::new(store, tmp.path().join("data"), &config)
+            .with_config_dir(None)
+            .with_backend("mirror-agent", Arc::new(MirroringBackend))
+            .with_default_model("mirror-agent/m"),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    engine.set_base_url(&format!("http://{addr}"));
+    let router = trouve_server::build_router(engine);
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let base = format!("http://{addr}/v1");
+    let client = reqwest::Client::new();
+
+    let workspace: serde_json::Value = client
+        .post(format!("{base}/workspaces"))
+        .json(&serde_json::json!({"path": repo.to_str().unwrap()}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session: serde_json::Value = client
+        .post(format!("{base}/sessions"))
+        .json(&serde_json::json!({"workspace_id": workspace["id"]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    // A pinned backend and an automatic route run separate turn loops.
+    for model in ["mirror-agent/m", "auto/m"] {
+        let thread: serde_json::Value = client
+            .post(format!("{base}/threads"))
+            .json(&serde_json::json!({"session_id": session["id"], "model": model}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let thread_id = thread["id"].as_str().unwrap();
+        client
+            .post(format!("{base}/threads/{thread_id}/messages"))
+            .json(&serde_json::json!({"content": "list the files"}))
+            .send()
+            .await
+            .unwrap();
+
+        let events = wait_for_event(
+            &client,
+            &format!("{base}/threads/{thread_id}/events"),
+            |event| event["type"] == "turn.completed",
+        )
+        .await;
+        let requested: Vec<(&str, &str)> = events
+            .iter()
+            .filter(|event| event["type"] == "tool.requested")
+            .map(|event| {
+                (
+                    event["tool"].as_str().unwrap(),
+                    event["args"]["path"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            requested,
+            [("list_dir", "."), ("mcp__trouve__list_dir", "elsewhere")]
+        );
+        // The refused call keeps the vendor's error as its only record.
+        assert!(events.iter().any(|event| {
+            event["type"] == "tool.completed"
+                && event["call_id"] == "toolu_refused"
+                && event["status"] == "error"
+        }));
+        assert!(
+            !events
+                .iter()
+                .any(|event| event["call_id"] == "toolu_served")
+        );
+        // The text before the bridged call is durable ahead of its card.
+        let position = |predicate: &dyn Fn(&serde_json::Value) -> bool| {
+            events.iter().position(predicate).unwrap()
+        };
+        assert!(
+            position(
+                &|event| event["type"] == "assistant.message" && event["content"] == "Listing. "
+            ) < position(&|event| event["type"] == "tool.requested")
+        );
+    }
+}
+
 /// Vendor backend that, like Codex, only accepts images as local files.
 /// Records what the naming turn's attachment looked like on disk while the
 /// turn was running.

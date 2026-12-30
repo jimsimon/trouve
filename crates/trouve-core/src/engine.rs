@@ -1217,6 +1217,38 @@ fn trouve_direct_bridge_call(tool: &str) -> bool {
     crate::mcp::split_tool_name(tool).is_some_and(|(server, _)| server == "trouve")
 }
 
+/// Events for the vendor's own report of a first-party bridge call. A call
+/// the bridge served already has its card from `handle_tool_call`, so the
+/// report adds nothing. An error result means the call was refused before
+/// the bridge ran it, and the vendor's report is then its only record.
+fn unserved_bridge_call_events(
+    turn: u64,
+    call_id: String,
+    tool: String,
+    args: serde_json::Value,
+    ok: bool,
+    result: serde_json::Value,
+) -> Vec<Event> {
+    if ok {
+        return Vec::new();
+    }
+    vec![
+        Event::ToolRequested {
+            turn,
+            call_id: call_id.clone(),
+            tool,
+            args,
+            requires_approval: false,
+        },
+        Event::ToolCompleted {
+            call_id,
+            status: ToolStatus::Error,
+            result,
+            execution_duration_ms: None,
+        },
+    ]
+}
+
 struct BackendApprovalOutcome {
     owner_thread_id: Option<String>,
     call_id: String,
@@ -18868,6 +18900,7 @@ impl Engine {
         let mut persist_deadline = None;
         let mut seen_tool_cards = HashSet::new();
         let mut suppressed_bridge_calls = HashSet::new();
+        let mut mirrored_bridge_calls = HashMap::<String, (String, serde_json::Value)>::new();
         let mut pending_backend_approvals = futures::stream::FuturesUnordered::new();
         let mut backend_approval_cancels =
             HashMap::<String, tokio_util::sync::CancellationToken>::new();
@@ -19193,11 +19226,22 @@ impl Engine {
                         flush_backend_event_batch(&self.store, &scope, &mut persisted).await?;
                         bail!("backend requested tool {tool} during a tool-free turn");
                     }
+                    if trouve_direct_bridge_call(&tool) {
+                        // The bridge call that follows writes the card, so
+                        // the text before it has to be durable first.
+                        if !segment.is_empty() {
+                            persisted.push(Event::AssistantMessage {
+                                turn,
+                                content: std::mem::take(&mut segment),
+                            });
+                        }
+                        flush_backend_event_batch(&self.store, &scope, &mut persisted).await?;
+                        mirrored_bridge_calls.entry(call_id).or_insert((tool, args));
+                        continue;
+                    }
                     let first_start = seen_tool_cards.insert(call_id.clone());
-                    // First-party MCP calls reserve inside handle_tool_call;
-                    // Claude mirrors them here under mcp__trouve__*. Native
-                    // reads on a backend without a true tool-free mode are
-                    // confined but intentionally outside the zero-call cap.
+                    // Native reads on a backend without a true tool-free mode
+                    // are confined but intentionally outside the zero-call cap.
                     if vendor_tool_uses_automated_review_budget(tools_enabled, &tool, first_start) {
                         self.automated_review_tool_budgets.reserve(&thread.id)?;
                     }
@@ -19246,7 +19290,9 @@ impl Engine {
                     persisted.push(Event::ToolStarted { call_id });
                 }
                 BackendEvent::ToolOutput { call_id, chunk } => {
-                    if suppressed_bridge_calls.contains(&call_id) {
+                    if suppressed_bridge_calls.contains(&call_id)
+                        || mirrored_bridge_calls.contains_key(&call_id)
+                    {
                         continue;
                     }
                     if github_repository.is_some()
@@ -19470,6 +19516,12 @@ impl Engine {
                         // The bridged execution path owns persistence and PR
                         // evidence for this duplicate vendor lifecycle card.
                         backend_mutation_permits.remove(&call_id);
+                        continue;
+                    }
+                    if let Some((tool, args)) = mirrored_bridge_calls.remove(&call_id) {
+                        persisted.extend(unserved_bridge_call_events(
+                            turn, call_id, tool, args, ok, result,
+                        ));
                         continue;
                     }
                     let status = if ok {

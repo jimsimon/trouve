@@ -12,6 +12,7 @@ import {
   type ProtocolAgentPersona,
   type ProtocolMcpServerInfo,
   type ProtocolPrInfo,
+  type ProtocolSessionRepository,
   type ProtocolThread,
   type ProtocolThreadStatus,
   type ProtocolTodoItem,
@@ -107,6 +108,31 @@ export const mcpServersNeedHealthReconciliation = (
   && server.scope === "app-wide"
 );
 
+export interface SessionRepositoryOverview {
+  readonly name: string;
+  readonly detail: string;
+}
+
+/** Rows for the repositories a session works in. A single-repository session
+ * has one unnamed mount, named here by its checkout folder; a branch is
+ * spelled out only where it differs from the session's own. */
+export const sessionRepositoryOverview = (
+  repositories: readonly ProtocolSessionRepository[],
+  sessionBranch: string,
+): readonly SessionRepositoryOverview[] => repositories.map((repository) => {
+  const folder = repository.repository_path.replace(/[\\/]+$/u, "").split(/[\\/]/u).at(-1) ?? "";
+  const base = repository.base_ref === "" ? [] : [`Based on ${repository.base_ref}`];
+  return {
+    name: repository.name || folder || "Repository",
+    detail: [
+      ...(repository.branch === "" || repository.branch === sessionBranch
+        ? []
+        : [repository.branch]),
+      ...base,
+    ].join(" · "),
+  };
+});
+
 const sessionMcpToolCount = (server: ProtocolMcpServerInfo): number | undefined => {
   const match = /^(\d+) tools?$/u.exec(server.detail.trim());
   return match === null ? undefined : Number(match[1]);
@@ -165,8 +191,9 @@ export class TrouveSessionInfoPanel extends withSignalTracking(LitElement) {
     .session-info-thread-group-header small { color: var(--trouve-text-dim); font-size: 9px; }
     .session-info-thread-group-header button { min-height: 26px; border: 0; border-radius: var(--trouve-radius-sm); padding: 3px 6px; background: transparent; font-size: 10px; }
     .session-info-thread-group-header button:hover, .session-info-thread-group-header button:focus-visible { color: var(--trouve-text-hi); background: var(--trouve-hover-bg); }
-    .session-info-todo-list, .session-info-subagent-list { display: grid; gap: 1px; margin: 0; padding: 0; background: var(--trouve-rule); list-style: none; }
-    .session-info-todo-row { min-width: 0; display: grid; grid-template-columns: 14px minmax(0, 1fr); align-items: center; gap: 7px; padding: 7px 8px; background: var(--trouve-inset-bg); }
+    .session-info-todo-list, .session-info-subagent-list, .session-info-repository-list { display: grid; gap: 1px; margin: 0; padding: 0; background: var(--trouve-rule); list-style: none; }
+    .session-info-todo-row, .session-info-repository-row { min-width: 0; display: grid; grid-template-columns: 14px minmax(0, 1fr); align-items: center; gap: 7px; padding: 7px 8px; background: var(--trouve-inset-bg); }
+    .session-info-repository-row .trouve-icon { color: var(--trouve-text-dim); }
     .session-info-todo-row span { overflow: hidden; color: var(--trouve-text); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
     .session-info-todo-row.completed .trouve-icon { color: var(--trouve-ok); }
     .session-info-todo-row.in_progress .trouve-icon { color: var(--trouve-accent); }
@@ -428,6 +455,10 @@ export class TrouveSessionInfoPanel extends withSignalTracking(LitElement) {
         }, `Subagent: ${prompt || item.model}`));
       }
     }
+    const workspaceIsDirectory = store !== undefined && metadata !== undefined
+      && readSignal(store.workspaces)
+        .find((workspace) => workspace.id === metadata.workspace_id)?.kind === "directory";
+    const repositories = sessionRepositoryOverview(metadata?.repositories ?? [], branch);
     const refreshing = this.#diffRequestActive || this.#resourcesRequestActive;
     return html`
       <section
@@ -435,7 +466,13 @@ export class TrouveSessionInfoPanel extends withSignalTracking(LitElement) {
         aria-labelledby="session-info-title"
         aria-busy=${refreshing ? "true" : "false"}
       >
-        ${this.#renderSessionOverview(title, branch, pullRequests)}
+        ${this.#renderSessionOverview(
+          title,
+          branch,
+          repositories,
+          workspaceIsDirectory,
+          pullRequests,
+        )}
         ${this.#renderThreadOverview(
           threadTitle,
           todos,
@@ -449,6 +486,8 @@ export class TrouveSessionInfoPanel extends withSignalTracking(LitElement) {
   #renderSessionOverview(
     title: string,
     branch: string,
+    repositories: readonly SessionRepositoryOverview[],
+    workspaceIsDirectory: boolean,
     pullRequests: readonly ProtocolPrInfo[],
   ) {
     return html`
@@ -472,6 +511,7 @@ export class TrouveSessionInfoPanel extends withSignalTracking(LitElement) {
               </div>
             </dl>
           </section>
+          ${this.#renderRepositories(repositories, workspaceIsDirectory)}
           ${this.#renderChanges()}
           ${this.#renderPullRequests(pullRequests)}
         </div>
@@ -573,6 +613,46 @@ export class TrouveSessionInfoPanel extends withSignalTracking(LitElement) {
                 </ul>`}
           </section>
         </div>
+      </section>
+    `;
+  }
+
+  #renderRepositories(
+    repositories: readonly SessionRepositoryOverview[],
+    workspaceIsDirectory: boolean,
+  ) {
+    // A chat in a single repository that reports no mount has nothing to list.
+    if (repositories.length === 0 && !workspaceIsDirectory) return nothing;
+    return html`
+      <section class="session-info-session-group" aria-labelledby="session-info-repositories-title">
+        <header class="session-info-section-header">
+          <div>
+            <h3 id="session-info-repositories-title">Repositories</h3>
+            <p>${repositories.length === 0
+              ? "Attached as the work needs them."
+              : repositories.length === 1
+                ? "1 repository in this chat."
+                : `${repositories.length} repositories in this chat.`}</p>
+          </div>
+          ${workspaceIsDirectory
+            ? html`<button type="button" @click=${this.#openRepositories}>
+                Manage ${fontAwesomeIcon("arrow-right")}
+              </button>`
+            : nothing}
+        </header>
+        ${repositories.length === 0
+          ? html`<p class="session-info-empty">No repositories are attached to this chat yet.</p>`
+          : html`<ul class="session-info-repository-list">
+              ${repositories.map((repository) => html`
+                <li class="session-info-repository-row" title=${repository.name}>
+                  ${fontAwesomeIcon("code-branch")}
+                  <span class="session-info-subagent-copy">
+                    <strong>${repository.name}</strong>
+                    ${repository.detail === "" ? nothing : html`<small><span>${repository.detail}</span></small>`}
+                  </span>
+                </li>
+              `)}
+            </ul>`}
       </section>
     `;
   }
@@ -912,7 +992,11 @@ export class TrouveSessionInfoPanel extends withSignalTracking(LitElement) {
     this.#openInspection("pr");
   };
 
-  #openInspection(inspection: "diff" | "pr"): void {
+  readonly #openRepositories = (): void => {
+    this.#openInspection("repos");
+  };
+
+  #openInspection(inspection: "diff" | "pr" | "repos"): void {
     const services = this.#services.value;
     if (services === undefined) return;
     const route = readSignal(services.router.route);

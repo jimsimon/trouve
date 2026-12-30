@@ -203,7 +203,6 @@ import {
 } from "../components/workspace-session-list-model.js";
 import { organizeWorkspaceList } from "../components/workspace-list-model.js";
 import {
-  foldedRepositoryName,
   newChatWorkspaceId,
   workspaceDirectoryLayout,
 } from "../components/workspace-directory-model.js";
@@ -239,7 +238,7 @@ const INSPECTION_PANELS = [
   "terminal",
 ] as const satisfies readonly InspectionPanel[];
 
-const NO_MEMBER_WORKSPACES: ReadonlyMap<string, string> = new Map();
+const NO_MEMBER_WORKSPACES: ReadonlySet<string> = new Set();
 
 const GITHUB_REFRESH_INTERVAL_MS = 30_000;
 const SLEEP_ACTIVITY_RECONCILE_INTERVAL_MS = 15_000;
@@ -3181,9 +3180,7 @@ export class TrouveApp extends withSignalTracking(LitElement) {
     // apart as other repositories that start no new chats (ADR 0059).
     const directoryLayout = workspaceDirectoryLayout(orderedWorkspaces);
     const workspaceDirectory = directoryLayout.directory;
-    const foldedRepositories = new Map(
-      directoryLayout.folded.map((workspace) => [workspace.id, foldedRepositoryName(workspace)]),
-    );
+    const foldedWorkspaceIds = new Set(directoryLayout.folded.map((workspace) => workspace.id));
     const otherWorkspaceIds = new Set(
       workspaceDirectory === undefined ? [] : directoryLayout.others.map((workspace) => workspace.id),
     );
@@ -3574,7 +3571,7 @@ export class TrouveApp extends withSignalTracking(LitElement) {
                     id=${`workspace-sessions-${index}`}
                     workspace-id=${workspace.id}
                     .memberWorkspaces=${workspace.id === workspaceDirectory?.id
-                      ? foldedRepositories
+                      ? foldedWorkspaceIds
                       : NO_MEMBER_WORKSPACES}
                     .showArchived=${this.#showArchivedWorkspaceIds.has(workspace.id)}
                     .grouping=${workspaceListPreferences.grouping}

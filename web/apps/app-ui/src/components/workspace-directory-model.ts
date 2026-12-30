@@ -47,14 +47,6 @@ export const workspaceDirectoryLayout = <T extends DirectoryLayoutWorkspace>(
   return { directory, folded, others };
 };
 
-/** Folder name of a folded workspace: the repository's name in the
- * workspace directory, shown as a chip on its chats. */
-export const foldedRepositoryName = (workspace: DirectoryLayoutWorkspace): string => {
-  const trimmed = withoutTrailingSeparator(workspace.path);
-  const separator = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
-  return trimmed.slice(separator + 1) || workspace.name;
-};
-
 /** The workspace a new chat belongs to: the workspace directory whenever one
  * exists, whatever workspace the request came from. */
 export const newChatWorkspaceId = <T extends DirectoryLayoutWorkspace>(

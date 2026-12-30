@@ -32,8 +32,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   workspace search; and a repository can be detached from a chat without
   losing its branch or uncommitted work. Opening a folder that holds
   repositories registers it as the workspace directory. The app gains a
-  Repos tab for all of it, repository chips in the session list, and a repository
-  choice when creating a pull request from a chat with several attached.
+  Repos tab for all of it, a Repositories section in a chat's Details, and a
+  repository choice when creating a pull request from a chat with several
+  attached.
   Protocol compatibility advances to 9.13 (additive).
 
 - **One place for chats**: with a workspace directory registered, the
@@ -55,6 +56,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   repository" to the session root, which is not a repository, so they failed
   as soon as a second repository was attached. Each request now resolves the
   repository it names, or the directory the command runs in.
+- **Duplicated tool rows on Claude Code threads**: Claude reports each tool it
+  calls through Trouve's tool bridge in its own stream as well, and both
+  records became rows in the chat. The call now has the one row its execution
+  writes; Claude's report is kept only for a call the bridge never ran. Rows
+  already recorded twice in existing chats stay as they are.
 
 ## [4.13.0] - 2026-09-21
 

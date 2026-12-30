@@ -90,8 +90,9 @@ const entryLimit = mode === "desktop" ? 856_000 : 850_000;
 // directory and multi-repository chats (ADR 0059) add the repository,
 // workspace-search, remote-repository, and session-repository schemas with
 // their generated validators, the lazily loaded Repos inspection tab, the
-// workspace-directory navigation layout, and repository-aware pull-request
-// selection, bringing them to 3,363,162 B and 3,348,309 B. Preserve less
+// workspace-directory navigation layout, repository-aware pull-request
+// selection, and the Details pane's repository list, bringing them to
+// 3,364,390 B and 3,349,537 B. Preserve less
 // than 2 kB of headroom for each. Entry, worker, and largest-chunk budgets
 // below still prevent one bundle from hiding in the aggregate.
 const totalJavaScriptLimit = mode === "desktop" ? 3_365_000 : 3_350_000;
@@ -103,9 +104,9 @@ const diagramEngineLimit = 1_530_000;
 // organization styling bring the clean artifact to 190,958 B. The pinned
 // sidebar chrome, sticky workspace headers, and collapsible usage footer
 // bring it to 193,215 B. The continuation rules for turns mounted as several
-// virtual rows bring it to 194,961 B. Repository chips, the single-line
-// inspection tab strip that fits a sixth tab, and the workspace-directory
-// new-chat states bring it to 196,020 B. Preserve less than 2 kB of headroom.
+// virtual rows bring it to 194,961 B. The single-line inspection tab strip
+// that fits a sixth tab and the workspace-directory new-chat states bring it
+// to 195,671 B. Preserve less than 2 kB of headroom.
 const totalStyleLimit = 197_500;
 const limits = {
   entry: entryLimit,
