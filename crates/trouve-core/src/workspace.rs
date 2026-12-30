@@ -79,7 +79,10 @@ pub fn describe_repository(workspace_dir: &Path, name: &str) -> Option<Workspace
         current_branch: git::current_branch_name(&path),
         description: readme_description(&path),
         path: path.to_string_lossy().into_owned(),
-        origin_url,
+        // A remote URL can embed a token; it must not reach API clients.
+        origin_url: origin_url
+            .as_deref()
+            .map(crate::github::remote_url_without_credentials),
         remote,
         search_excluded: false,
         index: None,

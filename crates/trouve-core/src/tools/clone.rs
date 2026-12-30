@@ -53,10 +53,28 @@ pub(super) fn clone_into_workspace(
             .find(|(token_host, _)| token_host.eq_ignore_ascii_case(host))
             .map(|(token_host, token)| (token_host.as_str(), token.as_str()))
     });
-    crate::git::clone_repository(&source.url, &destination, authorization, cancel)
-        .map_err(|error| format!("{error:#}"))?;
-    Ok(name)
+    // Clone into a hidden sibling and move it into place: a name with a
+    // leading dot is never listed as a repository, so a clone that fails,
+    // is cancelled, or is killed half-way leaves nothing attachable behind
+    // and the name free for the next attempt.
+    let staging = workspace_dir.join(format!(
+        ".trouve-clone-{name}-{}-{}",
+        std::process::id(),
+        CLONE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let cloned = crate::git::clone_repository(&source.url, &staging, authorization, cancel)
+        .map_err(|error| format!("{error:#}"))
+        .and_then(|()| {
+            std::fs::rename(&staging, &destination)
+                .map_err(|error| format!("moving the clone into place as {name}: {error}"))
+        });
+    if cloned.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    cloned.map(|()| name)
 }
+
+static CLONE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub struct CloneRepository;
 

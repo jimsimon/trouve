@@ -65,6 +65,12 @@ pub fn review_inspection_tools() -> Vec<String> {
         "todo_write",
         "spawn_thread",
         "spawn_output",
+        // A chat in the workspace directory starts with no repository, so
+        // an interactive reviewer has to find and attach the one it is
+        // asked about (ADR 0059). Unattended review replaces this list.
+        "list_repositories",
+        "attach_repository",
+        "search_workspace",
     ]
     .into_iter()
     .map(str::to_owned)

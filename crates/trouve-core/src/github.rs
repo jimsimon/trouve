@@ -653,20 +653,48 @@ const MAX_PR_FILE_TEXT_BYTES: u64 = 3_000_000;
 /// `https://HOST/owner/repo(.git)`, `ssh://git@HOST/owner/repo`, and
 /// `git@HOST:owner/repo(.git)` — the host may be github.com or a GitHub
 /// Enterprise instance (whether it's one we know is the caller's problem).
+/// A remote URL without the credentials a `scheme://user:secret@host/…`
+/// form can carry, for anything that leaves the process. An HTTP(S) URL
+/// loses its whole user part, since a token is often given as the user; an
+/// SSH URL keeps its login name. The scp form (`git@host:path`) carries no
+/// secret and is returned as it is.
+pub fn remote_url_without_credentials(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let Some((user, host)) = authority.rsplit_once('@') else {
+        return url.to_string();
+    };
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        return format!("{scheme}://{host}{path}");
+    }
+    let login = user.split(':').next().unwrap_or_default();
+    format!("{scheme}://{login}@{host}{path}")
+}
+
 pub fn parse_remote(url: &str) -> Option<(String, String, String)> {
+    // The authority of a URL may carry a user, token, or password before
+    // the host; none of it is part of the repository's identity.
+    let without_user = |rest: &'_ str| -> Option<(String, String)> {
+        let (authority, path) = rest.split_once('/')?;
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        Some((host.to_string(), path.to_string()))
+    };
     let (host, rest) = if let Some(rest) = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
+        .or_else(|| url.strip_prefix("ssh://"))
     {
-        let rest = rest.strip_prefix("git@").unwrap_or(rest);
-        rest.split_once('/')?
-    } else if let Some(rest) = url.strip_prefix("ssh://") {
-        let rest = rest.strip_prefix("git@").unwrap_or(rest);
-        rest.split_once('/')?
+        without_user(rest)?
     } else {
         let rest = url.strip_prefix("git@")?;
-        rest.split_once(':')?
+        let (host, path) = rest.split_once(':')?;
+        (host.to_string(), path.to_string())
     };
+    let (host, rest) = (host.as_str(), rest.as_str());
     // Strip an explicit port ("host:22"); hostnames have no colons.
     let host = host.split(':').next()?.trim().to_ascii_lowercase();
     let rest = rest.trim_end_matches('/').trim_end_matches(".git");
@@ -1012,10 +1040,11 @@ struct GraphqlRateLimit {
 }
 
 const VIEWER_REPOSITORIES_QUERY: &str = r#"
-query($first: Int!) {
+query($first: Int!, $after: String) {
   viewer {
     repositories(
       first: $first,
+      after: $after,
       affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER],
       ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER],
       orderBy: { field: PUSHED_AT, direction: DESC }
@@ -1028,6 +1057,7 @@ query($first: Int!) {
         sshUrl
         defaultBranchRef { name }
       }
+      pageInfo { hasNextPage endCursor }
     }
   }
 }
@@ -1044,9 +1074,21 @@ struct GraphqlViewerRepositories {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GraphqlRepositoryNodes {
     #[serde(default)]
     nodes: Vec<Option<GraphqlRepositoryNode>>,
+    #[serde(default)]
+    page_info: Option<GraphqlRepositoryPage>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphqlRepositoryPage {
+    #[serde(default)]
+    has_next_page: bool,
+    #[serde(default)]
+    end_cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -3319,36 +3361,48 @@ impl GitHubAccount {
         self.graphql.dashboard_prs(terminal_since, cache).await
     }
 
-    /// The account's most recently pushed repositories (owned, collaborated
-    /// on, or reachable through an organization), for cloning.
+    /// The account's repositories (owned, collaborated on, or reachable
+    /// through an organization), most recently pushed first, for cloning.
+    /// Pages are followed up to `limit`, so a caller that filters the result
+    /// still sees an account's older repositories.
     pub async fn repositories(&self, limit: u32) -> Result<Vec<trouve_protocol::RemoteRepository>> {
-        let response: GraphqlViewerRepositoriesData = self
-            .graphql
-            .client
-            .graphql(&serde_json::json!({
-                "query": VIEWER_REPOSITORIES_QUERY,
-                "variables": { "first": limit.clamp(1, 100) },
-            }))
-            .await
-            .context("listing GitHub repositories through GraphQL")?;
-        Ok(response
-            .viewer
-            .repositories
-            .nodes
-            .into_iter()
-            .flatten()
-            .map(|node| trouve_protocol::RemoteRepository {
-                host: self.graphql.host.clone(),
-                preferred_url: format!("{}.git", node.url.trim_end_matches('/')),
-                clone_url: format!("{}.git", node.url.trim_end_matches('/')),
-                name_with_owner: node.name_with_owner,
-                description: node.description.filter(|text| !text.trim().is_empty()),
-                private: node.is_private,
-                ssh_url: node.ssh_url,
-                default_branch: node.default_branch_ref.map(|branch| branch.name),
-                local_name: None,
-            })
-            .collect())
+        let limit = limit.max(1) as usize;
+        let mut repositories = Vec::new();
+        let mut after: Option<String> = None;
+        while repositories.len() < limit {
+            let page = (limit - repositories.len()).min(100);
+            let response: GraphqlViewerRepositoriesData = self
+                .graphql
+                .client
+                .graphql(&serde_json::json!({
+                    "query": VIEWER_REPOSITORIES_QUERY,
+                    "variables": { "first": page, "after": after },
+                }))
+                .await
+                .context("listing GitHub repositories through GraphQL")?;
+            let connection = response.viewer.repositories;
+            repositories.extend(connection.nodes.into_iter().flatten().map(|node| {
+                trouve_protocol::RemoteRepository {
+                    host: self.graphql.host.clone(),
+                    preferred_url: format!("{}.git", node.url.trim_end_matches('/')),
+                    clone_url: format!("{}.git", node.url.trim_end_matches('/')),
+                    name_with_owner: node.name_with_owner,
+                    description: node.description.filter(|text| !text.trim().is_empty()),
+                    private: node.is_private,
+                    ssh_url: node.ssh_url,
+                    default_branch: node.default_branch_ref.map(|branch| branch.name),
+                    local_name: None,
+                }
+            }));
+            after = match connection.page_info {
+                Some(GraphqlRepositoryPage {
+                    has_next_page: true,
+                    end_cursor: Some(cursor),
+                }) => Some(cursor),
+                _ => break,
+            };
+        }
+        Ok(repositories)
     }
 }
 
@@ -4295,6 +4349,37 @@ mod tests {
             Some(("gitlab.com".into(), "x".into(), "y".into()))
         );
         assert_eq!(parse_remote("git@github.com:broken"), None);
+        // Credentials in a URL are not part of the repository's identity
+        // and never leave the process with it.
+        for url in [
+            "https://ghp_secret@github.com/acme/widgets.git",
+            "https://user:ghp_secret@github.com/acme/widgets.git",
+            "ssh://git@github.com:22/acme/widgets.git",
+        ] {
+            assert_eq!(
+                parse_remote(url),
+                Some(("github.com".into(), "acme".into(), "widgets".into())),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            remote_url_without_credentials("https://user:ghp_secret@github.com/acme/widgets.git"),
+            "https://github.com/acme/widgets.git"
+        );
+        assert_eq!(
+            remote_url_without_credentials("https://ghp_secret@github.com/acme/widgets.git"),
+            "https://github.com/acme/widgets.git"
+        );
+        assert_eq!(
+            remote_url_without_credentials("ssh://git:secret@github.com/acme/widgets.git"),
+            "ssh://git@github.com/acme/widgets.git"
+        );
+        for unchanged in [
+            "git@github.com:acme/widgets.git",
+            "https://github.com/acme/widgets.git",
+        ] {
+            assert_eq!(remote_url_without_credentials(unchanged), unchanged);
+        }
         assert_eq!(parse_remote("/local/path/repo.git"), None);
     }
 

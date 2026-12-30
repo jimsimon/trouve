@@ -1001,7 +1001,7 @@ impl Engine {
                 Path::new(&workspace.path).join("AGENTS.md"),
                 Path::new(&workspace.path).join(".agents").join("AGENTS.md"),
             ] {
-                if let Some(text) = read_instruction_file(&candidate) {
+                if let Some(text) = read_instruction_file(Path::new(&workspace.path), &candidate) {
                     section.push_str(&format!("\n\n## Workspace instructions\n\n{text}"));
                 }
             }
@@ -1032,8 +1032,19 @@ impl Engine {
     }
 }
 
-fn read_instruction_file(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+/// Read an instruction file that lies inside `root`. A repository chooses
+/// its own files, so a symlink that leads out of the repository is not
+/// followed: its target would otherwise be sent to the model.
+fn read_instruction_file(root: &Path, path: &Path) -> Option<String> {
+    let resolved = path.canonicalize().ok()?;
+    if !resolved.starts_with(root.canonicalize().ok()?) {
+        tracing::warn!(
+            path = %path.display(),
+            "ignoring an instruction file that resolves outside its repository"
+        );
+        return None;
+    }
+    let text = std::fs::read_to_string(resolved).ok()?;
     let trimmed = text.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
@@ -1047,7 +1058,7 @@ fn repository_instructions(name: &str, worktree: &Path) -> Option<String> {
     ]
     .iter()
     .filter_map(|candidate| {
-        let text = read_instruction_file(candidate)?;
+        let text = read_instruction_file(worktree, candidate)?;
         let relative = candidate.strip_prefix(worktree).unwrap_or(candidate);
         Some(format!(
             "## Repository instructions (`{name}/{}`)\n\n{text}",
@@ -1317,6 +1328,7 @@ impl Engine {
             1 => candidates.pop(),
             _ => {
                 let named = pull_request_command_repository(
+                    Path::new(&session.worktree_path),
                     tool,
                     args,
                     candidates
@@ -1380,7 +1392,12 @@ pub(super) struct PullRequestCreationTarget {
 /// `cd`/`pushd` into a repository directory (the directory the command ends
 /// up in), a `-C <directory>`, then a working-directory argument. `None`
 /// when the call names no attached repository.
+///
+/// A directory belongs to the repository whose worktree it is in: the first
+/// directory on its path below the session root. A deeper directory that
+/// happens to share another repository's name does not count.
 fn pull_request_command_repository<'a>(
+    session_root: &Path,
     tool: &str,
     args: &serde_json::Value,
     candidates: impl Iterator<Item = (&'a str, &'a (String, String, String))>,
@@ -1389,11 +1406,21 @@ fn pull_request_command_repository<'a>(
     fn unquote(text: &str) -> &str {
         text.trim_matches(|c| c == '"' || c == '\'')
     }
+    let session_root = session_root.to_string_lossy();
+    let session_root = session_root.trim_end_matches('/');
     let directory_repository = |path: &str| {
-        let path = path.trim_matches(|c| c == '"' || c == '\'');
+        let path = unquote(path);
+        let below_root = match path.strip_prefix(session_root) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
+            _ if path.starts_with('/') => return None,
+            _ => path,
+        };
+        let first = below_root
+            .split('/')
+            .find(|component| !matches!(*component, "" | "." | ".."))?;
         candidates
             .iter()
-            .find(|(name, _)| path.split('/').any(|component| component == *name))
+            .find(|(name, _)| *name == first)
             .map(|(name, _)| (*name).to_string())
     };
     let mut changed_directory = None;
@@ -1463,8 +1490,9 @@ mod tests {
         );
         let candidates = || [("alpha", &alpha), ("site.io", &site)].into_iter();
         let shell = |command: &str| serde_json::json!({ "command": command });
-        let target =
-            |args: serde_json::Value| pull_request_command_repository("shell", &args, candidates());
+        let target = |args: serde_json::Value| {
+            pull_request_command_repository(Path::new("/root/se_1"), "shell", &args, candidates())
+        };
 
         assert_eq!(
             target(shell("cd alpha && gh pr create --fill")).as_deref(),
@@ -1499,5 +1527,23 @@ mod tests {
         );
         assert_eq!(target(shell("gh pr create --fill")), None);
         assert_eq!(target(shell("cd alphabet && gh pr create")), None);
+        // A directory is in the repository whose worktree holds it, even
+        // when a deeper directory is named like another repository.
+        assert_eq!(
+            target(shell("cd site.io/alpha && gh pr create --fill")).as_deref(),
+            Some("site.io")
+        );
+        assert_eq!(
+            target(serde_json::json!({
+                "command": "gh pr create",
+                "cwd": "/root/se_1/site.io/alpha"
+            }))
+            .as_deref(),
+            Some("site.io")
+        );
+        assert_eq!(
+            target(serde_json::json!({ "command": "gh pr create", "cwd": "/srv/alpha/build" })),
+            None
+        );
     }
 }

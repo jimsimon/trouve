@@ -9438,7 +9438,10 @@ impl Engine {
         let url = git::remote_url(checkout, "origin")
             .ok_or_else(|| EngineError::BadRequest("workspace has no 'origin' remote".into()))?;
         let (host, owner, repo) = crate::github::parse_remote(&url).ok_or_else(|| {
-            EngineError::BadRequest(format!("origin is not a GitHub-style remote: {url}"))
+            EngineError::BadRequest(format!(
+                "origin is not a GitHub-style remote: {}",
+                crate::github::remote_url_without_credentials(&url)
+            ))
         })?;
         if !self.github_hosts().iter().any(|(h, _)| *h == host) {
             return Err(EngineError::BadRequest(format!(
@@ -9809,7 +9812,7 @@ impl Engine {
                     return;
                 }
             };
-            let recorded = match self.recorded_session_pr_numbers(session_id) {
+            let recorded = match self.recorded_session_pr_urls(session_id) {
                 Ok(recorded) => recorded,
                 Err(error) => {
                     tracing::warn!(session_id, %error, "cannot load recorded pull requests");
@@ -9818,8 +9821,19 @@ impl Engine {
             };
             (intents, recorded)
         };
+        // A pull request is one repository's number: two attached
+        // repositories can each have a #7.
+        let intent_url = |intent: &crate::store::SessionPrVerificationIntent| {
+            crate::github::pr_url(
+                &intent.host,
+                &intent.owner,
+                &intent.repository,
+                intent.number,
+            )
+            .to_ascii_lowercase()
+        };
         for mut intent in intents {
-            if recorded.contains(&intent.number) {
+            if recorded.contains(&intent_url(&intent)) {
                 self.discard_session_pr_verification_with_backoff(
                     &intent,
                     "discarding already-recorded pull request verification",
@@ -10001,7 +10015,7 @@ impl Engine {
                         .await
                     {
                         Ok(Some(_)) => {
-                            recorded.insert(intent.number);
+                            recorded.insert(intent_url(&intent));
                         }
                         Ok(None) => {}
                         Err(error) => {
@@ -10186,19 +10200,6 @@ impl Engine {
         });
     }
 
-    /// PR numbers already linked through persisted session events.
-    fn recorded_session_pr_numbers(&self, session_id: &str) -> Result<HashSet<u64>, EngineError> {
-        Ok(self
-            .store
-            .events_after(&Scope::Session(session_id.to_string()), 0)?
-            .into_iter()
-            .filter_map(|envelope| match envelope.event {
-                Event::SessionPrOpened { number, .. } => Some(number),
-                _ => None,
-            })
-            .collect())
-    }
-
     /// Browser URLs already linked through persisted session events. Unlike
     /// `session_prs`, this never contacts GitHub and is therefore safe to fold
     /// for every session during client bootstrap.
@@ -10284,17 +10285,34 @@ impl Engine {
         Ok(evidence)
     }
 
-    /// The open PR associated with this session, if one exists.
+    /// The open PR associated with this session, if one exists. When
+    /// several attached repositories each have one, the caller has to name
+    /// the repository it means.
     pub async fn session_pr(
         &self,
         session_id: &str,
         repository: Option<&str>,
     ) -> Result<Option<trouve_protocol::PrInfo>, EngineError> {
-        Ok(self
+        let open = self
             .session_prs(session_id, repository)
             .await?
             .into_iter()
-            .find(|pr| pr.state == "open"))
+            .filter(|pr| pr.state == "open")
+            .collect::<Vec<_>>();
+        let mut repositories = open
+            .iter()
+            .map(|pr| format!("{}/{}", pr.host, pr.repository))
+            .collect::<Vec<_>>();
+        repositories.sort();
+        repositories.dedup();
+        if repositories.len() > 1 {
+            return Err(EngineError::BadRequest(format!(
+                "session {session_id} has open pull requests in several repositories ({}); \
+                 name one",
+                repositories.join(", ")
+            )));
+        }
+        Ok(open.into_iter().next())
     }
 
     /// Every PR associated with the session (open first, newest first).
@@ -10304,7 +10322,10 @@ impl Engine {
     ///
     /// A multi-repository session lists the pull requests of the named
     /// attached repository, or of every attached repository when none is
-    /// named; one without a usable GitHub remote is skipped in that case.
+    /// named: open ones first, each repository's in its own order. A
+    /// repository without a GitHub remote has no pull requests and is
+    /// skipped; any other failure fails the listing, so a partial result is
+    /// never returned as a complete one.
     pub async fn session_prs(
         &self,
         session_id: &str,
@@ -10316,19 +10337,22 @@ impl Engine {
         }
         let mut prs = Vec::new();
         for target in &targets {
-            match self.session_prs_in(target).await {
-                Ok(found) => prs.extend(found),
-                Err(error) => tracing::debug!(
+            if let Err(error) = self.github_repository_for_session(target) {
+                tracing::debug!(
                     session_id,
                     repository = target
                         .repositories
                         .first()
                         .map(|repository| repository.name.as_str()),
                     %error,
-                    "skipping attached repository without pull request access"
-                ),
+                    "skipping attached repository without a GitHub remote"
+                );
+                continue;
             }
+            prs.extend(self.session_prs_in(target).await?);
         }
+        // Stable, so each repository keeps its own ordering within a state.
+        prs.sort_by_key(|pr| pr.state != "open");
         Ok(prs)
     }
 
@@ -12202,13 +12226,19 @@ impl Engine {
             Some(kind) => kind,
             None => {
                 let canonical = Self::canonical_workspace_registration_path(path)?;
+                // A folder already registered keeps its kind: a workspace
+                // directory with no repository left in it is still one.
+                let registered = match self.store.workspace_by_path(&canonical.to_string_lossy())? {
+                    Some(existing) => self.store.workspace_kind(&existing.id)?,
+                    None => None,
+                };
                 let holds_repositories = canonical.join(".git").symlink_metadata().is_err()
                     && crate::workspace::repository_names(&canonical)
                         .is_ok_and(|names| !names.is_empty());
-                if holds_repositories {
-                    WorkspaceKind::Directory
-                } else {
-                    WorkspaceKind::Repository
+                match registered {
+                    Some(kind) => kind,
+                    None if holds_repositories => WorkspaceKind::Directory,
+                    None => WorkspaceKind::Repository,
                 }
             }
         };
@@ -12241,6 +12271,11 @@ impl Engine {
                 canonical.display()
             )));
         }
+        // One lock for every directory registration, whatever its path: the
+        // check for an open directory and the insert below must not
+        // interleave with another directory's.
+        let directory_lock = self.workspace_list_refresh_lock("registration:workspace-directory");
+        let _directory = directory_lock.lock().unwrap();
         let registration_lock = self.workspace_registration_lock(&canonical);
         let _registration = Self::acquire_workspace_registration_lock(&registration_lock, |_| {});
         let path_str = canonical.to_string_lossy().to_string();
@@ -12364,12 +12399,12 @@ impl Engine {
         workspace_id: &str,
         names: Vec<String>,
     ) -> Result<bool, EngineError> {
-        let (changed, first) = {
-            let mut observed = self.workspace_repository_names.lock().unwrap();
-            match observed.insert(workspace_id.to_string(), names.clone()) {
-                Some(previous) => (previous != names, false),
-                None => (false, true),
-            }
+        // The observation is recorded only once its change is announced, so
+        // a failed append is announced again by the next listing.
+        let mut observed = self.workspace_repository_names.lock().unwrap();
+        let (changed, first) = match observed.get(workspace_id) {
+            Some(previous) => (*previous != names, false),
+            None => (false, true),
         };
         if changed {
             self.store.append_event(
@@ -12379,6 +12414,7 @@ impl Engine {
                 },
             )?;
         }
+        observed.insert(workspace_id.to_string(), names);
         Ok(changed || first)
     }
 
@@ -26865,6 +26901,20 @@ mod tests {
         assert!(section.contains("attach_repository"));
         assert!(section.contains("BETA RULES"));
         std::fs::remove_file(root.join("beta").join("AGENTS.md")).unwrap();
+        // A repository's instruction file that is a symlink out of the
+        // repository is not followed into the prompt.
+        #[cfg(unix)]
+        {
+            let outside = temp.path().join("outside.txt");
+            std::fs::write(&outside, "OUTSIDE SECRET").unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("beta").join("AGENTS.md")).unwrap();
+            let section = engine
+                .repository_prompt_section(&live, false)
+                .unwrap()
+                .unwrap();
+            assert!(!section.contains("OUTSIDE SECRET"));
+            std::fs::remove_file(root.join("beta").join("AGENTS.md")).unwrap();
+        }
         let mode = personas::builtin_personas().remove(0);
         let tools = engine
             .repository_tool_specs(&live, &mode)
@@ -27735,6 +27785,44 @@ mod tests {
             );
         }
         assert!(!temp.path().join("escape").exists());
+        // A clone that fails leaves nothing behind in the workspace
+        // directory: no half-made repository, and the name stays free.
+        let before = crate::workspace::repository_names(&directory).unwrap();
+        assert!(
+            engine
+                .clone_workspace_repository(
+                    &workspace.id,
+                    clone("https://127.0.0.1:1/acme/unreachable.git", None)
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            crate::workspace::repository_names(&directory).unwrap(),
+            before
+        );
+        let leftovers = std::fs::read_dir(&directory)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".trouve-clone-") || name == "unreachable")
+            .collect::<Vec<_>>();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        // A workspace directory with no repository left in it is still one
+        // when the app opens the folder again without saying what it is.
+        let emptied = temp.path().join("emptied");
+        std::fs::create_dir_all(&emptied).unwrap();
+        engine.close_workspace(&workspace.id).unwrap();
+        let registered = engine
+            .register_workspace_directory(emptied.to_str().unwrap(), None)
+            .unwrap();
+        engine.close_workspace(&registered.id).unwrap();
+        let reopened = engine
+            .register_workspace_of_kind(emptied.to_str().unwrap(), None, None)
+            .unwrap();
+        assert_eq!(reopened.id, registered.id);
+        assert_eq!(reopened.kind, WorkspaceKind::Directory);
     }
 
     /// Needs the embedding model, which the first search downloads.

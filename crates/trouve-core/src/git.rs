@@ -2321,11 +2321,10 @@ pub fn prune_worktrees(repo: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Remove the session worktree. The branch is kept (the user may still want
-/// to merge or inspect it).
 /// Clone `url` into `destination`, which must not exist yet. The caller has
-/// validated `url` as a network source. Bounded and cancellable; git removes
-/// a partial clone itself when it fails.
+/// validated `url` as a network source. Bounded and cancellable. A clone
+/// that fails or is killed can leave `destination` behind; the caller
+/// removes it.
 ///
 /// `authorization` is `(host, token)` for an HTTPS clone from a host the
 /// user is signed in to. The token travels in this one process's
@@ -2422,6 +2421,8 @@ pub fn rename_branch(repo: &Path, old_branch: &str, new_branch: &str) -> Result<
     Ok(())
 }
 
+/// Remove the session worktree. The branch is kept (the user may still want
+/// to merge or inspect it).
 pub fn remove_worktree(repo: &Path, worktree_path: &Path) -> Result<()> {
     git(
         repo,

@@ -6411,8 +6411,18 @@ fn apply_store_mutation(
                    WHERE scope_kind = 'session' AND scope_id = ?1
                      AND json_extract(payload, '$.type') = 'session.pr_opened'
                      AND CAST(json_extract(payload, '$.number') AS INTEGER) = ?2
+                     AND lower(rtrim(json_extract(payload, '$.url'), '/')) = lower(?3)
                  )",
-                params![intent.session_id, intent.number as i64],
+                params![
+                    intent.session_id,
+                    intent.number as i64,
+                    crate::github::pr_url(
+                        &intent.host,
+                        &intent.owner,
+                        &intent.repository,
+                        intent.number
+                    )
+                ],
                 |row| row.get::<_, bool>(0),
             )?;
             if already_recorded {
@@ -22017,6 +22027,39 @@ mod tests {
             .filter(|envelope| matches!(envelope.event, Event::SessionPrOpened { .. }))
             .count();
         assert_eq!(associations, 1);
+
+        // The same number in another repository of the session is another
+        // pull request and gets its own association.
+        let other_repository = SessionPrVerificationIntent {
+            repository: "other".into(),
+            ..intent.clone()
+        };
+        store
+            .append_events_with_session_pr_verification_intents(
+                Scope::Thread("th_pr_intent".into()),
+                vec![Event::ToolCompleted {
+                    call_id: "call-pr-other-repository".into(),
+                    status: ToolStatus::Ok,
+                    result: serde_json::json!({"number": 42}),
+                    execution_duration_ms: Some(1),
+                }],
+                vec![other_repository.clone()],
+            )
+            .await
+            .unwrap();
+        assert!(
+            store
+                .complete_session_pr_verification(
+                    other_repository,
+                    Event::SessionPrOpened {
+                        number: 42,
+                        url: "https://github.com/o/other/pull/42".into(),
+                    },
+                )
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         store
             .append_events_with_session_pr_verification_intents(

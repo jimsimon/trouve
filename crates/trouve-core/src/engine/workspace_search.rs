@@ -18,6 +18,8 @@ const DEFAULT_HITS_PER_REPOSITORY: usize = 3;
 /// is still searched; this only bounds the response.
 const DEFAULT_REPOSITORY_LIMIT: usize = 8;
 const DEFAULT_SNIPPET_LINES: usize = 6;
+/// Repositories read from one GitHub account before a query is applied.
+const REMOTE_REPOSITORY_LIMIT: u32 = 1000;
 
 /// What one workspace search asks for.
 #[derive(Debug, Clone, Default)]
@@ -321,7 +323,7 @@ impl Engine {
         for (host, token) in accounts {
             let listed = async {
                 crate::github::GitHubAccount::new(&token, &host)?
-                    .repositories(100)
+                    .repositories(REMOTE_REPOSITORY_LIMIT)
                     .await
             }
             .await;
