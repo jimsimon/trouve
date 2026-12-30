@@ -319,6 +319,27 @@ impl Engine {
         checkout_ref: Option<String>,
         fetch_latest: bool,
     ) -> Result<SessionRepository, EngineError> {
+        self.attach_session_repository_tracked(
+            session_id,
+            name,
+            base_ref,
+            checkout_ref,
+            fetch_latest,
+        )
+        .await
+        .map(|(repository, _)| repository)
+    }
+
+    /// [`Self::attach_session_repository_at`], also saying whether this call
+    /// attached the repository or found it attached already.
+    async fn attach_session_repository_tracked(
+        &self,
+        session_id: &str,
+        name: &str,
+        base_ref: Option<String>,
+        checkout_ref: Option<String>,
+        fetch_latest: bool,
+    ) -> Result<(SessionRepository, bool), EngineError> {
         let session = self.get_session(session_id)?;
         if !self.session_is_multi_repository(&session)? {
             return Err(EngineError::BadRequest(format!(
@@ -359,7 +380,7 @@ impl Engine {
             // An earlier attempt may have been dropped after it committed
             // and before it told the running tools.
             self.refresh_tool_repository_mounts(session_id)?;
-            return Ok(session_repository(existing));
+            return Ok((session_repository(existing), false));
         }
         let repository_lock = self.repository_git_lock(&repository);
         let _repository = repository_lock.lock().await;
@@ -488,7 +509,70 @@ impl Engine {
         if self.index_hooks {
             crate::tools::warm_index_in_background(worktree);
         }
-        Ok(attached)
+        Ok((attached, true))
+    }
+
+    /// Attach the repositories a tool call refers to by path that this chat
+    /// has not attached yet, so reading or changing `<repository>/...` and
+    /// `cd <repository>` work without a separate step. Returns the ones this
+    /// call attached. A repository the user detached from the chat is left
+    /// alone, and a persona that may not attach repositories gets nothing.
+    pub(super) async fn attach_repositories_for_call(
+        &self,
+        session: &Session,
+        mode: &AgentPersona,
+        ctx: &ToolCtx,
+        call: &trouve_providers::ToolCallRequest,
+    ) -> Vec<SessionRepository> {
+        // A call names a handful of paths at most; this bounds a malformed
+        // one.
+        const MAX_PER_CALL: usize = 4;
+        let Some(mounted) = ctx.mounted_repositories() else {
+            return Vec::new();
+        };
+        if !personas::tool_allowed(mode, "attach_repository") {
+            return Vec::new();
+        }
+        let mut names = referenced_repository_names(&ctx.worktree, &call.name, &call.arguments);
+        names.retain(|name| !mounted.contains(name));
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let directory = match self.store.workspace(&session.workspace_id) {
+            Ok(Some(workspace)) => PathBuf::from(workspace.path),
+            _ => return Vec::new(),
+        };
+        let detached = self
+            .store
+            .detached_session_mounts(&session.id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|mount| mount.mount_path)
+            .collect::<HashSet<_>>();
+        let mut attached = Vec::new();
+        for name in names
+            .into_iter()
+            .filter(|name| !detached.contains(name))
+            .filter(|name| crate::workspace::repository_path(&directory, name).is_some())
+            .take(MAX_PER_CALL)
+        {
+            match self
+                .attach_session_repository_tracked(&session.id, &name, None, None, true)
+                .await
+            {
+                Ok((repository, true)) => attached.push(repository),
+                Ok((_, false)) => {}
+                // The call itself then fails on the missing directory;
+                // `attach_repository` reports why it cannot be attached.
+                Err(error) => tracing::warn!(
+                    session_id = %session.id,
+                    repository = name,
+                    %error,
+                    "could not attach a repository a tool call refers to"
+                ),
+            }
+        }
+        attached
     }
 
     /// Detach a repository from a multi-repository session. Its work is
@@ -935,9 +1019,11 @@ impl Engine {
              The user's own checkouts are never modified.\n\n\
              Attached repositories: {attached}\n\n\
              - Call `list_repositories` (optionally with a `query`) to see the repositories \
-             available in the workspace directory, `search_workspace` to find which of them \
-             contains something, and `attach_repository` to bring one into this chat before \
-             reading or changing its files. A repository that is not in the workspace \
+             available in the workspace directory and `search_workspace` to find which of \
+             them contains something. A repository is attached to this chat automatically \
+             the first time a tool call reads or changes a path under `<repository>/` or a \
+             command runs `cd <repository>`; `attach_repository` does it explicitly, for \
+             example to start from another branch. A repository that is not in the workspace \
              directory yet can be found with `list_repositories` (`include_remote`) and added \
              with `clone_repository`.\n\
              - Paths are relative to the session root, so they start with the repository name \
@@ -1021,6 +1107,110 @@ fn repository_instructions(name: &str, worktree: &Path) -> Option<String> {
     (!sections.is_empty()).then(|| sections.join("\n\n"))
 }
 
+/// What the model is told when a tool call attached a repository on its own:
+/// the same facts and instructions `attach_repository` returns.
+pub(super) fn attached_repository_note(repository: &SessionRepository) -> String {
+    let mut note = format!(
+        "\n\n[Repository `{}` was attached to this chat for this call: its worktree is at \
+         `{}/` on branch `{}`, based on `{}`.]",
+        repository.name, repository.name, repository.branch, repository.base_ref
+    );
+    if let Some(instructions) =
+        repository_instructions(&repository.name, Path::new(&repository.worktree_path))
+    {
+        note.push_str("\n\n");
+        note.push_str(&instructions);
+    }
+    note
+}
+
+/// Names a tool call's arguments refer to as the first directory of a path
+/// below the session root: candidates for repositories to attach. Path
+/// arguments of the file, search and diff tools, the files named in an edit
+/// script, and in a shell command the target of `cd`/`pushd`/`-C` and any
+/// word that is a path (`<name>/...`). Tools of other MCP servers are not
+/// interpreted.
+fn referenced_repository_names(
+    session_root: &Path,
+    tool: &str,
+    args: &serde_json::Value,
+) -> Vec<String> {
+    if tool.starts_with(crate::mcp::TOOL_PREFIX) {
+        return Vec::new();
+    }
+    let root = session_root.to_string_lossy();
+    let root = root.trim_end_matches('/');
+    let first_directory = |path: &str| -> Option<String> {
+        let path = path.trim().trim_matches(|c| c == '"' || c == '\'');
+        let below_root = match path.strip_prefix(root) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
+            _ if path.starts_with('/') => return None,
+            _ => path,
+        };
+        let first = below_root
+            .split('/')
+            .find(|component| !matches!(*component, "" | "."))?;
+        crate::workspace::is_valid_repository_name(first).then(|| first.to_string())
+    };
+    let mut names = Vec::new();
+    let mut add = |name: Option<String>| {
+        if let Some(name) = name
+            && !names.contains(&name)
+        {
+            names.push(name);
+        }
+    };
+    for key in [
+        "path",
+        "file_path",
+        "repo",
+        "repository",
+        "cwd",
+        "workdir",
+        "working_directory",
+    ] {
+        if let Some(path) = args.get(key).and_then(serde_json::Value::as_str) {
+            add(first_directory(path));
+        }
+    }
+    // Edit scripts name their files in section headers.
+    if let Some(script) = args.get("input").and_then(serde_json::Value::as_str) {
+        for line in script.lines().map(str::trim) {
+            let named = [
+                "*** Add File: ",
+                "*** Update File: ",
+                "*** Delete File: ",
+                "*** Move to: ",
+            ]
+            .iter()
+            .find_map(|marker| line.strip_prefix(marker))
+            .or_else(|| {
+                line.strip_prefix('[')
+                    .and_then(|rest| rest.strip_suffix(']'))
+                    .map(|inner| inner.rsplit_once('#').map_or(inner, |(path, _)| path))
+            });
+            if let Some(path) = named {
+                add(first_directory(path));
+            }
+        }
+    }
+    for command in shell_command_values(tool, args) {
+        let words = command
+            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>();
+        for (index, word) in words.iter().enumerate() {
+            let enters = index > 0 && matches!(words[index - 1], "cd" | "pushd" | "-C");
+            // `--manifest-path=alpha/Cargo.toml` names a path after the `=`.
+            let value = word.rsplit_once('=').map_or(*word, |(_, value)| value);
+            if enters || (!value.starts_with('-') && value.contains('/')) {
+                add(first_directory(value));
+            }
+        }
+    }
+    names
+}
+
 /// Spec for the engine-served `list_repositories` tool.
 pub fn list_repositories_spec() -> ToolSpec {
     ToolSpec {
@@ -1054,8 +1244,11 @@ pub fn attach_repository_spec() -> ToolSpec {
         description: "Attach a repository from the workspace directory to this chat. Creates \
                       this chat's own git worktree of it at `<name>/` under the session root, on \
                       the chat's branch, without touching the user's checkout. Returns the \
-                      repository's own instructions. Attach a repository before reading or \
-                      changing its files; attaching one that is already attached is a no-op."
+                      repository's own instructions. A repository is also attached \
+                      automatically when a tool call uses a path under `<name>/` or a command \
+                      runs `cd <name>`, so call this to choose `base_ref` or before a command \
+                      that does not name the repository's directory. Attaching one that is \
+                      already attached is a no-op."
             .into(),
         parameters: serde_json::json!({
             "type": "object",
@@ -1397,6 +1590,79 @@ fn pull_request_command_repository<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_calls_name_the_repositories_they_touch() {
+        let root = Path::new("/root/se_1");
+        let names =
+            |tool: &str, args: serde_json::Value| referenced_repository_names(root, tool, &args);
+        let shell = |command: &str| names("shell", serde_json::json!({ "command": command }));
+
+        assert_eq!(
+            names(
+                "read_file",
+                serde_json::json!({ "path": "alpha/src/lib.rs" })
+            ),
+            ["alpha"]
+        );
+        assert_eq!(
+            names(
+                "write_file",
+                serde_json::json!({ "path": "./site.io/index.html" })
+            ),
+            ["site.io"]
+        );
+        assert_eq!(
+            names(
+                "grep",
+                serde_json::json!({ "pattern": "x", "path": "/root/se_1/alpha/src" })
+            ),
+            ["alpha"]
+        );
+        assert_eq!(
+            names(
+                "search",
+                serde_json::json!({ "query": "x", "repo": "alpha/" })
+            ),
+            ["alpha"]
+        );
+        // Edit scripts name their files in section headers.
+        assert_eq!(
+            names(
+                "hashline_edit",
+                serde_json::json!({ "input": "[alpha/a.rs#1a2b]\nPUT 1.=1:\n+x\n[beta/b.rs#3c4d]\nREM" })
+            ),
+            ["alpha", "beta"]
+        );
+        assert_eq!(
+            names(
+                "apply_patch",
+                serde_json::json!({ "input": "*** Begin Patch\n*** Update File: alpha/a.rs\n*** End Patch" })
+            ),
+            ["alpha"]
+        );
+        // In a command: where it goes, and the paths it names.
+        assert_eq!(shell("cd alpha && cargo test"), ["alpha"]);
+        assert_eq!(shell("git -C site.io log --oneline"), ["site.io"]);
+        assert_eq!(
+            shell("cat alpha/README.md && cargo build --manifest-path=beta/Cargo.toml"),
+            ["alpha", "beta"]
+        );
+        // A bare word is not a path, an option is not one, and neither is
+        // anything outside the session root.
+        assert!(shell("git commit -m alpha").is_empty());
+        assert!(shell("ls -la && echo done").is_empty());
+        assert!(names("read_file", serde_json::json!({ "path": "/etc/alpha/x" })).is_empty());
+        assert!(names("read_file", serde_json::json!({ "path": "../alpha/x" })).is_empty());
+        // Another MCP server's arguments are not interpreted.
+        assert!(
+            names(
+                "mcp__files__read",
+                serde_json::json!({ "path": "alpha/src/lib.rs" })
+            )
+            .is_empty()
+        );
+    }
 
     #[test]
     fn pull_request_commands_name_their_repository() {

@@ -20422,10 +20422,41 @@ impl Engine {
         .await
     }
 
+    /// Run one tool call. In a chat across repositories, a repository the
+    /// call refers to by path is attached first, and the model is told so
+    /// with the call's result.
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_tool_call(
+        self: &Arc<Self>,
+        session: &Session,
+        thread: &Thread,
+        turn: u64,
+        mode: &AgentPersona,
+        ctx: &ToolCtx,
+        call: &trouve_providers::ToolCallRequest,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<(String, Vec<trouve_providers::ToolImage>)> {
+        // Decided without awaiting: a single-repository session, which
+        // includes every review session, goes straight to the call.
+        let attached = if ctx.repository_mounts.is_some() && !cancel.is_cancelled() {
+            self.attach_repositories_for_call(session, mode, ctx, call)
+                .await
+        } else {
+            Vec::new()
+        };
+        let (mut content, images) = self
+            .run_tool_call(session, thread, turn, mode, ctx, call, cancel)
+            .await?;
+        for repository in &attached {
+            content.push_str(&repositories::attached_repository_note(repository));
+        }
+        Ok((content, images))
+    }
+
     /// Gate, (maybe) get approval for, and execute one tool call. Returns the
     /// content fed back to the model.
     #[allow(clippy::too_many_arguments)]
-    async fn handle_tool_call(
+    async fn run_tool_call(
         self: &Arc<Self>,
         session: &Session,
         thread: &Thread,
@@ -27476,6 +27507,136 @@ mod tests {
                 .unwrap()
                 .contains(&branch)
         );
+    }
+
+    #[tokio::test]
+    async fn a_path_under_an_unattached_repository_attaches_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        for name in ["alpha", "beta", "gamma"] {
+            init_engine_test_repo(&directory.join(name));
+        }
+        // beta carries its own instructions.
+        std::fs::write(directory.join("beta").join("AGENTS.md"), "BETA RULES\n").unwrap();
+        for args in [
+            &["add", "AGENTS.md"][..],
+            &[
+                "-c",
+                "user.name=trouve test",
+                "-c",
+                "user.email=trouve@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "instructions",
+            ],
+        ] {
+            let mut command = std::process::Command::new("git");
+            command.arg("-C").arg(directory.join("beta")).args(args);
+            assert!(
+                trouve_process::output(&mut command)
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        let engine = Arc::new(
+            Engine::new(
+                Store::open_in_memory().unwrap(),
+                temp.path().join("data"),
+                &Config {
+                    local_enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .with_config_dir(None),
+        );
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        let session = engine
+            .create_session(CreateSessionRequest {
+                repositories: vec!["alpha".into()],
+                workspace_id: workspace.id.clone(),
+                idempotency_key: None,
+                title: None,
+                base_ref: None,
+                checkout_ref: None,
+                fetch_latest: false,
+            })
+            .await
+            .unwrap();
+        let thread = engine
+            .create_thread(CreateThreadRequest {
+                session_id: session.id.clone(),
+                title: None,
+                mode: Some("code".into()),
+                model: None,
+                model_options: serde_json::Map::new(),
+                permission_mode: Some(trouve_protocol::PermissionMode::Yolo),
+            })
+            .unwrap();
+        let (live, thread, mode, ctx) = engine
+            .bridged_context_with_cancel(&thread.id, tokio_util::sync::CancellationToken::new())
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let attached = || {
+            engine
+                .get_session(&session.id)
+                .unwrap()
+                .repositories
+                .into_iter()
+                .map(|repository| repository.name)
+                .collect::<Vec<_>>()
+        };
+        let read = |id: &str, path: &str, mode: &AgentPersona| {
+            let call = trouve_providers::ToolCallRequest {
+                id: id.into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({ "path": path }),
+            };
+            let (engine, live, thread, ctx, cancel, mode) = (
+                engine.clone(),
+                live.clone(),
+                thread.clone(),
+                ctx.clone(),
+                cancel.clone(),
+                mode.clone(),
+            );
+            async move {
+                engine
+                    .handle_tool_call(&live, &thread, 1, &mode, &ctx, &call, &cancel)
+                    .await
+                    .unwrap()
+                    .0
+            }
+        };
+
+        // Reading a file of a repository in the workspace directory brings
+        // the repository into the chat; the model is told, with the
+        // repository's instructions, alongside what it asked for.
+        let first = read("call-1", "beta/README.md", &mode).await;
+        assert!(first.contains("test"), "{first}");
+        assert!(first.contains("Repository `beta` was attached"), "{first}");
+        assert!(first.contains("BETA RULES"), "{first}");
+        assert_eq!(attached(), ["alpha", "beta"]);
+        let again = read("call-2", "beta/README.md", &mode).await;
+        assert!(!again.contains("was attached"), "{again}");
+
+        // A persona that may not attach repositories does not get one this
+        // way either.
+        let mut restricted = mode.clone();
+        restricted.allowed_tools = vec!["read_file".into()];
+        read("call-3", "gamma/README.md", &restricted).await;
+        assert_eq!(attached(), ["alpha", "beta"]);
+
+        // Detaching is the user's decision; a later read does not undo it.
+        engine
+            .detach_session_repository(&session.id, "beta", false)
+            .await
+            .unwrap();
+        read("call-4", "beta/README.md", &mode).await;
+        assert_eq!(attached(), ["alpha"]);
     }
 
     #[tokio::test]
