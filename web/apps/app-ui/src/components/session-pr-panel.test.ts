@@ -76,6 +76,15 @@ describe("session pull-request workspace", () => {
     );
   });
 
+  it("applies an action's result only to the pull request it acted on", () => {
+    // Two attached repositories can share a number: the selection guard and
+    // the list update both have to compare the repository as well.
+    expect(source).toContain("|| selectedRepository !== this.#selectedPrRepository");
+    expect(source).toMatch(
+      /pr\.number === detail\.info\.number\s+&& pr\.repository === detail\.info\.repository\s+&& pr\.host === detail\.info\.host/u,
+    );
+  });
+
   it("loads only the selected changed file into the diff workspace", () => {
     expect(source).toContain('class="pr-file-tree"');
     expect(source).toContain('role="tree"');

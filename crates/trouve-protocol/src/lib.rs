@@ -414,7 +414,10 @@ pub use requests::*;
 // directory gains search (`GET /v1/workspaces/{id}/search`), cloning (`POST
 // /v1/workspaces/{id}/repositories`), remote listing, and a per-repository
 // `search_excluded` setting (additive, ADR 0059).
-pub const PROTOCOL_VERSION: &str = "9.13";
+// 9.14: detaching a repository accepts `discard_ignored` and is refused with
+// error code `discard_required` while its worktree holds git-ignored files
+// (additive, ADR 0059).
+pub const PROTOCOL_VERSION: &str = "9.14";
 pub const EVENT_CURSOR_HEADER: &str = "x-trouve-event-cursor";
 pub const ERROR_CODE_SESSION_DIFF_TOO_LARGE: &str = "session_diff_too_large";
 /// The request would delete files kept nowhere else and must be repeated with

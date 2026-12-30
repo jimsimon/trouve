@@ -467,7 +467,7 @@ const MAX_PROTOCOL_ERROR_FIELD_LENGTH = 512;
 // unions. A newer schema can therefore add a value this bundle cannot decode
 // even when the server labels the change additive. Require the exact schema
 // version this client was generated and tested against.
-export const SUPPORTED_PROTOCOL_VERSION = "9.13";
+export const SUPPORTED_PROTOCOL_VERSION = "9.14";
 
 export const assertProtocolCompatibility = (version: string): void => {
   if (version !== SUPPORTED_PROTOCOL_VERSION) {
@@ -1007,13 +1007,31 @@ export class ProtocolClient {
     );
   }
 
-  /** Detach a repository. Its branch and a snapshot of its work are kept. */
-  async detachSessionRepository(sessionId: string, name: string): Promise<void> {
-    await this.#mutation(
-      `/v1/sessions/${encodeURIComponent(sessionId)}/repositories/${encodeURIComponent(name)}`,
-      "detach repository",
-      "DELETE",
-    );
+  /** Detach a repository. Its branch and a snapshot of its work are kept.
+   * Files git ignores are in no snapshot: the request fails with code
+   * `discard_required` while any exist, unless `discardIgnored` is set. */
+  async detachSessionRepository(
+    sessionId: string,
+    name: string,
+    options: { readonly discardIgnored?: boolean } = {},
+  ): Promise<void> {
+    const query = options.discardIgnored === true ? "?discard_ignored=true" : "";
+    let response: Response;
+    try {
+      response = await this.#fetch(
+        this.#protocolUrl(
+          `v1/sessions/${encodeURIComponent(sessionId)}/repositories/${encodeURIComponent(name)}${query}`,
+        ),
+        { method: "DELETE", headers: this.#mutationHeaders() },
+      );
+    } catch {
+      throw new ProtocolClientError("request-failed", "detach repository request failed");
+    }
+    // The server's reason (ignored files, running jobs, an active turn) is
+    // what the user acts on, so it is kept with its code.
+    if (!response.ok) {
+      throw await this.#requestFailure(response, "detach repository request failed");
+    }
   }
 
   async refreshGithubPrs(force = false): Promise<void> {

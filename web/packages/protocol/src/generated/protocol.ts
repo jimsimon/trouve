@@ -8878,7 +8878,10 @@ export interface operations {
     };
     detach_session_repository: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Delete the worktree's git-ignored files with it */
+                discard_ignored?: boolean;
+            };
             header?: never;
             path: {
                 id: string;
@@ -8910,7 +8913,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
-            /** @description The session has an active turn */
+            /** @description The session has an active turn or running background jobs, or (code `discard_required`) the worktree holds git-ignored files and `discard_ignored` was not set */
             409: {
                 headers: {
                     [name: string]: unknown;

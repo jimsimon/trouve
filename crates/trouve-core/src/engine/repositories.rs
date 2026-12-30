@@ -571,8 +571,8 @@ impl Engine {
                 const LISTED: usize = 12;
                 let more = ignored.len().saturating_sub(LISTED);
                 return Err(EngineError::DiscardRequired(format!(
-                    "detaching {name} would delete files git ignores, which no snapshot keeps: \
-                     {}{}. Detach again with discard_ignored to delete them.",
+                    "Detaching {name} would delete files git ignores, which no snapshot keeps: \
+                     {}{}.",
                     ignored
                         .iter()
                         .take(LISTED)

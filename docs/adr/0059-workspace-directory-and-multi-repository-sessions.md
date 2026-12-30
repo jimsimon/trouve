@@ -69,8 +69,11 @@ them.
 - Detaching a repository removes its worktree from the session root after
   snapshotting its work into a checkpoint. The session branch and that
   snapshot stay in the repository, so attaching the repository again restores
-  both; nothing is discarded. A detach is refused while the session has an
-  active turn.
+  both. Files git ignores are in no snapshot, so a detach is refused while
+  the worktree holds any unless the caller says to discard them. It is also
+  refused while the session has an active turn or running background jobs.
+  Unlike attaching, an agent's detach is a mutation and passes the
+  permission gate.
 - A title-derived branch rename applies to every attached repository. Each
   rename is idempotent, so a partially applied rename completes on replay; a
   detached repository's branch is renamed when it is attached again.
@@ -93,6 +96,12 @@ them.
 - Restoring to a checkpoint that predates a mount's attachment resets that
   mount to its attach baseline. Fork and `spawn_session` fork every mount at
   its checkpoint commit.
+- A mount's attach baseline and detach snapshot are recorded on the mount,
+  each with the checkpoint id that anchors it in git. Undo history is
+  truncated when work continues after an undo, and both must outlive that.
+- A mount is snapshotted when its worktree is dirty or its HEAD has moved off
+  its previous snapshot, so a repository the agent committed in is recorded
+  at the commit.
 
 ### Cloning
 
@@ -119,7 +128,8 @@ them.
 - Workspace-scope search reads the user's checkouts, including uncommitted
   work, and returns bounded snippets. Registering the workspace directory is
   therefore a confidentiality grant for every repository under it. A
-  per-repository "exclude from search" setting is the control.
+  per-repository "exclude from search" setting is the control; excluding a
+  repository also drops its index from memory.
 - Unattached repositories are search-only. Reading a file requires attaching
   the repository, after which the agent works from its own worktree rather
   than the user's checkout.

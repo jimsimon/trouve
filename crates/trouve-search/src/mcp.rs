@@ -158,6 +158,22 @@ impl IndexCache {
         })
     }
 
+    /// Drop the loaded indexes of one repository. A call still running on
+    /// one finishes with the index it holds. Returns whether any was loaded.
+    pub fn remove(&self, repo: &str) -> bool {
+        let repo = self.cache_key(repo, &self.default_content).repo;
+        self.retain_repositories(|loaded| loaded != repo) > 0
+    }
+
+    /// Drop the loaded indexes of every repository `keep` rejects; it is
+    /// given the repository's canonical path. Returns how many were dropped.
+    pub fn retain_repositories(&self, mut keep: impl FnMut(&str) -> bool) -> usize {
+        let mut entries = lock_unpoisoned(&self.entries);
+        let before = entries.len();
+        entries.retain(|key, _| keep(&key.repo));
+        before - entries.len()
+    }
+
     fn cache_key(&self, repo: &str, content: &[ContentType]) -> CacheKey {
         let repo = PathBuf::from(repo)
             .canonicalize()
@@ -229,6 +245,11 @@ impl IndexCache {
     /// Enforce both the entry-count guardrail and a process-heap budget.
     /// In-flight entries are never evicted.
     fn trim(&self) -> bool {
+        // Nothing can be evicted from a cache without limits, so do not walk
+        // every loaded index (and take each entry's lock) to measure it.
+        if self.max_entries == usize::MAX && self.max_heap_bytes == usize::MAX {
+            return false;
+        }
         let mut entries = lock_unpoisoned(&self.entries);
         let mut removed = false;
         loop {

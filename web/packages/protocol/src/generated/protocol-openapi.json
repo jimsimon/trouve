@@ -7,7 +7,7 @@
       "name": "MIT",
       "identifier": "MIT"
     },
-    "version": "9.13"
+    "version": "9.14"
   },
   "paths": {
     "/v1/approvals": {
@@ -3959,6 +3959,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "discard_ignored",
+            "in": "query",
+            "description": "Delete the worktree's git-ignored files with it",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -3986,7 +3995,7 @@
             }
           },
           "409": {
-            "description": "The session has an active turn",
+            "description": "The session has an active turn or running background jobs, or (code `discard_required`) the worktree holds git-ignored files and `discard_ignored` was not set",
             "content": {
               "application/json": {
                 "schema": {

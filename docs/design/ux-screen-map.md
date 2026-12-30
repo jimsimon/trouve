@@ -55,7 +55,8 @@ signal and the sort key of every session list.
   and pull requests. Diff and Files paths start with the repository name in
   a chat that works across several, so the tree groups them by repository.
   The Repos tab lists the workspace directory's repositories with
-  attach and detach, per-repository inclusion in workspace search, a code
+  attach and detach (a detach that would delete git-ignored files asks
+  first), per-repository inclusion in workspace search, a code
   search across every repository, and cloning by URL or from the signed-in
   GitHub account. The Pull requests tab covers every attached repository's
   PRs; creating one names the repository when several are attached.

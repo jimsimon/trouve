@@ -210,14 +210,32 @@ fn search_targets(
             repo: resolve_repo(ctx, args)?,
         }]);
     };
+    // `alpha`, `alpha/` and `./alpha` are the same directory.
     let explicit = args
         .get("repo")
         .and_then(Value::as_str)
+        .map(|repo| repo.trim_start_matches("./").trim_end_matches('/'))
         .filter(|repo| !repo.is_empty() && *repo != ".")
         .map(str::to_owned);
     let mount_target = |mount: &str| SearchTarget {
         prefix: Some(mount.to_string()),
         repo: ctx.worktree.join(mount).to_string_lossy().into_owned(),
+    };
+    // A directory inside an attached repository. Its results are relative
+    // to it, so its whole session-root-relative path is their prefix.
+    let in_mount = |directory: &str| {
+        mounts
+            .iter()
+            .any(|mount| directory.starts_with(&format!("{mount}/")))
+    };
+    let subdirectory_target = |directory: &str| -> Result<SearchTarget, String> {
+        Ok(SearchTarget {
+            prefix: Some(directory.to_string()),
+            repo: ctx
+                .resolve(directory)
+                .map(|path| path.to_string_lossy().into_owned())
+                .map_err(|error| error.to_string())?,
+        })
     };
     // `find_related` starts from one file, so it runs in that file's
     // repository: the first component of a session-root-relative path.
@@ -232,15 +250,21 @@ fn search_targets(
                 .split_once('/')
                 .map(|(repository, _)| repository.to_string())
         });
-        if let Some(repository) = repository.filter(|name| mounts.contains(name)) {
+        if let Some(repository) = repository.filter(|name| mounts.contains(name) || in_mount(name))
+        {
             if let Some(relative) = file_path.strip_prefix(&format!("{repository}/")) {
                 args["file_path"] = json!(relative);
             }
-            return Ok(vec![mount_target(&repository)]);
+            return Ok(vec![if mounts.contains(&repository) {
+                mount_target(&repository)
+            } else {
+                subdirectory_target(&repository)?
+            }]);
         }
     }
     match explicit {
         Some(repo) if mounts.contains(&repo) => Ok(vec![mount_target(&repo)]),
+        Some(repo) if in_mount(&repo) => Ok(vec![subdirectory_target(&repo)?]),
         Some(_) => Ok(vec![SearchTarget {
             prefix: None,
             repo: resolve_repo(ctx, args)?,
@@ -425,6 +449,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_subdirectory_of_an_attached_repository_keeps_root_relative_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("alpha").join("src")).unwrap();
+        let ctx = ToolCtx {
+            worktree: root.clone(),
+            repository_mounts: Some(Arc::new(std::sync::RwLock::new(vec!["alpha".to_string()]))),
+            ..Default::default()
+        };
+        let mut args = json!({ "query": "x", "repo": "alpha/src/" });
+        let targets = search_targets("search", &ctx, &mut args).unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].prefix.as_deref(), Some("alpha/src"));
+        assert_eq!(
+            targets[0].repo,
+            root.join("alpha").join("src").to_string_lossy()
+        );
+        // find_related takes the same root-relative path a search returned.
+        let mut args = json!({ "repo": "alpha/src", "file_path": "alpha/src/lib.rs", "line": 3 });
+        let targets = search_targets("find_related", &ctx, &mut args).unwrap();
+        assert_eq!(targets[0].prefix.as_deref(), Some("alpha/src"));
+        assert_eq!(args["file_path"], "lib.rs");
+        // A path that leaves the session is still refused.
+        let mut args = json!({ "query": "x", "repo": "alpha/../../outside" });
+        assert!(search_targets("search", &ctx, &mut args).is_err());
+    }
+
+    #[test]
     fn multi_repository_searches_fan_out_and_prefix_paths() {
         let root = std::path::PathBuf::from("/session/root");
         let ctx = ToolCtx {
@@ -457,6 +509,17 @@ mod tests {
         let targets = search_targets("search", &ctx, &mut args).unwrap();
         assert_eq!(repos(&targets).len(), 1);
         assert_eq!(targets[0].prefix.as_deref(), Some("beta"));
+        // Other spellings of the same directory get the same prefix, so
+        // their results resolve from the session root too.
+        for spelling in ["beta/", "./beta"] {
+            let mut args = json!({ "query": "x", "repo": spelling });
+            let targets = search_targets("search", &ctx, &mut args).unwrap();
+            assert_eq!(
+                repos(&targets),
+                [(Some("beta".to_string()), "/session/root/beta".to_string())],
+                "{spelling}"
+            );
+        }
 
         // find_related runs in the repository its file path names, with the
         // path made repository-relative for the index.

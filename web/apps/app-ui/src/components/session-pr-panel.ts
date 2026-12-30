@@ -1571,13 +1571,24 @@ export class TrouveSessionPrPanel extends withSignalTracking(LitElement) {
     this.#setNotice("Updating pull request…", false);
     try {
       const repository = this.#pullRequestRepository(number);
+      const selectedRepository = this.#selectedPrRepository;
       const detail = await services.protocol.actOnSessionPr(sessionId, number, action, repository);
-      if (sessionId !== this.#effectiveSessionId || number !== this.#selectedPrNumber) {
+      // Two attached repositories can share a number, so the selection is
+      // still the same pull request only if its repository is too.
+      if (
+        sessionId !== this.#effectiveSessionId
+        || number !== this.#selectedPrNumber
+        || selectedRepository !== this.#selectedPrRepository
+      ) {
         return false;
       }
       this.#detail = detail;
       const updatedPrs = this.#currentPullRequests().map((pr) =>
-        pr.number === detail.info.number ? detail.info : pr
+        pr.number === detail.info.number
+          && pr.repository === detail.info.repository
+          && pr.host === detail.info.host
+          ? detail.info
+          : pr
       );
       this.#prs = updatedPrs;
       this.#store.value?.replaceSessionPullRequests(sessionId, updatedPrs);

@@ -83,6 +83,7 @@ impl Engine {
             let cache = self.workspace_index_cache.clone();
             let repository = directory.join(name);
             let name = name.clone();
+            let failed_name = name.clone();
             let query = query.clone();
             async move {
                 tokio::task::spawn_blocking(move || {
@@ -105,7 +106,7 @@ impl Engine {
                 })
                 .await
                 .unwrap_or_else(|error| WorkspaceSearchRepository {
-                    repository: String::new(),
+                    repository: failed_name,
                     relevance: None,
                     branch: None,
                     hits: Vec::new(),
@@ -113,11 +114,11 @@ impl Engine {
                 })
             }
         });
-        let mut repositories = futures::future::join_all(runs)
+        let (mut failed, mut repositories): (Vec<_>, Vec<_>) = futures::future::join_all(runs)
             .await
             .into_iter()
             .filter(|repository| !repository.hits.is_empty() || repository.error.is_some())
-            .collect::<Vec<_>>();
+            .partition(|repository| repository.error.is_some());
         repositories.sort_by(|a, b| {
             b.relevance
                 .partial_cmp(&a.relevance)
@@ -130,6 +131,11 @@ impl Engine {
                 .unwrap_or(DEFAULT_REPOSITORY_LIMIT)
                 .max(1),
         );
+        // The limit bounds hits, not failures: a repository that could not
+        // be searched is always reported, or the result would read as a
+        // complete search.
+        failed.sort_by(|a, b| a.repository.cmp(&b.repository));
+        repositories.append(&mut failed);
         Ok(WorkspaceSearchResults {
             query,
             repositories,
@@ -268,7 +274,12 @@ impl Engine {
                     workspace_id: workspace.id.clone(),
                 },
             )?;
-            if !excluded {
+            if excluded {
+                // An excluded repository is never searched, so its index is
+                // not kept in memory either.
+                self.workspace_index_cache
+                    .remove(&Path::new(&workspace.path).join(name).to_string_lossy());
+            } else {
                 self.warm_workspace_indexes(&workspace);
             }
         }

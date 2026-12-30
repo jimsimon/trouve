@@ -1721,8 +1721,15 @@ export class TrouveApp extends withSignalTracking(LitElement) {
   }
 
   #markWorkspaceRead(workspaceId: string): void {
+    // The workspace directory's list also shows the chats of the
+    // single-repository workspaces folded into it.
+    const layout = workspaceDirectoryLayout(readSignal(this.#store.workspaces));
+    const workspaceIds = new Set([
+      workspaceId,
+      ...(layout.directory?.id === workspaceId ? layout.folded.map((folded) => folded.id) : []),
+    ]);
     for (const session of readSignal(this.#store.sessions)) {
-      if (session.workspaceId === workspaceId) this.#store.markSessionRead(session.id);
+      if (workspaceIds.has(session.workspaceId)) this.#store.markSessionRead(session.id);
     }
     this.#workspaceActionMenuId = "";
     this.requestUpdate();

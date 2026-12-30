@@ -1,5 +1,6 @@
 import { ContextConsumer } from "@lit/context";
 import { css, html, LitElement, nothing, type TemplateResult } from "lit";
+import { live } from "lit/directives/live.js";
 
 import {
   appServicesContext,
@@ -40,6 +41,8 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
     .note { color: var(--trouve-text-dim); font-size: 11px; line-height: 1.4; }
     .notice { padding: 6px 8px; border: 1px solid var(--trouve-card-border); border-radius: var(--trouve-radius-sm); color: var(--trouve-text-mid); }
     .notice.error { color: var(--trouve-danger, var(--trouve-text-hi)); }
+    .discard-prompt { display: grid; gap: 6px; }
+    .discard-prompt p { margin: 0; }
     input[type="search"], input[type="text"] { width: 100%; min-height: 28px; padding: 3px 7px; border: 1px solid var(--trouve-border-strong); border-radius: var(--trouve-radius-sm); color: var(--trouve-text); background: var(--trouve-control-bg); font: inherit; }
     button { min-height: 26px; padding: 2px 8px; border: 1px solid var(--trouve-border-strong); border-radius: var(--trouve-radius-sm); color: var(--trouve-text-mid); background: var(--trouve-control-bg); font: inherit; }
     button:not(:disabled) { cursor: pointer; }
@@ -69,6 +72,10 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
   readonly #sessionScope = new ContextConsumer(this, { context: sessionContext, subscribe: true });
 
   #loadedKey = "";
+  #loadedSessionId = "";
+  #loadError = "";
+  /** A detach the server refused because it would delete git-ignored files. */
+  #discardPrompt: { readonly name: string; readonly message: string } | undefined;
   #repositories: readonly ProtocolWorkspaceRepository[] = [];
   #attached: readonly ProtocolSessionRepository[] = [];
   #loading = false;
@@ -114,6 +121,18 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
     }|${this.#workspaceIsDirectory()}`;
     if (key === this.#loadedKey) return;
     this.#loadedKey = key;
+    if (this.#sessionId !== this.#loadedSessionId) {
+      // Another chat: nothing listed for the previous one applies to it.
+      this.#loadedSessionId = this.#sessionId;
+      this.#generation += 1;
+      this.#repositories = [];
+      this.#attached = [];
+      this.#searchResults = undefined;
+      this.#discardPrompt = undefined;
+      this.#loadError = "";
+      this.#notice = "";
+      this.requestUpdate();
+    }
     if (this.#workspaceIsDirectory()) void this.#load();
   }
 
@@ -132,9 +151,11 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
       if (generation !== this.#generation) return;
       this.#repositories = listed.repositories;
       this.#attached = attached;
+      this.#loadError = "";
     } catch (error) {
       if (generation !== this.#generation) return;
-      this.#setNotice(failureMessage(error, "Repositories could not be loaded."), true);
+      // Kept apart from action notices: it clears when a load succeeds.
+      this.#loadError = failureMessage(error, "Repositories could not be loaded.");
     } finally {
       if (generation === this.#generation) {
         this.#loading = false;
@@ -174,12 +195,22 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
     }, `${name} could not be attached.`);
   }
 
-  #detach(name: string): Promise<void> {
+  #detach(name: string, discardIgnored = false): Promise<void> {
     const services = this.#services.value;
     const sessionId = this.#sessionId;
     if (services === undefined || sessionId === "") return Promise.resolve();
+    this.#discardPrompt = undefined;
     return this.#run(`detach:${name}`, async () => {
-      await services.protocol.detachSessionRepository(sessionId, name);
+      try {
+        await services.protocol.detachSessionRepository(sessionId, name, { discardIgnored });
+      } catch (error) {
+        // Ignored files are in no snapshot; deleting them is the user's call.
+        if (error instanceof ProtocolClientError && error.code === "discard_required") {
+          this.#discardPrompt = { name, message: error.message };
+          return "";
+        }
+        throw error;
+      }
       return `${name} is detached. Its branch and work are kept and return when you attach it again.`;
     }, `${name} could not be detached.`);
   }
@@ -278,9 +309,13 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
     );
     return html`
       <div class="surface">
+        ${this.#loadError === ""
+          ? nothing
+          : html`<p class="notice error" role="alert">${this.#loadError}</p>`}
         ${this.#notice === ""
           ? nothing
           : html`<p class=${this.#noticeIsError ? "notice error" : "notice"} role=${this.#noticeIsError ? "alert" : "status"}>${this.#notice}</p>`}
+        ${this.#renderDiscardPrompt()}
         <section class="card" aria-labelledby="repositories-title">
           <header>
             <h3 id="repositories-title">Repositories</h3>
@@ -352,8 +387,31 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
     `;
   }
 
+  #renderDiscardPrompt(): TemplateResult | typeof nothing {
+    const prompt = this.#discardPrompt;
+    if (prompt === undefined) return nothing;
+    return html`
+      <div class="notice error discard-prompt" role="alertdialog" aria-label="Delete ignored files">
+        <p>${prompt.message}</p>
+        <span class="repository-actions">
+          <button type="button" ?disabled=${this.#busy !== ""} @click=${() => void this.#detach(prompt.name, true)}>
+            Delete them and detach
+          </button>
+          <button
+            type="button"
+            @click=${() => {
+              this.#discardPrompt = undefined;
+              this.requestUpdate();
+            }}
+          >Keep attached</button>
+        </span>
+      </div>
+    `;
+  }
+
   #renderRepository(row: RepositoryRow): TemplateResult {
-    const busy = this.#busy !== "";
+    // Rows are stale while a load is in flight, so nothing acts on them.
+    const busy = this.#busy !== "" || this.#loading;
     return html`
       <li class=${row.attached ? "repository attached" : "repository"}>
         <span class="repository-copy">
@@ -368,7 +426,7 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
           <label title="Include this repository in workspace search">
             <input
               type="checkbox"
-              .checked=${!row.searchExcluded}
+              .checked=${live(!row.searchExcluded)}
               ?disabled=${busy}
               @change=${(event: Event) =>
                 void this.#setSearchExcluded(row.name, !(event.currentTarget as HTMLInputElement).checked)}

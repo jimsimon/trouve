@@ -12378,7 +12378,10 @@ impl Engine {
                 .map(|repository| repository.name.clone())
                 .collect(),
         )? {
-            // New in this process, or its repositories changed: index them.
+            // New in this process, or its repositories changed: drop the
+            // indexes of repositories that are gone and index the rest.
+            self.workspace_index_cache
+                .retain_repositories(|repository| Path::new(repository).is_dir());
             self.warm_workspace_indexes(&workspace);
         }
         let query = query.unwrap_or_default();
@@ -12962,6 +12965,11 @@ impl Engine {
             )?;
         }
         self.workspace_list_cache.lock().unwrap().remove(id);
+        if self.store.workspace_kind(id)? == Some(WorkspaceKind::Directory) {
+            // The search indexes belong to the open workspace directory.
+            self.workspace_index_cache.retain_repositories(|_| false);
+            self.workspace_repository_names.lock().unwrap().remove(id);
+        }
         Ok(())
     }
 
