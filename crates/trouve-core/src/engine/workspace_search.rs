@@ -21,6 +21,44 @@ const DEFAULT_SNIPPET_LINES: usize = 6;
 /// Repositories read from one GitHub account before a query is applied.
 const REMOTE_REPOSITORY_LIMIT: u32 = 1000;
 
+/// How long a GitHub listing or code search result is reused.
+const GITHUB_DISCOVERY_TTL: Duration = Duration::from_secs(120);
+/// GitHub allows ten code searches a minute per account. Staying under it
+/// leaves room for the user's own use of the same account.
+const GITHUB_CODE_SEARCHES_PER_MINUTE: usize = 8;
+/// Files returned by one code search.
+const GITHUB_CODE_SEARCH_HITS: u8 = 20;
+
+/// What the engine remembers of its GitHub lookups, per host.
+#[derive(Default)]
+pub(super) struct GithubDiscovery {
+    listings: HashMap<String, (Instant, Vec<RemoteRepository>)>,
+    owners: HashMap<String, (Instant, (String, Vec<String>))>,
+    searches: HashMap<(String, String), (Instant, Vec<crate::github::RemoteCodeHit>)>,
+    recent_searches: HashMap<String, std::collections::VecDeque<Instant>>,
+}
+
+impl GithubDiscovery {
+    /// Count one code search against `host`'s budget, or say how long until
+    /// there is room for one.
+    fn admit_search(&mut self, host: &str, now: Instant) -> Result<(), Duration> {
+        let window = Duration::from_secs(60);
+        let recent = self.recent_searches.entry(host.to_string()).or_default();
+        while recent
+            .front()
+            .is_some_and(|sent| now.duration_since(*sent) >= window)
+        {
+            recent.pop_front();
+        }
+        if recent.len() >= GITHUB_CODE_SEARCHES_PER_MINUTE {
+            let oldest = *recent.front().expect("a full window has an oldest entry");
+            return Err(window.saturating_sub(now.duration_since(oldest)));
+        }
+        recent.push_back(now);
+        Ok(())
+    }
+}
+
 /// What one workspace search asks for.
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceSearchRequest {
@@ -355,12 +393,32 @@ impl Engine {
         let mut repositories = Vec::new();
         let mut failures = Vec::new();
         for (host, token) in accounts {
-            let listed = async {
-                crate::github::GitHubAccount::new(&token, &host)?
-                    .repositories(REMOTE_REPOSITORY_LIMIT)
-                    .await
-            }
-            .await;
+            // A full listing is several requests, and discovery asks for
+            // it often; a recent one is reused.
+            let cached = self
+                .github_discovery
+                .lock()
+                .unwrap()
+                .listings
+                .get(&host)
+                .filter(|(listed, _)| listed.elapsed() < GITHUB_DISCOVERY_TTL)
+                .map(|(_, repositories)| repositories.clone());
+            let listed = match cached {
+                Some(listed) => Ok(listed),
+                None => async {
+                    crate::github::GitHubAccount::new(&token, &host)?
+                        .repositories(REMOTE_REPOSITORY_LIMIT)
+                        .await
+                }
+                .await
+                .inspect(|listed| {
+                    self.github_discovery
+                        .lock()
+                        .unwrap()
+                        .listings
+                        .insert(host.clone(), (Instant::now(), listed.clone()));
+                }),
+            };
             match listed {
                 Ok(listed) => repositories.extend(listed),
                 Err(error) => failures.push(format!("{host}: {error:#}")),
@@ -407,6 +465,190 @@ impl Engine {
             terms.iter().all(|term| haystack.contains(term))
         });
         Ok(repositories)
+    }
+}
+
+impl Engine {
+    /// Whether a GitHub account is signed in to look beyond the workspace
+    /// directory with.
+    pub(super) fn github_discovery_available(&self) -> bool {
+        !self.github_account_tokens().is_empty()
+    }
+
+    /// Search the code of repositories on GitHub by keyword: everything the
+    /// signed-in accounts own and every organization they belong to. This
+    /// is how a repository that is not cloned can be found by what is in
+    /// it. Results are grouped by repository and say whether the
+    /// repository is already in the workspace directory.
+    ///
+    /// GitHub's search is exact-word, on default branches only, and rate
+    /// limited; the result says so rather than reading as complete.
+    pub(super) async fn search_github_code(
+        &self,
+        workspace_id: &str,
+        keywords: &str,
+    ) -> serde_json::Value {
+        let accounts = self.github_account_tokens();
+        if accounts.is_empty() {
+            return serde_json::json!({
+                "error": "no GitHub account is signed in; sign in under Settings → Integrations",
+            });
+        }
+        let mut hits = Vec::new();
+        let mut errors = Vec::new();
+        for (host, token) in accounts {
+            match self.search_github_host(&host, &token, keywords).await {
+                Ok(found) => hits.extend(found),
+                Err(error) => errors.push(format!("{host}: {error}")),
+            }
+        }
+        // Which of the matched repositories are already cloned here.
+        let local = self
+            .workspace_repositories(workspace_id, None)
+            .await
+            .map(|listed| listed.repositories)
+            .unwrap_or_default();
+        let cloned_as = |hit: &crate::github::RemoteCodeHit| {
+            local
+                .iter()
+                .find(|candidate| {
+                    candidate.remote.as_ref().is_some_and(|remote| {
+                        remote.host.eq_ignore_ascii_case(&hit.host)
+                            && format!("{}/{}", remote.owner, remote.name)
+                                .eq_ignore_ascii_case(&hit.repository)
+                    })
+                })
+                .map(|candidate| candidate.name.clone())
+        };
+        let mut repositories: Vec<serde_json::Value> = Vec::new();
+        for hit in &hits {
+            let matched = serde_json::json!({ "path": hit.path, "lines": hit.fragments });
+            if let Some(entry) = repositories.iter_mut().find(|entry| {
+                entry["repository"] == hit.repository.as_str() && entry["host"] == hit.host.as_str()
+            }) {
+                if let Some(matches) = entry["matches"].as_array_mut() {
+                    matches.push(matched);
+                }
+                continue;
+            }
+            repositories.push(serde_json::json!({
+                "repository": hit.repository,
+                "host": hit.host,
+                "private": hit.private,
+                "cloned_as": cloned_as(hit),
+                "matches": [matched],
+            }));
+        }
+        // Repositories that still have to be cloned come first.
+        repositories.sort_by_key(|entry| !entry["cloned_as"].is_null());
+        let nothing_found = repositories.is_empty();
+        let mut result = serde_json::json!({
+            "keywords": keywords,
+            "repositories": repositories,
+            "note": "Exact-word matches from GitHub, on each repository's default branch. \
+                     A repository with `cloned_as` is already in the workspace directory under \
+                     that name; clone any other with clone_repository (`owner/name`) to read \
+                     or change it. GitHub's code search does not index every repository, so \
+                     finding nothing here does not rule one out.",
+        });
+        if !errors.is_empty() {
+            result["errors"] = errors.into();
+        }
+        // GitHub's index is partial. When it has nothing, the repositories
+        // that are not cloned are named, so one can still be picked by what
+        // it is called.
+        if nothing_found {
+            let (names, more) = self.not_cloned_repository_names(workspace_id).await;
+            if !names.is_empty() {
+                result["not_cloned"] = names.into();
+                if more > 0 {
+                    result["not_cloned_more"] = more.into();
+                }
+            }
+        }
+        result
+    }
+
+    /// Names (`owner/name`) of the most recently pushed repositories on
+    /// GitHub that are not in the workspace directory, and how many more
+    /// there are.
+    async fn not_cloned_repository_names(&self, workspace_id: &str) -> (Vec<String>, usize) {
+        const LISTED: usize = 40;
+        let names = self
+            .remote_repositories(workspace_id, None)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|repository| repository.local_name.is_none())
+            .map(|repository| repository.name_with_owner)
+            .collect::<Vec<_>>();
+        let more = names.len().saturating_sub(LISTED);
+        (names.into_iter().take(LISTED).collect(), more)
+    }
+
+    async fn search_github_host(
+        &self,
+        host: &str,
+        token: &str,
+        keywords: &str,
+    ) -> Result<Vec<crate::github::RemoteCodeHit>, String> {
+        let account =
+            crate::github::GitHubAccount::new(token, host).map_err(|error| format!("{error:#}"))?;
+        let cached_owners = self
+            .github_discovery
+            .lock()
+            .unwrap()
+            .owners
+            .get(host)
+            .filter(|(read, _)| read.elapsed() < GITHUB_DISCOVERY_TTL)
+            .map(|(_, owners)| owners.clone());
+        let (login, organizations) = match cached_owners {
+            Some(owners) => owners,
+            None => {
+                let owners = account
+                    .code_search_owners()
+                    .await
+                    .map_err(|error| format!("{error:#}"))?;
+                self.github_discovery
+                    .lock()
+                    .unwrap()
+                    .owners
+                    .insert(host.to_string(), (Instant::now(), owners.clone()));
+                owners
+            }
+        };
+        let Some(query) = crate::github::code_search_query(keywords, &login, &organizations) else {
+            return Err("no searchable keyword was given".into());
+        };
+        let key = (host.to_string(), query.clone());
+        {
+            let mut discovery = self.github_discovery.lock().unwrap();
+            if let Some((_, hits)) = discovery
+                .searches
+                .get(&key)
+                .filter(|(searched, _)| searched.elapsed() < GITHUB_DISCOVERY_TTL)
+            {
+                return Ok(hits.clone());
+            }
+            if let Err(wait) = discovery.admit_search(host, Instant::now()) {
+                return Err(format!(
+                    "GitHub allows ten code searches a minute; try again in {}s",
+                    wait.as_secs().max(1)
+                ));
+            }
+        }
+        let hits = account
+            .search_code(&query, GITHUB_CODE_SEARCH_HITS)
+            .await
+            .map_err(|error| format!("{error:#}"))?;
+        let mut discovery = self.github_discovery.lock().unwrap();
+        discovery
+            .searches
+            .retain(|_, (searched, _)| searched.elapsed() < GITHUB_DISCOVERY_TTL);
+        discovery
+            .searches
+            .insert(key, (Instant::now(), hits.clone()));
+        Ok(hits)
     }
 }
 
@@ -478,7 +720,9 @@ pub fn search_workspace_spec() -> ToolSpec {
                       relevant repository first; paths start with the repository name. It reads \
                       the user's current checkout of each repository, which can differ from \
                       what you get after attaching: attach the repository and search again \
-                      before relying on a result."
+                      before relying on a result. Repositories on GitHub that are not cloned \
+                      are not covered unless you pass `keywords`: when what you are looking \
+                      for could be in one of the user's other repositories, pass them."
             .into(),
         parameters: serde_json::json!({
             "type": "object",
@@ -486,6 +730,10 @@ pub fn search_workspace_spec() -> ToolSpec {
                 "query": {
                     "type": "string",
                     "description": "Natural language or code query."
+                },
+                "keywords": {
+                    "type": "string",
+                    "description": "One or two exact words that would appear in the code or a file path, such as a product, package, or file name. Also searches the user's GitHub repositories that are not cloned for files containing all of them; results come back under `github`."
                 },
                 "repositories": {
                     "type": "array",
@@ -514,6 +762,93 @@ pub fn search_workspace_spec() -> ToolSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_code_searches_stay_under_the_accounts_limit() {
+        let mut discovery = GithubDiscovery::default();
+        let start = Instant::now();
+        for sent in 0..GITHUB_CODE_SEARCHES_PER_MINUTE {
+            assert!(
+                discovery
+                    .admit_search("github.com", start + Duration::from_secs(sent as u64))
+                    .is_ok()
+            );
+        }
+        // The window is full: the next one is refused and told how long
+        // until the oldest search leaves it.
+        let wait = discovery
+            .admit_search("github.com", start + Duration::from_secs(20))
+            .unwrap_err();
+        assert_eq!(wait, Duration::from_secs(40));
+        // Another host has its own account and its own limit.
+        assert!(
+            discovery
+                .admit_search("github.example.com", start + Duration::from_secs(20))
+                .is_ok()
+        );
+        assert!(
+            discovery
+                .admit_search("github.com", start + Duration::from_secs(61))
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_github_account_discovery_stays_local() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        std::fs::create_dir_all(directory.join("alpha").join(".git")).unwrap();
+        let mut engine = Engine::new(
+            Store::open_in_memory().unwrap(),
+            temp.path().join("data"),
+            &Config {
+                local_enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .with_config_dir(None);
+        // No sign-in of this machine's may leak into the test.
+        engine.secrets = Arc::new(trouve_providers::secrets::FileStore::new(
+            temp.path().join("secrets.json"),
+        ));
+        let engine = Arc::new(engine);
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        let session = engine
+            .create_session(CreateSessionRequest {
+                repositories: Vec::new(),
+                workspace_id: workspace.id.clone(),
+                idempotency_key: None,
+                title: None,
+                base_ref: None,
+                checkout_ref: None,
+                fetch_latest: false,
+            })
+            .await
+            .unwrap();
+
+        assert!(!engine.github_discovery_available());
+        // A query that matches nothing here has nowhere else to look, and
+        // the listing says nothing about GitHub.
+        let listed = engine
+            .handle_repository_tool(
+                &session,
+                "list_repositories",
+                &serde_json::json!({ "query": "cobblemon" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed, serde_json::json!({ "repositories": [] }));
+        // Asked outright, the search says why it cannot run.
+        let searched = engine.search_github_code(&workspace.id, "cobblemon").await;
+        assert!(
+            searched["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("no GitHub account is signed in")),
+            "{searched}"
+        );
+    }
 
     #[test]
     fn search_output_is_prefixed_with_its_repository() {

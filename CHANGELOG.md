@@ -52,6 +52,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   turn (its remote is asked at most every five minutes), and the agent is
   told which ones moved. A repository the chat has edited or committed in is
   never moved.
+- **Finding repositories that are not cloned**: `list_repositories` with a
+  query that matches nothing locally, and `search_workspace` given
+  `keywords`, also search the code of your GitHub repositories and those of
+  every organization you belong to. Matches say which repository they are in
+  and whether it is already cloned. GitHub's code search is exact-word, covers
+  default branches, allows ten searches a minute, and does not index every
+  repository; when it finds nothing, the repositories that are not cloned are
+  listed by name instead.
 - **Pull requests know their local repository**: `PrInfo.local_repository`
   names the workspace-directory repository a pull request belongs to. A chat
   lists only pull requests of repositories it has attached, and the app

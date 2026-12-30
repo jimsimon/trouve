@@ -143,6 +143,11 @@ them.
   therefore a confidentiality grant for every repository under it. A
   per-repository "exclude from search" setting is the control; excluding a
   repository also drops its index from memory.
+- A repository that is not cloned is outside local search. The agent's
+  discovery tools fall back to GitHub's code search, scoped to the signed-in
+  account and every organization it belongs to, and name the repositories
+  that are not cloned when that finds nothing: GitHub's index is partial, so
+  an empty result is never presented as complete.
 - Unattached repositories are search-only. Reading a file attaches the
   repository, so the agent works from its own worktree rather than the
   user's checkout.

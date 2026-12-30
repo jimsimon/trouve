@@ -523,24 +523,25 @@ impl Engine {
         mode: &AgentPersona,
         ctx: &ToolCtx,
         call: &trouve_providers::ToolCallRequest,
-    ) -> Vec<SessionRepository> {
+    ) -> CallAttachments {
         // A call names a handful of paths at most; this bounds a malformed
         // one.
         const MAX_PER_CALL: usize = 4;
+        let mut outcome = CallAttachments::default();
         let Some(mounted) = ctx.mounted_repositories() else {
-            return Vec::new();
+            return outcome;
         };
         if !personas::tool_allowed(mode, "attach_repository") {
-            return Vec::new();
+            return outcome;
         }
         let mut names = referenced_repository_names(&ctx.worktree, &call.name, &call.arguments);
         names.retain(|name| !mounted.contains(name));
         if names.is_empty() {
-            return Vec::new();
+            return outcome;
         }
         let directory = match self.store.workspace(&session.workspace_id) {
             Ok(Some(workspace)) => PathBuf::from(workspace.path),
-            _ => return Vec::new(),
+            _ => return outcome,
         };
         let detached = self
             .store
@@ -549,18 +550,23 @@ impl Engine {
             .into_iter()
             .map(|mount| mount.mount_path)
             .collect::<HashSet<_>>();
-        let mut attached = Vec::new();
         for name in names
             .into_iter()
-            .filter(|name| !detached.contains(name))
             .filter(|name| crate::workspace::repository_path(&directory, name).is_some())
             .take(MAX_PER_CALL)
         {
+            // The user took this repository out of the chat. Bringing it
+            // back because a path mentions it would undo that every time;
+            // the model is told instead, and can attach it deliberately.
+            if detached.contains(&name) {
+                outcome.left_detached.push(name);
+                continue;
+            }
             match self
                 .attach_session_repository_tracked(&session.id, &name, None, None, true)
                 .await
             {
-                Ok((repository, true)) => attached.push(repository),
+                Ok((repository, true)) => outcome.attached.push(repository),
                 Ok((_, false)) => {}
                 // The call itself then fails on the missing directory;
                 // `attach_repository` reports why it cannot be attached.
@@ -572,7 +578,7 @@ impl Engine {
                 ),
             }
         }
-        attached
+        outcome
     }
 
     /// Detach a repository from a multi-repository session. Its work is
@@ -1014,14 +1020,23 @@ impl Engine {
                     })
                 })
                 .collect::<Vec<_>>();
+            let nothing_local = repositories.is_empty();
             let mut listing = serde_json::json!({ "repositories": repositories });
-            // Repositories the account can reach but that are not cloned
-            // yet, so the model can find one to clone.
-            if args
+            let include_remote = args
                 .get("include_remote")
                 .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false)
-            {
+                .unwrap_or(false);
+            // A query that matches no repository here may still name
+            // something in one that is not cloned. GitHub is asked without
+            // being told to: first by name and description, below, then by
+            // what is in the code.
+            let fall_back = !include_remote
+                && nothing_local
+                && text("query").is_some()
+                && self.github_discovery_available();
+            // Repositories the account can reach but that are not cloned
+            // yet, so the model can find one to clone.
+            if include_remote || fall_back {
                 match self
                     .remote_repositories(&session.workspace_id, text("query"))
                     .await
@@ -1044,6 +1059,16 @@ impl Engine {
                     }
                     Err(error) => listing["remote_error"] = error.to_string().into(),
                 }
+            }
+            let named_remotely = listing["not_cloned"]
+                .as_array()
+                .is_some_and(|matches| !matches.is_empty());
+            if fall_back
+                && !named_remotely
+                && let Some(query) = text("query")
+            {
+                listing["github_code_search"] =
+                    self.search_github_code(&session.workspace_id, query).await;
             }
             return Ok(listing);
         }
@@ -1078,6 +1103,22 @@ impl Engine {
                 .map_err(|error| anyhow!(error.to_string()))?;
             let attached = self.session_mount_names_from_store(&session.id)?;
             let mut value = serde_json::to_value(&results)?;
+            // Repositories that are not cloned are outside this search. With
+            // keywords they are searched on GitHub; without, the result says
+            // what it did not cover instead of reading as complete.
+            match text("keywords") {
+                Some(keywords) => {
+                    value["github"] = self
+                        .search_github_code(&session.workspace_id, keywords)
+                        .await;
+                }
+                None if self.github_discovery_available() => {
+                    value["not_searched"] = "Repositories on GitHub that are not cloned into the \
+                                             workspace directory. Pass `keywords` to search them."
+                        .into();
+                }
+                None => {}
+            }
             if let Some(repositories) = value
                 .get_mut("repositories")
                 .and_then(serde_json::Value::as_array_mut)
@@ -1158,7 +1199,10 @@ impl Engine {
              Attached repositories: {attached}\n\n\
              - Call `list_repositories` (optionally with a `query`) to see the repositories \
              available in the workspace directory and `search_workspace` to find which of \
-             them contains something. A repository is attached to this chat automatically \
+             them contains something. Not every repository the user has is cloned here: \
+             before concluding that nothing of theirs covers a question, give \
+             `search_workspace` a couple of `keywords` so their other GitHub repositories \
+             are searched too. A repository is attached to this chat automatically \
              the first time a tool call reads or changes a path under `<repository>/` or a \
              command runs `cd <repository>`; `attach_repository` does it explicitly, for \
              example to start from another branch. A repository that is not in the workspace \
@@ -1261,6 +1305,25 @@ fn repository_instructions(name: &str, worktree: &Path) -> Option<String> {
     })
     .collect::<Vec<_>>();
     (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
+/// What happened to the repositories a tool call referred to but the chat
+/// did not have attached.
+#[derive(Default)]
+pub(super) struct CallAttachments {
+    pub(super) attached: Vec<SessionRepository>,
+    /// In the workspace directory, but detached from this chat by the user.
+    pub(super) left_detached: Vec<String>,
+}
+
+/// What the model is told when a call referred to a repository the user
+/// detached: why its files are not there, and how to get them back.
+pub(super) fn detached_repository_note(name: &str) -> String {
+    format!(
+        "\n\n[Repository `{name}` is in the workspace directory, but the user detached it from \
+         this chat, so it was not attached again for this call. If the task needs it, call \
+         `attach_repository`; its branch and work come back with it.]"
+    )
 }
 
 /// What the model is told when a tool call attached a repository on its own:
@@ -1374,7 +1437,12 @@ pub fn list_repositories_spec() -> ToolSpec {
         description: "List the git repositories in the workspace directory this chat works \
                       across, with each one's remote, branches, README summary, and whether it \
                       is already attached to this chat. Pass `query` to match on name, remote \
-                      owner/name, or README text."
+                      owner/name, or README text. When a query matches nothing here, the \
+                      user's GitHub repositories that are not cloned are checked too: by name \
+                      and description (`not_cloned`) and by what is in their code \
+                      (`github_code_search`). GitHub does not index every repository's code, \
+                      so when that finds nothing it names the repositories that are not \
+                      cloned; one may still be the right one by its name."
             .into(),
         parameters: serde_json::json!({
             "type": "object",

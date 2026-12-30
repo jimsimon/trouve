@@ -3774,6 +3774,9 @@ pub struct Engine {
     /// One lock per repository for git operations that change its shared
     /// state on behalf of any session (ADR 0059).
     repository_git_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    /// GitHub lookups for repositories that are not cloned: listings and
+    /// code searches, cached and budgeted.
+    github_discovery: Mutex<workspace_search::GithubDiscovery>,
     /// When each repository's base was last fetched to refresh a worktree,
     /// so consecutive turns do not each wait on the network.
     repository_refresh_fetches: Mutex<HashMap<String, Instant>>,
@@ -4442,6 +4445,7 @@ impl Engine {
             workspace_list_cache: Mutex::new(HashMap::new()),
             workspace_repository_names: Mutex::new(HashMap::new()),
             repository_git_locks: Mutex::new(HashMap::new()),
+            github_discovery: Mutex::new(workspace_search::GithubDiscovery::default()),
             repository_refresh_fetches: Mutex::new(HashMap::new()),
             refreshed_repositories: Mutex::new(HashMap::new()),
             session_mount_names: Mutex::new(HashMap::new()),
@@ -20463,17 +20467,20 @@ impl Engine {
     ) -> Result<(String, Vec<trouve_providers::ToolImage>)> {
         // Decided without awaiting: a single-repository session, which
         // includes every review session, goes straight to the call.
-        let attached = if ctx.repository_mounts.is_some() && !cancel.is_cancelled() {
+        let repositories = if ctx.repository_mounts.is_some() && !cancel.is_cancelled() {
             self.attach_repositories_for_call(session, mode, ctx, call)
                 .await
         } else {
-            Vec::new()
+            repositories::CallAttachments::default()
         };
         let (mut content, images) = self
             .run_tool_call(session, thread, turn, mode, ctx, call, cancel)
             .await?;
-        for repository in &attached {
+        for repository in &repositories.attached {
             content.push_str(&repositories::attached_repository_note(repository));
+        }
+        for name in &repositories.left_detached {
+            content.push_str(&repositories::detached_repository_note(name));
         }
         Ok((content, images))
     }
@@ -27688,8 +27695,10 @@ mod tests {
             .detach_session_repository(&session.id, "beta", false)
             .await
             .unwrap();
-        read("call-4", "beta/README.md", &mode).await;
+        let refused = read("call-4", "beta/README.md", &mode).await;
         assert_eq!(attached(), ["alpha"]);
+        // The model is told why the files are not there.
+        assert!(refused.contains("the user detached it"), "{refused}");
     }
 
     #[tokio::test]

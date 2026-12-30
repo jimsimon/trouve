@@ -941,6 +941,142 @@ pub(crate) struct PullRequestWithHeadRepository {
 /// A GitHub client scoped to an authenticated account rather than a repo.
 pub struct GitHubAccount {
     graphql: GitHubGraphql,
+    rest: Octocrab,
+}
+
+/// One file GitHub's code search matched, with the lines around each match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteCodeHit {
+    pub host: String,
+    /// `owner/name`.
+    pub repository: String,
+    pub private: bool,
+    pub path: String,
+    /// Browser URL of the file at the matched commit.
+    pub url: String,
+    pub fragments: Vec<String>,
+}
+
+/// The query for a keyword search of the code a signed-in account can
+/// reach: its own repositories and those of every organization it belongs
+/// to. Without owners the search would cover all of GitHub.
+///
+/// `keywords` come from a model. They are reduced to plain words, so one can
+/// neither add a qualifier that widens the search to someone else's code
+/// nor an operator; every word has to appear in a matching file or its path.
+/// `None` when nothing searchable is left.
+pub fn code_search_query(keywords: &str, login: &str, organizations: &[String]) -> Option<String> {
+    const MAX_WORDS: usize = 6;
+    // GitHub rejects more than 256 characters of search terms.
+    const MAX_TERM_CHARS: usize = 200;
+    let mut terms = String::new();
+    for word in keywords
+        .split_whitespace()
+        .filter(|word| !word.contains(':'))
+        .map(|word| {
+            word.chars()
+                .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '+' | '#'))
+                .collect::<String>()
+        })
+        .filter(|word| !word.is_empty() && !matches!(word.as_str(), "AND" | "OR" | "NOT"))
+        .take(MAX_WORDS)
+    {
+        if terms.len() + word.len() + 1 > MAX_TERM_CHARS {
+            break;
+        }
+        if !terms.is_empty() {
+            terms.push(' ');
+        }
+        terms.push_str(&word);
+    }
+    if terms.is_empty() || login.is_empty() {
+        return None;
+    }
+    let mut query = format!("{terms} in:file,path user:{login}");
+    for organization in organizations {
+        query.push_str(&format!(" org:{organization}"));
+    }
+    Some(query)
+}
+
+#[derive(Deserialize)]
+struct CodeSearchResponse {
+    #[serde(default)]
+    items: Vec<CodeSearchItem>,
+}
+
+#[derive(Deserialize)]
+struct CodeSearchItem {
+    path: String,
+    #[serde(default)]
+    html_url: String,
+    repository: CodeSearchRepository,
+    #[serde(default)]
+    text_matches: Vec<CodeSearchTextMatch>,
+}
+
+#[derive(Deserialize)]
+struct CodeSearchRepository {
+    full_name: String,
+    #[serde(default)]
+    private: bool,
+}
+
+#[derive(Deserialize)]
+struct CodeSearchTextMatch {
+    #[serde(default)]
+    fragment: String,
+}
+
+#[derive(Deserialize)]
+struct GraphqlViewerOwnersData {
+    viewer: GraphqlViewerOwners,
+}
+
+#[derive(Deserialize)]
+struct GraphqlViewerOwners {
+    login: String,
+    organizations: GraphqlOrganizationLogins,
+}
+
+#[derive(Deserialize)]
+struct GraphqlOrganizationLogins {
+    #[serde(default)]
+    nodes: Vec<Option<GraphqlOrganizationLogin>>,
+}
+
+#[derive(Deserialize)]
+struct GraphqlOrganizationLogin {
+    login: String,
+}
+
+const VIEWER_OWNERS_QUERY: &str = r#"
+query {
+  viewer {
+    login
+    organizations(first: 100) { nodes { login } }
+  }
+}
+"#;
+
+fn code_search_hits(host: &str, response: CodeSearchResponse) -> Vec<RemoteCodeHit> {
+    response
+        .items
+        .into_iter()
+        .map(|item| RemoteCodeHit {
+            host: host.to_string(),
+            repository: item.repository.full_name,
+            private: item.repository.private,
+            path: item.path,
+            url: item.html_url,
+            fragments: item
+                .text_matches
+                .into_iter()
+                .map(|matched| matched.fragment)
+                .filter(|fragment| !fragment.trim().is_empty())
+                .collect(),
+        })
+        .collect()
 }
 
 /// Per-host dashboard state retained by the server between poll ticks.
@@ -3349,9 +3485,63 @@ fn pr_subject_ids(detail: &PrDetail) -> HashSet<&str> {
 
 impl GitHubAccount {
     pub fn new(token: &str, host: &str) -> Result<Self> {
+        let mut rest = Octocrab::builder().personal_token(token.to_string());
+        if host != GITHUB_COM {
+            // GitHub Enterprise Server exposes the REST API under /api/v3.
+            rest = rest
+                .base_uri(format!("https://{host}/api/v3"))
+                .context("enterprise API base URI")?;
+        }
         Ok(Self {
             graphql: GitHubGraphql::new(token, host)?,
+            rest: rest.build().context("building GitHub client")?,
         })
+    }
+
+    /// The signed-in login and every organization it belongs to: the owners
+    /// whose code this account's searches cover.
+    pub async fn code_search_owners(&self) -> Result<(String, Vec<String>)> {
+        let response: GraphqlViewerOwnersData = self
+            .graphql
+            .client
+            .graphql(&serde_json::json!({ "query": VIEWER_OWNERS_QUERY }))
+            .await
+            .context("listing GitHub organizations through GraphQL")?;
+        Ok((
+            response.viewer.login,
+            response
+                .viewer
+                .organizations
+                .nodes
+                .into_iter()
+                .flatten()
+                .map(|organization| organization.login)
+                .collect(),
+        ))
+    }
+
+    /// Keyword search of the code this account can reach, on each
+    /// repository's default branch. `query` comes from
+    /// [`code_search_query`]. GitHub allows ten of these a minute per
+    /// account; the caller budgets them.
+    pub async fn search_code(&self, query: &str, limit: u8) -> Result<Vec<RemoteCodeHit>> {
+        let mut headers = reqwest::header::HeaderMap::new();
+        // Ask for the matching lines, not only which file matched.
+        headers.insert(
+            reqwest::header::ACCEPT,
+            reqwest::header::HeaderValue::from_static("application/vnd.github.text-match+json"),
+        );
+        let per_page = limit.clamp(1, 100).to_string();
+        let response: CodeSearchResponse = self
+            .rest
+            .get_with_headers(
+                "/search/code",
+                Some(&[("q", query), ("per_page", per_page.as_str())]),
+                Some(headers),
+            )
+            .await
+            .context("searching code on GitHub")?;
+        Ok(code_search_hits(&self.graphql.host, response))
     }
 
     pub async fn dashboard_prs(
@@ -4383,6 +4573,58 @@ mod tests {
             assert_eq!(remote_url_without_credentials(unchanged), unchanged);
         }
         assert_eq!(parse_remote("/local/path/repo.git"), None);
+    }
+
+    #[test]
+    fn code_search_is_confined_to_the_account_and_its_organizations() {
+        let organizations = ["acme".to_string(), "widgets-inc".to_string()];
+        assert_eq!(
+            code_search_query("cobblemon fakemon", "octocat", &organizations).as_deref(),
+            Some("cobblemon fakemon in:file,path user:octocat org:acme org:widgets-inc")
+        );
+        // A word cannot smuggle in a qualifier or an operator: either would
+        // reach code outside the account or change what the search means.
+        assert_eq!(
+            code_search_query(
+                "\"lasers-fakemon\" OR user:torvalds repo:evil/x pack.toml",
+                "octocat",
+                &[]
+            )
+            .as_deref(),
+            Some("lasers-fakemon pack.toml in:file,path user:octocat")
+        );
+        assert_eq!(code_search_query("org:acme :", "octocat", &[]), None);
+        assert_eq!(code_search_query("cobblemon", "", &[]), None);
+    }
+
+    #[test]
+    fn code_search_results_keep_the_matching_lines() {
+        let response: CodeSearchResponse = serde_json::from_value(serde_json::json!({
+            "total_count": 1,
+            "incomplete_results": false,
+            "items": [{
+                "name": "lasers-fakemon-pack.pw.toml",
+                "path": "packs/cobblemon/mods/lasers-fakemon-pack.pw.toml",
+                "html_url": "https://github.com/octocat/modpacks/blob/abc/packs/cobblemon/mods/lasers-fakemon-pack.pw.toml",
+                "repository": { "full_name": "octocat/modpacks", "private": true },
+                "text_matches": [
+                    { "fragment": "name = \"Laser's Fakemon Pack\"", "property": "content" },
+                    { "fragment": "  ", "property": "content" }
+                ]
+            }]
+        }))
+        .unwrap();
+        assert_eq!(
+            code_search_hits("github.com", response),
+            [RemoteCodeHit {
+                host: "github.com".into(),
+                repository: "octocat/modpacks".into(),
+                private: true,
+                path: "packs/cobblemon/mods/lasers-fakemon-pack.pw.toml".into(),
+                url: "https://github.com/octocat/modpacks/blob/abc/packs/cobblemon/mods/lasers-fakemon-pack.pw.toml".into(),
+                fragments: vec!["name = \"Laser's Fakemon Pack\"".into()],
+            }]
+        );
     }
 
     #[test]
