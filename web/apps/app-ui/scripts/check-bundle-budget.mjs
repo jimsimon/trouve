@@ -94,10 +94,13 @@ const entryLimit = mode === "desktop" ? 856_000 : 850_000;
 // selection, and the Details pane's repository list, bringing them to
 // 3,364,390 B and 3,349,537 B. Protocol 9.14's detach option, the Repos
 // tab's discard prompt and per-chat reset, and pull-request reconciliation by
-// repository bring them to 3,366,591 B and 3,351,744 B. Preserve less
+// repository bring them to 3,366,591 B and 3,351,744 B. Protocol 9.15's
+// `local_repository`, selecting and listing pull requests by it, and the
+// discard prompt's binding to its chat bring them to 3,368,620 B and
+// 3,353,773 B. Preserve less
 // than 2 kB of headroom for each. Entry, worker, and largest-chunk budgets
 // below still prevent one bundle from hiding in the aggregate.
-const totalJavaScriptLimit = mode === "desktop" ? 3_368_000 : 3_353_000;
+const totalJavaScriptLimit = mode === "desktop" ? 3_370_000 : 3_355_000;
 // beautiful-mermaid 1.1 with elk.bundled emits 1,524,273 B (469 kB gzipped).
 // Preserve less than 6 kB of headroom.
 const diagramEngineLimit = 1_530_000;

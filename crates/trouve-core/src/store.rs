@@ -18505,6 +18505,81 @@ impl Store {
         .map_err(Into::into)
     }
 
+    /// Every distinct snapshot a session holds for one mount: its entries in
+    /// the session's checkpoints and its attach baseline.
+    pub fn mount_snapshot_commits(
+        &self,
+        session_id: &str,
+        mount_path: &str,
+    ) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut statement = conn.prepare(
+            "SELECT checkpoint_commits.commit_hash
+             FROM checkpoint_commits
+             JOIN checkpoints ON checkpoints.id = checkpoint_commits.checkpoint_id
+             WHERE checkpoints.session_id = ?1 AND checkpoint_commits.mount_path = ?2
+             UNION
+             SELECT baseline_commit FROM session_repositories
+             WHERE session_id = ?1 AND mount_path = ?2 AND baseline_commit != ''",
+        )?;
+        let rows = statement.query_map(params![session_id, mount_path], |row| row.get(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// The earliest checkpoint in a session's history that records a mount.
+    /// Truncating history removes later checkpoints first, so this one
+    /// outlives every other that refers to the same snapshot.
+    pub fn earliest_mount_checkpoint_id(
+        &self,
+        session_id: &str,
+        mount_path: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT checkpoints.id
+             FROM checkpoint_commits
+             JOIN checkpoints ON checkpoints.id = checkpoint_commits.checkpoint_id
+             WHERE checkpoints.session_id = ?1 AND checkpoint_commits.mount_path = ?2
+             ORDER BY checkpoints.seq LIMIT 1",
+            params![session_id, mount_path],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Make a session's whole history refer to `snapshot` for a mount the
+    /// session never changed, after its worktree followed its base branch:
+    /// every checkpoint entry and the attach baseline, anchored under
+    /// `checkpoint_id`. An untouched repository has one state at any point
+    /// of the session's history, the base branch's, so undo and fork must
+    /// not bring an older copy of the base back.
+    pub fn move_mount_history(
+        &self,
+        session_id: &str,
+        mount_path: &str,
+        checkpoint_id: &str,
+        snapshot: &str,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE checkpoint_commits SET commit_hash = ?3
+             WHERE mount_path = ?2 AND checkpoint_id IN
+               (SELECT id FROM checkpoints WHERE session_id = ?1)",
+            params![session_id, mount_path, snapshot],
+        )?;
+        tx.execute(
+            "UPDATE session_repositories
+             SET baseline_checkpoint_id = ?3, baseline_commit = ?4
+             WHERE session_id = ?1 AND mount_path = ?2",
+            params![session_id, mount_path, checkpoint_id, snapshot],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Every per-mount checkpoint commit a session has recorded.
     pub fn session_checkpoint_commit_ids(&self, session_id: &str) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();

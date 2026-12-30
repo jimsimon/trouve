@@ -41,9 +41,22 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   keeps. Detaching is refused while any exist, lists them, and proceeds only
   when told to discard them (`discard_ignored`, error code
   `discard_required`); it is also refused while the chat has running
-  background jobs. An agent's `detach_repository` now passes the permission
-  gate like any other mutation. Protocol compatibility advances to 9.14
-  (additive).
+  background jobs. Detaching is done from the Repos tab; agents have no tool
+  for it. Protocol compatibility advances to 9.14 (additive).
+- **Repositories attach themselves**: in a chat across repositories, reading
+  or changing a path under `<repository>/`, or running `cd <repository>`,
+  attaches that repository first. `attach_repository` remains for choosing a
+  base branch. A repository you detached is not brought back this way.
+- **Unchanged repositories stay current**: a repository a chat has attached
+  but not changed is fast-forwarded to its base branch at the start of a
+  turn (its remote is asked at most every five minutes), and the agent is
+  told which ones moved. A repository the chat has edited or committed in is
+  never moved.
+- **Pull requests know their local repository**: `PrInfo.local_repository`
+  names the workspace-directory repository a pull request belongs to. A chat
+  lists only pull requests of repositories it has attached, and the app
+  selects by that name, which stays unique where two GitHub hosts each have
+  an `owner/name`. Protocol compatibility advances to 9.15 (additive).
 
 - **One place for chats**: with a workspace directory registered, the
   navigation lists chats instead of workspaces. Chats of repositories you had
@@ -52,10 +65,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   registered elsewhere keep their chats under Other repositories. Opening a
   chat from the pull-request inbox attaches that pull request's repository on
   its branch.
-- **Repository index cost and agent detach**: the Repos tab shows each
-  repository's indexed files, chunks, memory, and refresh time, agents can
-  detach a repository with `detach_repository`, and HTTPS clones from a
-  signed-in GitHub host use that account.
+- **Repository index cost**: the Repos tab shows each repository's indexed
+  files, chunks, memory, and refresh time, and HTTPS clones from a signed-in
+  GitHub host use that account.
 
 ### Fixed
 
@@ -80,6 +92,18 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   out of the repository is not read; a clone that fails or is cancelled
   leaves nothing behind; an emptied workspace directory can be reopened; and
   the GitHub repository list is no longer limited to the first hundred.
+- **Changes compared with a moving base**: the Changes diff compared a
+  chat's worktree with the tip of its base branch, so every commit the base
+  gained after the chat started (another chat fetching, or your own pull)
+  showed up as if the chat had undone it. It now compares with the commit
+  the chat's branch started from. The whole-session patch names the
+  repository in each path.
+- **Branches left behind by deleted chats**: deleting a chat left its
+  `trouve/...` branch in each repository even when it never committed
+  there. A branch with no commits of its own is now deleted with the chat.
+- **Git commands and inherited `GIT_DIR`**: a server started from a git hook
+  or `rebase --exec` could run its git commands against that other
+  repository. They now ignore the inherited repository location.
 - **Duplicated tool rows on Claude Code threads**: Claude reports each tool it
   calls through Trouve's tool bridge in its own stream as well, and both
   records became rows in the chat. The call now has the one row its execution

@@ -57,11 +57,17 @@ pub(super) fn clone_into_workspace(
     // leading dot is never listed as a repository, so a clone that fails,
     // is cancelled, or is killed half-way leaves nothing attachable behind
     // and the name free for the next attempt.
+    //
+    // The staging directory is created here, and creating fails if the path
+    // exists: whatever is removed on failure is this call's own, never
+    // something a previous process left under the same name.
     let staging = workspace_dir.join(format!(
         ".trouve-clone-{name}-{}-{}",
         std::process::id(),
         CLONE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
+    std::fs::create_dir(&staging)
+        .map_err(|error| format!("reserving a staging directory for the clone: {error}"))?;
     let cloned = crate::git::clone_repository(&source.url, &staging, authorization, cancel)
         .map_err(|error| format!("{error:#}"))
         .and_then(|()| {

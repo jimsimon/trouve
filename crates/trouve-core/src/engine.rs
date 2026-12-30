@@ -3774,6 +3774,12 @@ pub struct Engine {
     /// One lock per repository for git operations that change its shared
     /// state on behalf of any session (ADR 0059).
     repository_git_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    /// When each repository's base was last fetched to refresh a worktree,
+    /// so consecutive turns do not each wait on the network.
+    repository_refresh_fetches: Mutex<HashMap<String, Instant>>,
+    /// Repositories brought up to their base branch at the start of each
+    /// session's current turn, for that turn's prompt.
+    refreshed_repositories: Mutex<HashMap<String, Vec<String>>>,
     /// Attached repository names per multi-repository session, shared with
     /// every live tool context of that session so a repository attached
     /// mid-turn is immediately visible to later tool calls.
@@ -4436,6 +4442,8 @@ impl Engine {
             workspace_list_cache: Mutex::new(HashMap::new()),
             workspace_repository_names: Mutex::new(HashMap::new()),
             repository_git_locks: Mutex::new(HashMap::new()),
+            repository_refresh_fetches: Mutex::new(HashMap::new()),
+            refreshed_repositories: Mutex::new(HashMap::new()),
             session_mount_names: Mutex::new(HashMap::new()),
             workspace_index_cache: Arc::new(trouve_search::mcp::IndexCache::unbounded(vec![
                 trouve_search::types::ContentType::Code,
@@ -9876,7 +9884,16 @@ impl Engine {
                     &intent.owner,
                     &intent.repository,
                 ) else {
-                    return;
+                    // Its repository is not attached any more. That holds
+                    // back this one intent, not the chat's other
+                    // repositories.
+                    self.defer_or_expire_session_pr_verification(
+                        &intent,
+                        PR_VERIFICATION_FAILURE_EVIDENCE,
+                        Some(MAX_SESSION_PR_NOT_FOUND_ATTEMPTS),
+                        false,
+                    );
+                    continue;
                 };
                 let Ok(permit) = tokio::time::timeout(
                     SESSION_PR_LEGACY_EVIDENCE_LOCK_TIMEOUT,
@@ -9968,7 +9985,13 @@ impl Engine {
                         &intent.owner,
                         &intent.repository,
                     ) else {
-                        return;
+                        self.defer_or_expire_session_pr_verification(
+                            &intent,
+                            PR_VERIFICATION_FAILURE_EVIDENCE,
+                            Some(MAX_SESSION_PR_NOT_FOUND_ATTEMPTS),
+                            false,
+                        );
+                        continue;
                     };
                     if intent.branch != session.branch {
                         self.discard_session_pr_verification_with_backoff(
@@ -16436,6 +16459,8 @@ impl Engine {
             .store
             .workspace(&session.workspace_id)?
             .context("workspace vanished")?;
+        self.refresh_untouched_repositories(&session, &thread.id, &cancel)
+            .await;
         let scope = Scope::Thread(thread.id.clone());
         let worktree = PathBuf::from(&session.worktree_path);
         let canonical_worktree = worktree.canonicalize()?;
@@ -21183,17 +21208,26 @@ impl Engine {
                 // A chat across repositories has one checkpoint commit per
                 // repository: the child gets each attached repository at
                 // its commit.
-                let commits = self.store.current_checkpoint_commits(&session.id)?;
-                let attached = self
+                // A repository attached after the checkpoint an undo returned
+                // to has no entry there; it is at its attach baseline, as a
+                // restore leaves it.
+                let recorded = self
                     .store
-                    .session_mounts(&session.id)?
+                    .current_checkpoint_commits(&session.id)?
                     .into_iter()
-                    .map(|mount| mount.mount_path)
-                    .collect::<HashSet<_>>();
-                let commits = commits
-                    .into_iter()
-                    .filter(|(name, _)| attached.contains(name))
-                    .collect::<Vec<_>>();
+                    .collect::<HashMap<_, _>>();
+                let mut commits = Vec::new();
+                for mount in self.store.session_mounts(&session.id)? {
+                    let commit = match recorded.get(&mount.mount_path) {
+                        Some(commit) => Some(commit.clone()),
+                        None => self
+                            .store
+                            .mount_baseline_commit(&session.id, &mount.mount_path)?,
+                    };
+                    if let Some(commit) = commit {
+                        commits.push((mount.mount_path, commit));
+                    }
+                }
                 let child_session = self
                     .create_directory_session_at(session, title, commits)
                     .await
@@ -27406,6 +27440,25 @@ mod tests {
         checkpoint().await.unwrap();
         engine.restore_checkpoint_by_id(&second).await.unwrap();
         assert!(!root.join("beta").join("b.txt").exists());
+        // The repository is still attached, at its baseline, though the
+        // checkpoint the undo returned to does not mention it. A session
+        // spawned now gets it too.
+        let spawned = engine
+            .handle_spawn_tool(
+                &session,
+                &thread,
+                personas::find_persona(&personas::builtin_personas(), "code").unwrap(),
+                "spawn_session",
+                &serde_json::json!({ "prompt": "look at both", "title": "After undo" }),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            spawned["repositories"],
+            serde_json::json!(["alpha", "beta"]),
+            "{spawned}"
+        );
 
         // New work replaces the undone history, including the checkpoint
         // that recorded the attach. The baseline has to outlive it.
@@ -27637,6 +27690,189 @@ mod tests {
             .unwrap();
         read("call-4", "beta/README.md", &mode).await;
         assert_eq!(attached(), ["alpha"]);
+    }
+
+    #[tokio::test]
+    async fn untouched_repositories_follow_their_base_branch() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        init_engine_test_repo(&directory.join("alpha"));
+        init_engine_test_repo(&directory.join("beta"));
+        let store = Store::open_in_memory().unwrap();
+        let engine = Arc::new(
+            Engine::new(
+                store.clone(),
+                temp.path().join("data"),
+                &Config {
+                    local_enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .with_config_dir(None),
+        );
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        let session = engine
+            .create_session(CreateSessionRequest {
+                repositories: vec!["alpha".into(), "beta".into()],
+                workspace_id: workspace.id.clone(),
+                idempotency_key: None,
+                title: None,
+                base_ref: None,
+                checkout_ref: None,
+                fetch_latest: false,
+            })
+            .await
+            .unwrap();
+        let root = PathBuf::from(&session.worktree_path);
+        let thread = engine
+            .create_thread(CreateThreadRequest {
+                session_id: session.id.clone(),
+                title: None,
+                mode: Some("code".into()),
+                model: None,
+                model_options: serde_json::Map::new(),
+                permission_mode: Some(trouve_protocol::PermissionMode::Yolo),
+            })
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        // The base branch of a repository gains a commit in the user's own
+        // checkout, as a pull would bring.
+        let base_gains = |repository: &str, file: &str| {
+            std::fs::write(directory.join(repository).join(file), "upstream\n").unwrap();
+            for args in [
+                &["add", file][..],
+                &[
+                    "-c",
+                    "user.name=trouve test",
+                    "-c",
+                    "user.email=trouve@example.invalid",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "base moves on",
+                ],
+            ] {
+                let mut command = std::process::Command::new("git");
+                command.arg("-C").arg(directory.join(repository)).args(args);
+                assert!(
+                    trouve_process::output(&mut command)
+                        .unwrap()
+                        .status
+                        .success()
+                );
+            }
+        };
+        let refresh = || {
+            let (engine, session, thread_id, cancel) = (
+                engine.clone(),
+                engine.get_session(&session.id).unwrap(),
+                thread.id.clone(),
+                cancel.clone(),
+            );
+            async move {
+                engine
+                    .refresh_untouched_repositories(&session, &thread_id, &cancel)
+                    .await;
+            }
+        };
+
+        // The chat changes alpha and only looks at beta.
+        std::fs::write(root.join("alpha").join("a.txt"), "mine").unwrap();
+        let first = engine
+            .maybe_checkpoint(&session, &thread, 1, &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        base_gains("alpha", "up.txt");
+        base_gains("beta", "new.txt");
+        refresh().await;
+
+        // beta follows its base; alpha, which holds the chat's work, stays.
+        assert!(root.join("beta").join("new.txt").exists());
+        assert!(!root.join("alpha").join("up.txt").exists());
+        let live = engine.get_session(&session.id).unwrap();
+        let section = engine
+            .repository_prompt_section(&live, false)
+            .unwrap()
+            .unwrap();
+        assert!(section.contains("Updated to the latest"), "{section}");
+        assert!(
+            section.contains("`beta`")
+                && !section.contains("because this chat has not changed them: `alpha`")
+        );
+
+        // Following the base is not a change of the chat's: nothing new to
+        // show, nothing to checkpoint.
+        let summary = engine.session_diff_summary(&session.id).await.unwrap();
+        assert_eq!(
+            summary
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha/a.txt"]
+        );
+        let anchored = |checkpoint: &str| {
+            store
+                .checkpoint_commits(checkpoint)
+                .unwrap()
+                .into_iter()
+                .collect::<HashMap<_, _>>()
+        };
+        // alpha's uncommitted work is checkpointed again; beta's entry is
+        // carried forward, because its refreshed snapshot describes it.
+        let second = engine
+            .maybe_checkpoint(&session, &thread, 2, &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(anchored(&second)["beta"], anchored(&first)["beta"]);
+
+        // History moved with it, so undo does not bring the old base back:
+        // beta stays current and clean at every point.
+        let start = store.checkpoint_at(&session.id, 0).unwrap().unwrap();
+        for checkpoint in [start.id.as_str(), first.as_str()] {
+            engine.restore_checkpoint_by_id(checkpoint).await.unwrap();
+            assert!(root.join("beta").join("new.txt").exists(), "{checkpoint}");
+            assert!(
+                !git::has_changes(&root.join("beta")).unwrap(),
+                "{checkpoint}"
+            );
+        }
+        assert!(root.join("alpha").join("a.txt").exists());
+        // The snapshot the history now refers to is anchored in git.
+        let snapshot = anchored(&first)["beta"].clone();
+        let mut command = std::process::Command::new("git");
+        command
+            .arg("-C")
+            .arg(directory.join("beta"))
+            .args(["cat-file", "-e", &snapshot]);
+        assert!(
+            trouve_process::output(&mut command)
+                .unwrap()
+                .status
+                .success()
+        );
+
+        // Once the chat has work in beta, beta is the chat's and no longer
+        // follows its base.
+        std::fs::write(root.join("beta").join("b.txt"), "mine too").unwrap();
+        engine
+            .maybe_checkpoint(&session, &thread, 3, &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        base_gains("beta", "newer.txt");
+        refresh().await;
+        assert!(!root.join("beta").join("newer.txt").exists());
+        let live = engine.get_session(&session.id).unwrap();
+        let section = engine
+            .repository_prompt_section(&live, false)
+            .unwrap()
+            .unwrap();
+        assert!(!section.contains("Updated to the latest"), "{section}");
     }
 
     #[tokio::test]

@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -99,5 +101,26 @@ describe("session repositories panel model", () => {
   it("labels a search hit by path and line", () => {
     expect(searchHitLocation({ file_path: "alpha/src/lib.rs", start_line: 12 }))
       .toBe("alpha/src/lib.rs:12");
+  });
+});
+
+describe("detaching with ignored files", () => {
+  const source = readFileSync(
+    new URL("./session-repositories-panel.ts", import.meta.url),
+    "utf8",
+  );
+
+  it("binds the discard confirmation to the chat it was shown for", () => {
+    // The answer to a detach can arrive after the panel moved to another
+    // chat that has a repository of the same name.
+    expect(source).toContain("this.#discardPrompt = { sessionId, name, message: error.message }");
+    expect(source).toContain("if (sessionId !== this.#sessionId) return \"\";");
+    expect(source).toContain("prompt.sessionId !== this.#sessionId) return nothing");
+    expect(source).toContain("this.#detach(prompt.name, true, prompt.sessionId)");
+  });
+
+  it("describes the confirmation and focuses the action that deletes nothing", () => {
+    expect(source).toContain('aria-describedby="discard-prompt-message"');
+    expect(source).toContain('querySelector<HTMLButtonElement>("[data-discard-safe]")?.focus()');
   });
 });

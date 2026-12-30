@@ -1328,6 +1328,8 @@ impl Engine {
             .store
             .workspace(&session.workspace_id)?
             .context("workspace vanished")?;
+        self.refresh_untouched_repositories(&session, &thread.id, &cancel)
+            .await;
         let scope = Scope::Thread(thread.id.clone());
         let worktree = PathBuf::from(&session.worktree_path);
         let canonical_worktree = worktree.canonicalize()?;

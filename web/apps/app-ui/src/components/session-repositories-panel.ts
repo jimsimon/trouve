@@ -73,9 +73,13 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
 
   #loadedKey = "";
   #loadedSessionId = "";
+  #focusedDiscardPrompt: object | undefined;
   #loadError = "";
-  /** A detach the server refused because it would delete git-ignored files. */
-  #discardPrompt: { readonly name: string; readonly message: string } | undefined;
+  /** A detach the server refused because it would delete git-ignored files,
+   * with the chat it was for: confirming acts on that chat and no other. */
+  #discardPrompt:
+    | { readonly sessionId: string; readonly name: string; readonly message: string }
+    | undefined;
   #repositories: readonly ProtocolWorkspaceRepository[] = [];
   #attached: readonly ProtocolSessionRepository[] = [];
   #loading = false;
@@ -113,6 +117,15 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
   }
 
   override updated(): void {
+    // A confirmation that just appeared takes focus, on the action that
+    // deletes nothing, so it cannot be missed or triggered by accident.
+    const prompt = this.#discardPrompt;
+    if (prompt !== this.#focusedDiscardPrompt) {
+      this.#focusedDiscardPrompt = prompt;
+      if (prompt !== undefined) {
+        this.renderRoot.querySelector<HTMLButtonElement>("[data-discard-safe]")?.focus();
+      }
+    }
     // Reload when the chat changes or its attached set changes elsewhere
     // (for example the agent attached a repository during a turn).
     const session = this.#session();
@@ -195,22 +208,28 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
     }, `${name} could not be attached.`);
   }
 
-  #detach(name: string, discardIgnored = false): Promise<void> {
+  #detach(name: string, discardIgnored = false, forSessionId?: string): Promise<void> {
     const services = this.#services.value;
-    const sessionId = this.#sessionId;
-    if (services === undefined || sessionId === "") return Promise.resolve();
+    const sessionId = forSessionId ?? this.#sessionId;
+    // A confirmation only ever applies to the chat that was shown it.
+    if (services === undefined || sessionId === "" || sessionId !== this.#sessionId) {
+      return Promise.resolve();
+    }
     this.#discardPrompt = undefined;
     return this.#run(`detach:${name}`, async () => {
       try {
         await services.protocol.detachSessionRepository(sessionId, name, { discardIgnored });
       } catch (error) {
+        // The panel may show another chat by the time this one answers.
+        if (sessionId !== this.#sessionId) return "";
         // Ignored files are in no snapshot; deleting them is the user's call.
         if (error instanceof ProtocolClientError && error.code === "discard_required") {
-          this.#discardPrompt = { name, message: error.message };
+          this.#discardPrompt = { sessionId, name, message: error.message };
           return "";
         }
         throw error;
       }
+      if (sessionId !== this.#sessionId) return "";
       return `${name} is detached. Its branch and work are kept and return when you attach it again.`;
     }, `${name} could not be detached.`);
   }
@@ -389,16 +408,25 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
 
   #renderDiscardPrompt(): TemplateResult | typeof nothing {
     const prompt = this.#discardPrompt;
-    if (prompt === undefined) return nothing;
+    if (prompt === undefined || prompt.sessionId !== this.#sessionId) return nothing;
     return html`
-      <div class="notice error discard-prompt" role="alertdialog" aria-label="Delete ignored files">
-        <p>${prompt.message}</p>
+      <div
+        class="notice error discard-prompt"
+        role="alertdialog"
+        aria-labelledby="discard-prompt-title"
+        aria-describedby="discard-prompt-message"
+      >
+        <strong id="discard-prompt-title">Delete ignored files in ${prompt.name}?</strong>
+        <p id="discard-prompt-message">${prompt.message}</p>
         <span class="repository-actions">
-          <button type="button" ?disabled=${this.#busy !== ""} @click=${() => void this.#detach(prompt.name, true)}>
-            Delete them and detach
-          </button>
           <button
             type="button"
+            ?disabled=${this.#busy !== ""}
+            @click=${() => void this.#detach(prompt.name, true, prompt.sessionId)}
+          >Delete them and detach</button>
+          <button
+            type="button"
+            data-discard-safe
             @click=${() => {
               this.#discardPrompt = undefined;
               this.requestUpdate();

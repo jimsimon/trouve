@@ -1201,6 +1201,25 @@ pub trait ToolExecutor: Send + Sync {
     async fn evict_worktree(&self, _worktree: &Path) -> Result<(), String> {
         Ok(())
     }
+    /// Bring a repository worktree its session has not changed up to its base
+    /// branch. Returns the worktree's new snapshot when it moved; the caller
+    /// then points the session's history at it.
+    async fn refresh_session_repository_worktree(
+        &self,
+        _request: &SessionRepositoryRefresh,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    /// Re-anchor an existing checkpoint id at `commit` in one repository.
+    async fn move_checkpoint_worktree_ref(
+        &self,
+        _worktree: &Path,
+        _session_id: &str,
+        _checkpoint_id: &str,
+        _commit: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     /// Ids of the background shell jobs started from `worktree` that are
     /// still running.
     fn running_background_jobs(&self, _worktree: &Path) -> Vec<String> {
@@ -1298,6 +1317,21 @@ pub struct ReviewRepositoryHistoryCleanup {
 /// The executor revalidates containment immediately before invoking Git so a
 /// stale or tampered database path cannot turn a read endpoint into an
 /// arbitrary-repository Git invocation.
+/// One attached repository to bring up to its base branch if its session has
+/// not changed it.
+pub struct SessionRepositoryRefresh {
+    pub managed_worktree_root: PathBuf,
+    pub worktree: PathBuf,
+    pub session_id: String,
+    /// Id the new snapshot is anchored under.
+    pub checkpoint_id: String,
+    pub base_ref: String,
+    /// Every snapshot the session has recorded for this repository.
+    pub snapshots: Vec<String>,
+    /// Ask the base branch's remote first.
+    pub fetch: bool,
+}
+
 /// Best effort: a branch that cannot be examined or deleted is simply left,
 /// as every session branch was before.
 fn delete_unused_session_branches(repository: &Path, session_id: &str) {
@@ -4274,6 +4308,51 @@ impl ToolExecutor for LocalToolExecutor {
 
     fn running_background_jobs(&self, worktree: &Path) -> Vec<String> {
         self.jobs.running_jobs(worktree)
+    }
+
+    async fn refresh_session_repository_worktree(
+        &self,
+        request: &SessionRepositoryRefresh,
+    ) -> Result<Option<String>, String> {
+        let (_, worktree) =
+            canonical_managed_path(&request.managed_worktree_root, &request.worktree)?;
+        let session_id = request.session_id.clone();
+        let checkpoint_id = request.checkpoint_id.clone();
+        let base_ref = request.base_ref.clone();
+        let snapshots = request.snapshots.clone();
+        let fetch = request.fetch;
+        tokio::task::spawn_blocking(move || {
+            crate::git::refresh_untouched_worktree(
+                &worktree,
+                &session_id,
+                &checkpoint_id,
+                &base_ref,
+                &snapshots,
+                fetch,
+            )
+        })
+        .await
+        .map_err(|error| format!("repository refresh worker failed: {error}"))?
+        .map_err(|error| format!("{error:#}"))
+    }
+
+    async fn move_checkpoint_worktree_ref(
+        &self,
+        worktree: &Path,
+        session_id: &str,
+        checkpoint_id: &str,
+        commit: &str,
+    ) -> Result<(), String> {
+        let worktree = worktree.to_path_buf();
+        let session_id = session_id.to_string();
+        let checkpoint_id = checkpoint_id.to_string();
+        let commit = commit.to_string();
+        tokio::task::spawn_blocking(move || {
+            crate::git::move_checkpoint_ref(&worktree, &session_id, &checkpoint_id, &commit)
+        })
+        .await
+        .map_err(|error| format!("checkpoint anchor worker failed: {error}"))?
+        .map_err(|error| format!("{error:#}"))
     }
 
     async fn evict_worktree(&self, worktree: &Path) -> Result<(), String> {

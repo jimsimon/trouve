@@ -743,6 +743,144 @@ impl Engine {
             })
     }
 
+    /// At the start of a turn, bring the repositories this chat has attached
+    /// but never changed up to their base branch, so a long-lived chat does
+    /// not keep reading the code as it was when it first looked. The chat's
+    /// history is moved with them: a repository it has not touched has one
+    /// state at every point of that history, its base branch's.
+    ///
+    /// Nothing here can fail the turn. A repository that cannot be reached,
+    /// fast-forwarded, or recorded simply stays where it is.
+    pub(super) async fn refresh_untouched_repositories(
+        &self,
+        session: &Session,
+        thread_id: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) {
+        /// A repository's remote is asked at most this often.
+        const FETCH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+        if !self.session_is_multi_repository(session).unwrap_or(false) {
+            return;
+        }
+        self.refreshed_repositories
+            .lock()
+            .unwrap()
+            .remove(&session.id);
+        // Files must not change under another turn that is reading them.
+        if self
+            .active_threads
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(thread, active_session)| *active_session == session.id && thread != thread_id)
+        {
+            return;
+        }
+        let Ok(mounts) = self.store.session_mounts(&session.id) else {
+            return;
+        };
+        if mounts.is_empty() {
+            return;
+        }
+        let _mutation = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            permit = self.tool_mutation_permit(&session.id) => permit,
+        };
+        let refreshes = mounts.into_iter().map(|mount| async move {
+            let snapshots = self
+                .store
+                .mount_snapshot_commits(&session.id, &mount.mount_path)
+                .ok()?;
+            let fetch = {
+                let mut fetched = self.repository_refresh_fetches.lock().unwrap();
+                let due = fetched
+                    .get(&mount.repository_path)
+                    .is_none_or(|last| last.elapsed() >= FETCH_INTERVAL);
+                if due {
+                    fetched.insert(mount.repository_path.clone(), Instant::now());
+                }
+                due
+            };
+            let repository_lock = self.repository_git_lock(Path::new(&mount.repository_path));
+            let _repository = repository_lock.lock().await;
+            let checkpoint_id = new_id("cp");
+            let worktree = PathBuf::from(&mount.worktree_path);
+            let snapshot = match self
+                .executor
+                .refresh_session_repository_worktree(&crate::tools::SessionRepositoryRefresh {
+                    managed_worktree_root: self.data_dir.join("worktrees"),
+                    worktree: worktree.clone(),
+                    session_id: session.id.clone(),
+                    checkpoint_id: checkpoint_id.clone(),
+                    base_ref: mount.base_ref.clone(),
+                    snapshots,
+                    fetch,
+                })
+                .await
+            {
+                Ok(snapshot) => snapshot?,
+                Err(error) => {
+                    tracing::debug!(
+                        session_id = %session.id,
+                        repository = mount.mount_path,
+                        error,
+                        "could not refresh an attached repository"
+                    );
+                    return None;
+                }
+            };
+            // The earliest checkpoint that records this repository outlives
+            // every other that does, so it carries the anchor from here on.
+            let earliest = self
+                .store
+                .earliest_mount_checkpoint_id(&session.id, &mount.mount_path)
+                .ok()
+                .flatten();
+            if let Err(error) = self.store.move_mount_history(
+                &session.id,
+                &mount.mount_path,
+                &checkpoint_id,
+                &snapshot,
+            ) {
+                // The worktree moved but history did not: the next
+                // checkpoint records the repository as changed.
+                tracing::warn!(
+                    session_id = %session.id,
+                    repository = mount.mount_path,
+                    %error,
+                    "could not move a refreshed repository's history"
+                );
+                return None;
+            }
+            if let Some(earliest) = earliest
+                && let Err(error) = self
+                    .executor
+                    .move_checkpoint_worktree_ref(&worktree, &session.id, &earliest, &snapshot)
+                    .await
+            {
+                tracing::warn!(
+                    session_id = %session.id,
+                    repository = mount.mount_path,
+                    error,
+                    "could not re-anchor a refreshed repository's history"
+                );
+            }
+            Some(mount.mount_path)
+        });
+        let refreshed = futures::future::join_all(refreshes)
+            .await
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        if !refreshed.is_empty() {
+            self.refreshed_repositories
+                .lock()
+                .unwrap()
+                .insert(session.id.clone(), refreshed);
+        }
+    }
+
     /// Rename the session branch in every repository worktree the session
     /// owns. Each rename is idempotent, so a partially applied rename is
     /// completed by replaying it.
@@ -1034,6 +1172,24 @@ impl Engine {
              repository when a tool asks for one.",
             workspace.path, session.branch
         );
+        if let Some(refreshed) = self
+            .refreshed_repositories
+            .lock()
+            .unwrap()
+            .get(&session.id)
+            .filter(|refreshed| !refreshed.is_empty())
+        {
+            section.push_str(&format!(
+                "\n\nUpdated to the latest of their base branch since your last turn, because \
+                 this chat has not changed them: {}. Files you read there earlier may have \
+                 changed.",
+                refreshed
+                    .iter()
+                    .map(|name| format!("`{name}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         if include_workspace_instructions {
             for candidate in [
                 Path::new(&workspace.path).join("AGENTS.md"),

@@ -54,7 +54,13 @@ them.
   the engine has one code path.
 - Repositories are attached on demand; a new chat in the workspace directory
   starts with no mounts. Attaching is a session-lifecycle operation available
-  to every persona, as session creation is.
+  to every persona, as session creation is. It happens on its own the first
+  time a tool call names a path under `<repository>/` or a command runs
+  `cd <repository>`; the explicit tool remains for choosing a base branch.
+- A repository a chat has attached but never changed follows its base
+  branch: at the start of a turn it is fast-forwarded, and the chat's
+  history is moved with it, since such a repository has one state at every
+  point of that history. Once the chat edits or commits there it stays put.
 - The session root is the confinement root for tools, the shell working
   directory, and vendor agent working directory. File-mutation tools reject
   paths that are not inside a mount, so every change the agent makes through
@@ -72,8 +78,11 @@ them.
   both. Files git ignores are in no snapshot, so a detach is refused while
   the worktree holds any unless the caller says to discard them. It is also
   refused while the session has an active turn or running background jobs.
-  Unlike attaching, an agent's detach is a mutation and passes the
-  permission gate.
+  Detaching is the user's action: agents have no tool for it, and a
+  repository the user detached is not attached again automatically.
+- Deleting a chat deletes its branch in every repository where the branch
+  holds no commit of its own; a branch with commits found nowhere else is
+  kept.
 - A title-derived branch rename applies to every attached repository. Each
   rename is idempotent, so a partially applied rename completes on replay; a
   detached repository's branch is renamed when it is attached again.
@@ -81,7 +90,11 @@ them.
 ### Pull requests
 
 - Pull requests belong to one repository. Listing covers every attached
-  repository; mutations name one when several are attached.
+  repository, and only those; mutations name one when several are attached.
+  A pull request carries the local name of its repository, which is what
+  ties it to an attached repository and what a client selects it by.
+- The Changes diff compares a repository with the commit the chat's branch
+  left its base at, not with the base's moving tip.
 - A pull-request-creating tool call is matched to an attached repository by
   the repository it names or, failing that, the repository directory the
   command runs in. A call that names none still runs; it is simply not
@@ -130,9 +143,9 @@ them.
   therefore a confidentiality grant for every repository under it. A
   per-repository "exclude from search" setting is the control; excluding a
   repository also drops its index from memory.
-- Unattached repositories are search-only. Reading a file requires attaching
-  the repository, after which the agent works from its own worktree rather
-  than the user's checkout.
+- Unattached repositories are search-only. Reading a file attaches the
+  repository, so the agent works from its own worktree rather than the
+  user's checkout.
 
 ### Instructions
 

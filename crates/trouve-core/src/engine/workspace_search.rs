@@ -172,13 +172,29 @@ impl Engine {
         let warming = self.workspace_index_warming.clone();
         let cache = self.workspace_index_cache.clone();
         let directory = PathBuf::from(&workspace.path);
+        let store = self.store.clone();
+        let workspace_id = workspace.id.clone();
         let spawned = std::thread::Builder::new()
             .name("trouve-workspace-index".into())
             .spawn(move || {
                 let started = Instant::now();
                 let names = crate::workspace::repository_names(&directory).unwrap_or_default();
                 let mut built = 0;
-                for name in names.iter().filter(|name| !excluded.contains(*name)) {
+                // The setting can change while the pass runs, so it is read
+                // again for each repository, before and after its build: an
+                // index built for a repository excluded meanwhile is dropped.
+                let excluded_now = |name: &String| {
+                    store
+                        .search_excluded_repositories(&workspace_id)
+                        .map_or_else(
+                            |_| excluded.contains(name),
+                            |current| current.contains(name),
+                        )
+                };
+                for name in &names {
+                    if excluded_now(name) {
+                        continue;
+                    }
                     let repository = directory.join(name);
                     match trouve_search::mcp::call_tool(
                         &cache,
@@ -190,6 +206,9 @@ impl Engine {
                             "max_snippet_lines": 0,
                         }),
                     ) {
+                        Ok(_) if excluded_now(name) => {
+                            cache.remove(&repository.to_string_lossy());
+                        }
                         Ok(_) => built += 1,
                         // Not fatal: an empty repository or a missing
                         // embedding model surfaces on the first real search.
