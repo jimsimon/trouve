@@ -34,7 +34,7 @@
     "openapi-fetch": "0.17.0"
   },
   "devDependencies": {
-    "ajv": "8.20.0",
+    "ajv": "8.21.0",
     "openapi-typescript": "7.13.0"
   }
 }
