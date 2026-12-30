@@ -99,10 +99,18 @@ const humanize = (value: string): string => {
   return text === "" ? "Unknown" : `${text[0]?.toUpperCase() ?? ""}${text.slice(1)}`;
 };
 
-/** `owner/name#number`: a pull request's identity within one chat. */
+/** The name a pull request's repository goes by in a chat, and the value
+ * sent as the `repository` selector: the attached repository's own name
+ * when the server reports one, otherwise `owner/name`. The local name stays
+ * unique where two hosts each have an `owner/name`. */
+export const pullRequestSelector = (
+  pr: Pick<ProtocolPrInfo, "repository" | "local_repository">,
+): string => pr.local_repository ?? pr.repository ?? "";
+
+/** `<repository>#number`: a pull request's identity within one chat. */
 export const pullRequestOptionValue = (
-  pr: Pick<ProtocolPrInfo, "repository" | "number">,
-): string => `${pr.repository}#${pr.number}`;
+  pr: Pick<ProtocolPrInfo, "repository" | "local_repository" | "number">,
+): string => `${pullRequestSelector(pr)}#${pr.number}`;
 
 export const parsePullRequestOptionValue = (value: string): [string | undefined, number] => {
   const separator = value.lastIndexOf("#");
@@ -112,8 +120,8 @@ export const parsePullRequestOptionValue = (value: string): [string | undefined,
 
 /** Whether the list needs each pull request's repository spelled out. */
 export const pullRequestsSpanRepositories = (
-  prs: readonly Pick<ProtocolPrInfo, "repository">[],
-): boolean => new Set(prs.map((pr) => pr.repository)).size > 1;
+  prs: readonly Pick<ProtocolPrInfo, "repository" | "local_repository">[],
+): boolean => new Set(prs.map(pullRequestSelector)).size > 1;
 
 const formInput = (form: HTMLFormElement, name: string): string => {
   const control = form.elements.namedItem(name);
@@ -1401,7 +1409,8 @@ export class TrouveSessionPrPanel extends withSignalTracking(LitElement) {
     if (number === this.#selectedPrNumber && this.#selectedPrRepository !== undefined) {
       return this.#selectedPrRepository;
     }
-    return this.#currentPullRequests().find((pr) => pr.number === number)?.repository;
+    const pr = this.#currentPullRequests().find((candidate) => candidate.number === number);
+    return pr === undefined ? undefined : pullRequestSelector(pr);
   }
 
   #currentPullRequests(): readonly ProtocolPrInfo[] {
@@ -1458,7 +1467,7 @@ export class TrouveSessionPrPanel extends withSignalTracking(LitElement) {
     const key = prProjectionKey(selected);
     if (key === this.#loadedPrProjectionKey) return;
     this.#selectedPrNumber = selected?.number;
-    this.#selectedPrRepository = selected?.repository;
+    this.#selectedPrRepository = selected === undefined ? undefined : pullRequestSelector(selected);
     this.#loadedPrProjectionKey = key;
     this.#detailGeneration += 1;
     this.#detail = undefined;
@@ -1528,7 +1537,7 @@ export class TrouveSessionPrPanel extends withSignalTracking(LitElement) {
   #isSelectedPr(pr: ProtocolPrInfo): boolean {
     return pr.number === this.#selectedPrNumber
       && (this.#selectedPrRepository === undefined
-        || pr.repository === this.#selectedPrRepository);
+        || pullRequestSelector(pr) === this.#selectedPrRepository);
   }
 
   async #selectPr(number: number, repository?: string): Promise<void> {
@@ -1640,14 +1649,16 @@ export class TrouveSessionPrPanel extends withSignalTracking(LitElement) {
       const created = await services.protocol.createSessionPr(sessionId, request, repository);
       if (sessionId !== this.#effectiveSessionId) return;
       const prs = [created, ...this.#currentPullRequests().filter((pr) =>
-        pr.number !== created.number || pr.repository !== created.repository
+        pr.number !== created.number
+        || pr.repository !== created.repository
+        || pr.host !== created.host
       )];
       this.#prs = prs;
       this.#store.value?.replaceSessionPullRequests(sessionId, prs);
       form.reset();
       this.#createOpen = false;
       this.#setNotice("Pull request created.", false);
-      await this.#selectPr(created.number, created.repository);
+      await this.#selectPr(created.number, pullRequestSelector(created));
     } catch (cause) {
       this.#setNotice(cause instanceof Error ? cause.message : "The pull request could not be created.", true);
     } finally {

@@ -417,7 +417,10 @@ pub use requests::*;
 // 9.14: detaching a repository accepts `discard_ignored` and is refused with
 // error code `discard_required` while its worktree holds git-ignored files
 // (additive, ADR 0059).
-pub const PROTOCOL_VERSION: &str = "9.14";
+// 9.15: pull requests carry `local_repository`, the workspace-directory
+// repository they belong to and an unambiguous `repository` selector
+// (additive, ADR 0059).
+pub const PROTOCOL_VERSION: &str = "9.15";
 pub const EVENT_CURSOR_HEADER: &str = "x-trouve-event-cursor";
 pub const ERROR_CODE_SESSION_DIFF_TOO_LARGE: &str = "session_diff_too_large";
 /// The request would delete files kept nowhere else and must be repeated with

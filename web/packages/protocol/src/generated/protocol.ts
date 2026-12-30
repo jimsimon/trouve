@@ -4351,6 +4351,14 @@ export interface components {
              */
             last_comment_at?: string | null;
             /**
+             * @description Name of the workspace-directory repository this pull request's
+             *     repository is cloned as, when it is one. It ties the pull request to
+             *     one attached repository of a multi-repository session, and is an
+             *     unambiguous `repository` selector for it: two hosts can each have an
+             *     `owner/name#7`, two directories cannot share a name.
+             */
+            local_repository?: string | null;
+            /**
              * @description GitHub's detailed merge state (`clean`, `blocked`, `behind`, ...).
              *     `clean` means the PR is mergeable and all required checks and reviews
              *     permit merging. None when unavailable or still unknown.

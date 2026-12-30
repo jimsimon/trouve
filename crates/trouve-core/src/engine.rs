@@ -10455,11 +10455,44 @@ impl Engine {
         workspace_ids: &HashSet<String>,
         linked_urls: &HashSet<String>,
     ) -> Vec<trouve_protocol::PrInfo> {
+        // A session across repositories only has the pull requests of the
+        // repositories it has attached. One in a repository it never
+        // attached, or has detached, could be listed but not opened. A
+        // snapshot written before pull requests named their local
+        // repository cannot be judged and is kept.
+        let attached = session
+            .repositories
+            .iter()
+            .all(|repository| !repository.name.is_empty())
+            .then(|| {
+                session
+                    .repositories
+                    .iter()
+                    .map(|repository| repository.name.as_str())
+                    .collect::<HashSet<_>>()
+            });
+        let in_attached_repository = |pr: &trouve_protocol::PrInfo| {
+            attached.as_ref().is_none_or(|attached| {
+                pr.local_repository
+                    .as_deref()
+                    .is_none_or(|name| attached.contains(name))
+            })
+        };
+        let on_session_branch = |pr: &trouve_protocol::PrInfo| {
+            pr.head == session.branch
+                && (workspace_ids.contains(&pr.workspace_id)
+                    || attached.as_ref().is_some_and(|attached| {
+                        pr.local_repository
+                            .as_deref()
+                            .is_some_and(|name| attached.contains(name))
+                    }))
+        };
         let mut seen = HashSet::new();
         let mut prs = candidates
             .into_iter()
+            .filter(|pr| in_attached_repository(pr))
             .filter(|pr| {
-                (workspace_ids.contains(&pr.workspace_id) && pr.head == session.branch)
+                on_session_branch(pr)
                     || linked_urls.contains(&pr.url.trim_end_matches('/').to_ascii_lowercase())
             })
             .filter(|pr| {
@@ -10474,7 +10507,7 @@ impl Engine {
         prs.sort_by_key(|pr| {
             let url = pr.url.trim_end_matches('/').to_ascii_lowercase();
             (
-                if workspace_ids.contains(&pr.workspace_id) && pr.head == session.branch {
+                if on_session_branch(pr) {
                     0
                 } else if linked_urls.contains(&url) {
                     1
@@ -12816,18 +12849,23 @@ impl Engine {
                     WorkspaceKind::Directory => directories.push(workspace),
                 }
             }
+            // Every repository of the workspace directory, by GitHub
+            // identity, so a pull request can name the one it belongs to.
+            let mut local_names = HashMap::new();
             for workspace in directories {
                 let directory = Path::new(&workspace.path);
                 for name in crate::workspace::repository_names(directory).unwrap_or_default() {
-                    if let Some((host, repository)) = identity(&directory.join(name)) {
-                        repositories.push((host, repository, workspace.id.clone()));
+                    if let Some((host, repository)) = identity(&directory.join(&name)) {
+                        repositories.push((host.clone(), repository.clone(), workspace.id.clone()));
+                        local_names.entry((host, repository)).or_insert(name);
                     }
                 }
             }
-            repositories
+            (repositories, local_names)
         })
         .await
         .map_err(|error| EngineError::Internal(anyhow!(error)))?;
+        let (workspace_repositories, local_repository_names) = workspace_repositories;
         let mut failures = Vec::new();
         let refreshes = self.prepare_github_dashboard_refreshes();
         for (host, token, cache_handle) in refreshes {
@@ -12879,6 +12917,9 @@ impl Engine {
                             .then(|| workspace_id.clone())
                     })
                     .unwrap_or_default();
+                pr.local_repository = local_repository_names
+                    .get(&(pr.host.clone(), pr.repository.clone()))
+                    .cloned();
                 pr.trouve_review = self.store.latest_code_review_for_pull(
                     &pr.repository,
                     pr.number,
@@ -30993,6 +31034,7 @@ default_permission_mode = "ask"
             host: "github.com".into(),
             repository: "acme/widgets".into(),
             workspace_id: workspace_id.into(),
+            local_repository: None,
             number,
             url: format!("https://github.com/acme/widgets/pull/{number}"),
             title: format!("Pull request {number}"),
@@ -31012,6 +31054,57 @@ default_permission_mode = "ask"
             merge_state_status: None,
             merged_at: None,
         }
+    }
+
+    #[test]
+    fn a_session_across_repositories_lists_only_its_attached_repositories_pull_requests() {
+        let branch = "trouve/abc123";
+        let session = Session {
+            repositories: vec![trouve_protocol::SessionRepository {
+                name: "alpha".into(),
+                repository_path: "/git/alpha".into(),
+                worktree_path: "/sessions/se_1/alpha".into(),
+                branch: branch.into(),
+                base_ref: "main".into(),
+            }],
+            id: "se_1".into(),
+            workspace_id: "ws_directory".into(),
+            title: "Across".into(),
+            branch: branch.into(),
+            worktree_path: "/sessions/se_1".into(),
+            base_ref: String::new(),
+            archived: false,
+            active: false,
+            created_at: chrono::Utc::now(),
+        };
+        let pull = |number: u64, workspace_id: &str, local: Option<&str>| {
+            let mut pr = projection_pr(number, workspace_id, branch);
+            pr.local_repository = local.map(str::to_owned);
+            pr
+        };
+        let candidates = [
+            pull(1, "ws_directory", Some("alpha")),
+            // Same branch name in a repository this chat never attached, or
+            // has detached: it could be listed but not opened.
+            pull(2, "ws_directory", Some("beta")),
+            // Written before pull requests named their repository.
+            pull(3, "ws_directory", None),
+            // The attached checkout is also registered as its own workspace.
+            pull(4, "ws_alpha_alone", Some("alpha")),
+            // Recorded as this chat's, but its repository is detached now.
+            pull(5, "ws_directory", Some("beta")),
+        ];
+        let linked = HashSet::from([candidates[4].url.to_ascii_lowercase()]);
+        let listed = Engine::project_session_pr_candidates(
+            &candidates,
+            &session,
+            &HashSet::from(["ws_directory".to_string()]),
+            &linked,
+        );
+        assert_eq!(
+            listed.iter().map(|pr| pr.number).collect::<Vec<_>>(),
+            [4, 3, 1]
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@
       "name": "MIT",
       "identifier": "MIT"
     },
-    "version": "9.14"
+    "version": "9.15"
   },
   "paths": {
     "/v1/approvals": {
@@ -12406,6 +12406,13 @@
             ],
             "format": "date-time",
             "description": "When the newest comment (of either kind) was posted."
+          },
+          "local_repository": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Name of the workspace-directory repository this pull request's\nrepository is cloned as, when it is one. It ties the pull request to\none attached repository of a multi-repository session, and is an\nunambiguous `repository` selector for it: two hosts can each have an\n`owner/name#7`, two directories cannot share a name."
           },
           "merge_state_status": {
             "type": [

@@ -1125,6 +1125,13 @@ pub struct PrInfo {
     /// Matching local workspace, when one is registered.
     #[serde(default)]
     pub workspace_id: String,
+    /// Name of the workspace-directory repository this pull request's
+    /// repository is cloned as, when it is one. It ties the pull request to
+    /// one attached repository of a multi-repository session, and is an
+    /// unambiguous `repository` selector for it: two hosts can each have an
+    /// `owner/name#7`, two directories cannot share a name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_repository: Option<String>,
     pub number: u64,
     pub url: String,
     pub title: String,

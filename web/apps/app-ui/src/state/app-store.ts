@@ -66,6 +66,10 @@ type TitleGenerationFailure = [provisionalTitle: string, message: string];
 export interface SessionPullRequestIdentity {
   readonly workspaceId: string;
   readonly branch: string;
+  /** Names of the repositories a chat across repositories has attached;
+   * absent for a chat that is one repository. Such a chat has only the pull
+   * requests of the repositories it has attached. */
+  readonly repositories?: readonly string[];
 }
 
 /** Latest durable account-level PR slice for one GitHub host. The event
@@ -181,22 +185,39 @@ export const projectSessionPullRequests = (
   lists: readonly ProtocolGithubPrList[],
   known: readonly ProtocolPrInfo[] = [],
 ): readonly ProtocolPrInfo[] => {
+  const attached = session.repositories === undefined
+    ? undefined
+    : new Set(session.repositories);
+  // A pull request in a repository the chat never attached, or has
+  // detached, could be listed but not opened. One whose repository the
+  // server did not name cannot be judged and is kept.
+  const inAttachedRepository = (pr: ProtocolPrInfo): boolean =>
+    attached === undefined
+    || pr.local_repository === undefined
+    || pr.local_repository === null
+    || attached.has(pr.local_repository);
+  const onSessionBranch = (pr: ProtocolPrInfo): boolean =>
+    pr.head === session.branch
+    && (pr.workspace_id === session.workspaceId
+      || (attached !== undefined
+        && typeof pr.local_repository === "string"
+        && attached.has(pr.local_repository)));
   const projected: ProtocolPrInfo[] = [];
   for (const pr of lists.flatMap((list) => list.prs)) {
-    const exactBranch =
-      pr.workspace_id === session.workspaceId && pr.head === session.branch;
-    if (exactBranch || known.some((candidate) => samePullRequest(candidate, pr))) {
+    if (!inAttachedRepository(pr)) continue;
+    if (onSessionBranch(pr) || known.some((candidate) => samePullRequest(candidate, pr))) {
       projected.push(pr);
     }
   }
   for (const pr of known) {
+    if (!inAttachedRepository(pr)) continue;
     if (!projected.some((candidate) => samePullRequest(candidate, pr))) {
       projected.push(pr);
     }
   }
   projected.sort((left, right) => {
-    const leftCreated = left.workspace_id === session.workspaceId && left.head === session.branch;
-    const rightCreated = right.workspace_id === session.workspaceId && right.head === session.branch;
+    const leftCreated = onSessionBranch(left);
+    const rightCreated = onSessionBranch(right);
     const leftKnown = known.findIndex((candidate) => samePullRequest(candidate, left));
     const rightKnown = known.findIndex((candidate) => samePullRequest(candidate, right));
     const leftPriority = leftCreated ? 0 : leftKnown >= 0 ? leftKnown + 1 : Number.MAX_SAFE_INTEGER;
@@ -642,8 +663,22 @@ export class AppStore {
     this.#revision.get();
     const session = this.session(sessionId);
     if (session === undefined) return Object.freeze([]);
+    // A chat in the workspace directory lists the pull requests of the
+    // repositories it has attached, possibly none.
+    const acrossRepositories =
+      this.#workspaces.get(session.workspaceId)?.kind === "directory";
     return projectSessionPullRequests(
-      session,
+      {
+        workspaceId: session.workspaceId,
+        branch: session.branch,
+        ...(acrossRepositories
+          ? {
+              repositories: (this.sessionMetadata(sessionId)?.repositories ?? [])
+                .map((repository) => repository.name)
+                .filter((name) => name !== ""),
+            }
+          : {}),
+      },
       [...this.#githubPullRequests.values()].map(({ pullRequests }) => pullRequests),
       this.#sessionPullRequests.get(sessionId) ?? [],
     );

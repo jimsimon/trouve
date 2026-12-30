@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   parsePullRequestOptionValue,
   pullRequestOptionValue,
+  pullRequestSelector,
   pullRequestsSpanRepositories,
 } from "./session-pr-panel.js";
 
@@ -18,6 +19,19 @@ describe("pull requests across repositories", () => {
     expect(parsePullRequestOptionValue("12")).toEqual([undefined, 12]);
     expect(pullRequestsSpanRepositories([alpha, site])).toBe(true);
     expect(pullRequestsSpanRepositories([alpha, { ...alpha, number: 8 }])).toBe(false);
+  });
+
+  it("tells two hosts' identically named pull requests apart by local repository", () => {
+    // github.com and an enterprise host can each have acme/widgets#7. The
+    // two are different folders in the workspace directory.
+    const dotcom = { repository: "acme/widgets", local_repository: "widgets", number: 7 };
+    const enterprise = { repository: "acme/widgets", local_repository: "widgets-ghe", number: 7 };
+    expect(pullRequestSelector(dotcom)).toBe("widgets");
+    expect(pullRequestOptionValue(enterprise)).toBe("widgets-ghe#7");
+    expect(pullRequestOptionValue(enterprise)).not.toBe(pullRequestOptionValue(dotcom));
+    expect(pullRequestsSpanRepositories([dotcom, enterprise])).toBe(true);
+    // A server that does not report the local name still gets owner/name.
+    expect(pullRequestSelector({ repository: "acme/widgets" })).toBe("acme/widgets");
   });
 });
 

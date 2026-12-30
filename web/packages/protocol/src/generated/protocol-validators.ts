@@ -3866,7 +3866,7 @@ validate147.evaluated = {"items":true,"dynamicProps":false,"dynamicItems":false}
 
 export const prInfo = validate150;
 const schema66 = {"$id":"urn:trouve:protocol-validator:prInfo","$ref":"urn:trouve:protocol-openapi#/components/schemas/PrInfo"};
-const schema67 = {"type":"object","required":["number","url","title","state","draft","base","head","checks","reviews"],"properties":{"author":{"type":"string","description":"PR author's login."},"base":{"type":"string"},"checks":{"type":"array","items":{"$ref":"#/components/schemas/CheckRun"}},"comments":{"type":"integer","format":"int64","description":"Issue + review comments combined.","minimum":0},"draft":{"type":"boolean"},"head":{"type":"string"},"head_sha":{"type":["string","null"],"description":"Exact pull-request head commit. Older servers omitted this field."},"host":{"type":"string","description":"GitHub instance that owns this PR."},"last_comment_at":{"type":["string","null"],"format":"date-time","description":"When the newest comment (of either kind) was posted."},"merge_state_status":{"type":["string","null"],"description":"GitHub's detailed merge state (`clean`, `blocked`, `behind`, ...).\n`clean` means the PR is mergeable and all required checks and reviews\npermit merging. None when unavailable or still unknown."},"mergeable":{"type":["boolean","null"],"description":"Whether GitHub can merge this PR cleanly (false = merge/rebase\nconflicts). None while unknown: list endpoints omit it and GitHub\ncomputes it lazily even on single-PR reads."},"merged_at":{"type":["string","null"],"format":"date-time"},"number":{"type":"integer","format":"int64","minimum":0},"repository":{"type":"string","description":"Repository in `owner/name` form."},"requested_reviewers":{"type":"array","items":{"type":"string"},"description":"Logins with an outstanding review request."},"reviews":{"type":"array","items":{"$ref":"#/components/schemas/PrReview"}},"state":{"type":"string"},"title":{"type":"string"},"trouve_review":{"oneOf":[{"type":"null"},{"$ref":"#/components/schemas/FirstPartyCodeReview","description":"Latest successfully published trouve review for this exact PR head."}]},"url":{"type":"string"},"workspace_id":{"type":"string","description":"Matching local workspace, when one is registered."}}};
+const schema67 = {"type":"object","required":["number","url","title","state","draft","base","head","checks","reviews"],"properties":{"author":{"type":"string","description":"PR author's login."},"base":{"type":"string"},"checks":{"type":"array","items":{"$ref":"#/components/schemas/CheckRun"}},"comments":{"type":"integer","format":"int64","description":"Issue + review comments combined.","minimum":0},"draft":{"type":"boolean"},"head":{"type":"string"},"head_sha":{"type":["string","null"],"description":"Exact pull-request head commit. Older servers omitted this field."},"host":{"type":"string","description":"GitHub instance that owns this PR."},"last_comment_at":{"type":["string","null"],"format":"date-time","description":"When the newest comment (of either kind) was posted."},"local_repository":{"type":["string","null"],"description":"Name of the workspace-directory repository this pull request's\nrepository is cloned as, when it is one. It ties the pull request to\none attached repository of a multi-repository session, and is an\nunambiguous `repository` selector for it: two hosts can each have an\n`owner/name#7`, two directories cannot share a name."},"merge_state_status":{"type":["string","null"],"description":"GitHub's detailed merge state (`clean`, `blocked`, `behind`, ...).\n`clean` means the PR is mergeable and all required checks and reviews\npermit merging. None when unavailable or still unknown."},"mergeable":{"type":["boolean","null"],"description":"Whether GitHub can merge this PR cleanly (false = merge/rebase\nconflicts). None while unknown: list endpoints omit it and GitHub\ncomputes it lazily even on single-PR reads."},"merged_at":{"type":["string","null"],"format":"date-time"},"number":{"type":"integer","format":"int64","minimum":0},"repository":{"type":"string","description":"Repository in `owner/name` form."},"requested_reviewers":{"type":"array","items":{"type":"string"},"description":"Logins with an outstanding review request."},"reviews":{"type":"array","items":{"$ref":"#/components/schemas/PrReview"}},"state":{"type":"string"},"title":{"type":"string"},"trouve_review":{"oneOf":[{"type":"null"},{"$ref":"#/components/schemas/FirstPartyCodeReview","description":"Latest successfully published trouve review for this exact PR head."}]},"url":{"type":"string"},"workspace_id":{"type":"string","description":"Matching local workspace, when one is registered."}}};
 const schema68 = {"type":"object","required":["name","status"],"properties":{"conclusion":{"type":["string","null"],"description":"success / failure / … (None while running)"},"name":{"type":"string"},"status":{"type":"string","description":"queued / in_progress / completed"}}};
 
 function validate152(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
@@ -5887,11 +5887,11 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.merge_state_status !== undefined){
-let data10 = data.merge_state_status;
+if(data.local_repository !== undefined){
+let data10 = data.local_repository;
 const _errs20 = errors;
 if((typeof data10 !== "string") && (data10 !== null)){
-validate151.errors = [{instancePath:instancePath+"/merge_state_status",schemaPath:"#/properties/merge_state_status/type",keyword:"type",params:{type: schema67.properties.merge_state_status.type},message:"must be string,null"}];
+validate151.errors = [{instancePath:instancePath+"/local_repository",schemaPath:"#/properties/local_repository/type",keyword:"type",params:{type: schema67.properties.local_repository.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs20 === errors;
@@ -5900,11 +5900,11 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.mergeable !== undefined){
-let data11 = data.mergeable;
+if(data.merge_state_status !== undefined){
+let data11 = data.merge_state_status;
 const _errs22 = errors;
-if((typeof data11 !== "boolean") && (data11 !== null)){
-validate151.errors = [{instancePath:instancePath+"/mergeable",schemaPath:"#/properties/mergeable/type",keyword:"type",params:{type: schema67.properties.mergeable.type},message:"must be boolean,null"}];
+if((typeof data11 !== "string") && (data11 !== null)){
+validate151.errors = [{instancePath:instancePath+"/merge_state_status",schemaPath:"#/properties/merge_state_status/type",keyword:"type",params:{type: schema67.properties.merge_state_status.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs22 === errors;
@@ -5913,11 +5913,11 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.merged_at !== undefined){
-let data12 = data.merged_at;
+if(data.mergeable !== undefined){
+let data12 = data.mergeable;
 const _errs24 = errors;
-if((typeof data12 !== "string") && (data12 !== null)){
-validate151.errors = [{instancePath:instancePath+"/merged_at",schemaPath:"#/properties/merged_at/type",keyword:"type",params:{type: schema67.properties.merged_at.type},message:"must be string,null"}];
+if((typeof data12 !== "boolean") && (data12 !== null)){
+validate151.errors = [{instancePath:instancePath+"/mergeable",schemaPath:"#/properties/mergeable/type",keyword:"type",params:{type: schema67.properties.mergeable.type},message:"must be boolean,null"}];
 return false;
 }
 var valid0 = _errs24 === errors;
@@ -5926,20 +5926,12 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.number !== undefined){
-let data13 = data.number;
+if(data.merged_at !== undefined){
+let data13 = data.merged_at;
 const _errs26 = errors;
-if(!((typeof data13 == "number") && (!(data13 % 1) && !isNaN(data13)))){
-validate151.errors = [{instancePath:instancePath+"/number",schemaPath:"#/properties/number/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
+if((typeof data13 !== "string") && (data13 !== null)){
+validate151.errors = [{instancePath:instancePath+"/merged_at",schemaPath:"#/properties/merged_at/type",keyword:"type",params:{type: schema67.properties.merged_at.type},message:"must be string,null"}];
 return false;
-}
-if(errors === _errs26){
-if(typeof data13 == "number"){
-if(data13 < 0 || isNaN(data13)){
-validate151.errors = [{instancePath:instancePath+"/number",schemaPath:"#/properties/number/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
-return false;
-}
-}
 }
 var valid0 = _errs26 === errors;
 }
@@ -5947,11 +5939,20 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.repository !== undefined){
+if(data.number !== undefined){
+let data14 = data.number;
 const _errs28 = errors;
-if(typeof data.repository !== "string"){
-validate151.errors = [{instancePath:instancePath+"/repository",schemaPath:"#/properties/repository/type",keyword:"type",params:{type: "string"},message:"must be string"}];
+if(!((typeof data14 == "number") && (!(data14 % 1) && !isNaN(data14)))){
+validate151.errors = [{instancePath:instancePath+"/number",schemaPath:"#/properties/number/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
 return false;
+}
+if(errors === _errs28){
+if(typeof data14 == "number"){
+if(data14 < 0 || isNaN(data14)){
+validate151.errors = [{instancePath:instancePath+"/number",schemaPath:"#/properties/number/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
+return false;
+}
+}
 }
 var valid0 = _errs28 === errors;
 }
@@ -5959,20 +5960,32 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.requested_reviewers !== undefined){
-let data15 = data.requested_reviewers;
+if(data.repository !== undefined){
 const _errs30 = errors;
-if(errors === _errs30){
-if(Array.isArray(data15)){
-var valid2 = true;
-const len1 = data15.length;
-for(let i1=0; i1<len1; i1++){
+if(typeof data.repository !== "string"){
+validate151.errors = [{instancePath:instancePath+"/repository",schemaPath:"#/properties/repository/type",keyword:"type",params:{type: "string"},message:"must be string"}];
+return false;
+}
+var valid0 = _errs30 === errors;
+}
+else {
+var valid0 = true;
+}
+if(valid0){
+if(data.requested_reviewers !== undefined){
+let data16 = data.requested_reviewers;
 const _errs32 = errors;
-if(typeof data15[i1] !== "string"){
+if(errors === _errs32){
+if(Array.isArray(data16)){
+var valid2 = true;
+const len1 = data16.length;
+for(let i1=0; i1<len1; i1++){
+const _errs34 = errors;
+if(typeof data16[i1] !== "string"){
 validate151.errors = [{instancePath:instancePath+"/requested_reviewers/" + i1,schemaPath:"#/properties/requested_reviewers/items/type",keyword:"type",params:{type: "string"},message:"must be string"}];
 return false;
 }
-var valid2 = _errs32 === errors;
+var valid2 = _errs34 === errors;
 if(!valid2){
 break;
 }
@@ -5983,26 +5996,26 @@ validate151.errors = [{instancePath:instancePath+"/requested_reviewers",schemaPa
 return false;
 }
 }
-var valid0 = _errs30 === errors;
+var valid0 = _errs32 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.reviews !== undefined){
-let data17 = data.reviews;
-const _errs34 = errors;
-if(errors === _errs34){
-if(Array.isArray(data17)){
-var valid3 = true;
-const len2 = data17.length;
-for(let i2=0; i2<len2; i2++){
+let data18 = data.reviews;
 const _errs36 = errors;
-if(!(validate154(data17[i2], {instancePath:instancePath+"/reviews/" + i2,parentData:data17,parentDataProperty:i2,rootData,dynamicAnchors}))){
+if(errors === _errs36){
+if(Array.isArray(data18)){
+var valid3 = true;
+const len2 = data18.length;
+for(let i2=0; i2<len2; i2++){
+const _errs38 = errors;
+if(!(validate154(data18[i2], {instancePath:instancePath+"/reviews/" + i2,parentData:data18,parentDataProperty:i2,rootData,dynamicAnchors}))){
 vErrors = vErrors === null ? validate154.errors : vErrors.concat(validate154.errors);
 errors = vErrors.length;
 }
-var valid3 = _errs36 === errors;
+var valid3 = _errs38 === errors;
 if(!valid3){
 break;
 }
@@ -6013,28 +6026,16 @@ validate151.errors = [{instancePath:instancePath+"/reviews",schemaPath:"#/proper
 return false;
 }
 }
-var valid0 = _errs34 === errors;
+var valid0 = _errs36 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.state !== undefined){
-const _errs37 = errors;
+const _errs39 = errors;
 if(typeof data.state !== "string"){
 validate151.errors = [{instancePath:instancePath+"/state",schemaPath:"#/properties/state/type",keyword:"type",params:{type: "string"},message:"must be string"}];
-return false;
-}
-var valid0 = _errs37 === errors;
-}
-else {
-var valid0 = true;
-}
-if(valid0){
-if(data.title !== undefined){
-const _errs39 = errors;
-if(typeof data.title !== "string"){
-validate151.errors = [{instancePath:instancePath+"/title",schemaPath:"#/properties/title/type",keyword:"type",params:{type: "string"},message:"must be string"}];
 return false;
 }
 var valid0 = _errs39 === errors;
@@ -6043,14 +6044,26 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.trouve_review !== undefined){
-let data21 = data.trouve_review;
+if(data.title !== undefined){
 const _errs41 = errors;
-const _errs42 = errors;
+if(typeof data.title !== "string"){
+validate151.errors = [{instancePath:instancePath+"/title",schemaPath:"#/properties/title/type",keyword:"type",params:{type: "string"},message:"must be string"}];
+return false;
+}
+var valid0 = _errs41 === errors;
+}
+else {
+var valid0 = true;
+}
+if(valid0){
+if(data.trouve_review !== undefined){
+let data22 = data.trouve_review;
+const _errs43 = errors;
+const _errs44 = errors;
 let valid4 = false;
 let passing0 = null;
-const _errs43 = errors;
-if(data21 !== null){
+const _errs45 = errors;
+if(data22 !== null){
 const err0 = {instancePath:instancePath+"/trouve_review",schemaPath:"#/properties/trouve_review/oneOf/0/type",keyword:"type",params:{type: "null"},message:"must be null"};
 if(vErrors === null){
 vErrors = [err0];
@@ -6060,17 +6073,17 @@ vErrors.push(err0);
 }
 errors++;
 }
-var _valid0 = _errs43 === errors;
+var _valid0 = _errs45 === errors;
 if(_valid0){
 valid4 = true;
 passing0 = 0;
 }
-const _errs45 = errors;
-if(!(validate156(data21, {instancePath:instancePath+"/trouve_review",parentData:data,parentDataProperty:"trouve_review",rootData,dynamicAnchors}))){
+const _errs47 = errors;
+if(!(validate156(data22, {instancePath:instancePath+"/trouve_review",parentData:data,parentDataProperty:"trouve_review",rootData,dynamicAnchors}))){
 vErrors = vErrors === null ? validate156.errors : vErrors.concat(validate156.errors);
 errors = vErrors.length;
 }
-var _valid0 = _errs45 === errors;
+var _valid0 = _errs47 === errors;
 if(_valid0 && valid4){
 valid4 = false;
 passing0 = [passing0, 1];
@@ -6103,44 +6116,45 @@ validate151.errors = vErrors;
 return false;
 }
 else {
-errors = _errs42;
+errors = _errs44;
 if(vErrors !== null){
-if(_errs42){
-vErrors.length = _errs42;
+if(_errs44){
+vErrors.length = _errs44;
 }
 else {
 vErrors = null;
 }
 }
 }
-var valid0 = _errs41 === errors;
+var valid0 = _errs43 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.url !== undefined){
-const _errs46 = errors;
+const _errs48 = errors;
 if(typeof data.url !== "string"){
 validate151.errors = [{instancePath:instancePath+"/url",schemaPath:"#/properties/url/type",keyword:"type",params:{type: "string"},message:"must be string"}];
-return false;
-}
-var valid0 = _errs46 === errors;
-}
-else {
-var valid0 = true;
-}
-if(valid0){
-if(data.workspace_id !== undefined){
-const _errs48 = errors;
-if(typeof data.workspace_id !== "string"){
-validate151.errors = [{instancePath:instancePath+"/workspace_id",schemaPath:"#/properties/workspace_id/type",keyword:"type",params:{type: "string"},message:"must be string"}];
 return false;
 }
 var valid0 = _errs48 === errors;
 }
 else {
 var valid0 = true;
+}
+if(valid0){
+if(data.workspace_id !== undefined){
+const _errs50 = errors;
+if(typeof data.workspace_id !== "string"){
+validate151.errors = [{instancePath:instancePath+"/workspace_id",schemaPath:"#/properties/workspace_id/type",keyword:"type",params:{type: "string"},message:"must be string"}];
+return false;
+}
+var valid0 = _errs50 === errors;
+}
+else {
+var valid0 = true;
+}
 }
 }
 }
@@ -6172,7 +6186,7 @@ return false;
 validate151.errors = vErrors;
 return errors === 0;
 }
-validate151.evaluated = {"props":{"author":true,"base":true,"checks":true,"comments":true,"draft":true,"head":true,"head_sha":true,"host":true,"last_comment_at":true,"merge_state_status":true,"mergeable":true,"merged_at":true,"number":true,"repository":true,"requested_reviewers":true,"reviews":true,"state":true,"title":true,"trouve_review":true,"url":true,"workspace_id":true},"dynamicProps":false,"dynamicItems":false};
+validate151.evaluated = {"props":{"author":true,"base":true,"checks":true,"comments":true,"draft":true,"head":true,"head_sha":true,"host":true,"last_comment_at":true,"local_repository":true,"merge_state_status":true,"mergeable":true,"merged_at":true,"number":true,"repository":true,"requested_reviewers":true,"reviews":true,"state":true,"title":true,"trouve_review":true,"url":true,"workspace_id":true},"dynamicProps":false,"dynamicItems":false};
 
 
 function validate150(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
@@ -6193,7 +6207,7 @@ errors = vErrors.length;
 validate150.errors = vErrors;
 return errors === 0;
 }
-validate150.evaluated = {"props":{"author":true,"base":true,"checks":true,"comments":true,"draft":true,"head":true,"head_sha":true,"host":true,"last_comment_at":true,"merge_state_status":true,"mergeable":true,"merged_at":true,"number":true,"repository":true,"requested_reviewers":true,"reviews":true,"state":true,"title":true,"trouve_review":true,"url":true,"workspace_id":true},"dynamicProps":false,"dynamicItems":false};
+validate150.evaluated = {"props":{"author":true,"base":true,"checks":true,"comments":true,"draft":true,"head":true,"head_sha":true,"host":true,"last_comment_at":true,"local_repository":true,"merge_state_status":true,"mergeable":true,"merged_at":true,"number":true,"repository":true,"requested_reviewers":true,"reviews":true,"state":true,"title":true,"trouve_review":true,"url":true,"workspace_id":true},"dynamicProps":false,"dynamicItems":false};
 
 export const personas = validate181;
 const schema82 = {"$id":"urn:trouve:protocol-validator:personas","type":"array","items":{"$ref":"urn:trouve:protocol-openapi#/components/schemas/AgentPersona"}};
@@ -9669,11 +9683,11 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.merge_state_status !== undefined){
-let data10 = data.merge_state_status;
+if(data.local_repository !== undefined){
+let data10 = data.local_repository;
 const _errs20 = errors;
 if((typeof data10 !== "string") && (data10 !== null)){
-validate265.errors = [{instancePath:instancePath+"/merge_state_status",schemaPath:"#/properties/merge_state_status/type",keyword:"type",params:{type: schema67.properties.merge_state_status.type},message:"must be string,null"}];
+validate265.errors = [{instancePath:instancePath+"/local_repository",schemaPath:"#/properties/local_repository/type",keyword:"type",params:{type: schema67.properties.local_repository.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs20 === errors;
@@ -9682,11 +9696,11 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.mergeable !== undefined){
-let data11 = data.mergeable;
+if(data.merge_state_status !== undefined){
+let data11 = data.merge_state_status;
 const _errs22 = errors;
-if((typeof data11 !== "boolean") && (data11 !== null)){
-validate265.errors = [{instancePath:instancePath+"/mergeable",schemaPath:"#/properties/mergeable/type",keyword:"type",params:{type: schema67.properties.mergeable.type},message:"must be boolean,null"}];
+if((typeof data11 !== "string") && (data11 !== null)){
+validate265.errors = [{instancePath:instancePath+"/merge_state_status",schemaPath:"#/properties/merge_state_status/type",keyword:"type",params:{type: schema67.properties.merge_state_status.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs22 === errors;
@@ -9695,11 +9709,11 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.merged_at !== undefined){
-let data12 = data.merged_at;
+if(data.mergeable !== undefined){
+let data12 = data.mergeable;
 const _errs24 = errors;
-if((typeof data12 !== "string") && (data12 !== null)){
-validate265.errors = [{instancePath:instancePath+"/merged_at",schemaPath:"#/properties/merged_at/type",keyword:"type",params:{type: schema67.properties.merged_at.type},message:"must be string,null"}];
+if((typeof data12 !== "boolean") && (data12 !== null)){
+validate265.errors = [{instancePath:instancePath+"/mergeable",schemaPath:"#/properties/mergeable/type",keyword:"type",params:{type: schema67.properties.mergeable.type},message:"must be boolean,null"}];
 return false;
 }
 var valid0 = _errs24 === errors;
@@ -9708,20 +9722,12 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.number !== undefined){
-let data13 = data.number;
+if(data.merged_at !== undefined){
+let data13 = data.merged_at;
 const _errs26 = errors;
-if(!((typeof data13 == "number") && (!(data13 % 1) && !isNaN(data13)))){
-validate265.errors = [{instancePath:instancePath+"/number",schemaPath:"#/properties/number/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
+if((typeof data13 !== "string") && (data13 !== null)){
+validate265.errors = [{instancePath:instancePath+"/merged_at",schemaPath:"#/properties/merged_at/type",keyword:"type",params:{type: schema67.properties.merged_at.type},message:"must be string,null"}];
 return false;
-}
-if(errors === _errs26){
-if(typeof data13 == "number"){
-if(data13 < 0 || isNaN(data13)){
-validate265.errors = [{instancePath:instancePath+"/number",schemaPath:"#/properties/number/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
-return false;
-}
-}
 }
 var valid0 = _errs26 === errors;
 }
@@ -9729,11 +9735,20 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.repository !== undefined){
+if(data.number !== undefined){
+let data14 = data.number;
 const _errs28 = errors;
-if(typeof data.repository !== "string"){
-validate265.errors = [{instancePath:instancePath+"/repository",schemaPath:"#/properties/repository/type",keyword:"type",params:{type: "string"},message:"must be string"}];
+if(!((typeof data14 == "number") && (!(data14 % 1) && !isNaN(data14)))){
+validate265.errors = [{instancePath:instancePath+"/number",schemaPath:"#/properties/number/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
 return false;
+}
+if(errors === _errs28){
+if(typeof data14 == "number"){
+if(data14 < 0 || isNaN(data14)){
+validate265.errors = [{instancePath:instancePath+"/number",schemaPath:"#/properties/number/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
+return false;
+}
+}
 }
 var valid0 = _errs28 === errors;
 }
@@ -9741,20 +9756,32 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.requested_reviewers !== undefined){
-let data15 = data.requested_reviewers;
+if(data.repository !== undefined){
 const _errs30 = errors;
-if(errors === _errs30){
-if(Array.isArray(data15)){
-var valid2 = true;
-const len1 = data15.length;
-for(let i1=0; i1<len1; i1++){
+if(typeof data.repository !== "string"){
+validate265.errors = [{instancePath:instancePath+"/repository",schemaPath:"#/properties/repository/type",keyword:"type",params:{type: "string"},message:"must be string"}];
+return false;
+}
+var valid0 = _errs30 === errors;
+}
+else {
+var valid0 = true;
+}
+if(valid0){
+if(data.requested_reviewers !== undefined){
+let data16 = data.requested_reviewers;
 const _errs32 = errors;
-if(typeof data15[i1] !== "string"){
+if(errors === _errs32){
+if(Array.isArray(data16)){
+var valid2 = true;
+const len1 = data16.length;
+for(let i1=0; i1<len1; i1++){
+const _errs34 = errors;
+if(typeof data16[i1] !== "string"){
 validate265.errors = [{instancePath:instancePath+"/requested_reviewers/" + i1,schemaPath:"#/properties/requested_reviewers/items/type",keyword:"type",params:{type: "string"},message:"must be string"}];
 return false;
 }
-var valid2 = _errs32 === errors;
+var valid2 = _errs34 === errors;
 if(!valid2){
 break;
 }
@@ -9765,26 +9792,26 @@ validate265.errors = [{instancePath:instancePath+"/requested_reviewers",schemaPa
 return false;
 }
 }
-var valid0 = _errs30 === errors;
+var valid0 = _errs32 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.reviews !== undefined){
-let data17 = data.reviews;
-const _errs34 = errors;
-if(errors === _errs34){
-if(Array.isArray(data17)){
-var valid3 = true;
-const len2 = data17.length;
-for(let i2=0; i2<len2; i2++){
+let data18 = data.reviews;
 const _errs36 = errors;
-if(!(validate154(data17[i2], {instancePath:instancePath+"/reviews/" + i2,parentData:data17,parentDataProperty:i2,rootData,dynamicAnchors}))){
+if(errors === _errs36){
+if(Array.isArray(data18)){
+var valid3 = true;
+const len2 = data18.length;
+for(let i2=0; i2<len2; i2++){
+const _errs38 = errors;
+if(!(validate154(data18[i2], {instancePath:instancePath+"/reviews/" + i2,parentData:data18,parentDataProperty:i2,rootData,dynamicAnchors}))){
 vErrors = vErrors === null ? validate154.errors : vErrors.concat(validate154.errors);
 errors = vErrors.length;
 }
-var valid3 = _errs36 === errors;
+var valid3 = _errs38 === errors;
 if(!valid3){
 break;
 }
@@ -9795,28 +9822,16 @@ validate265.errors = [{instancePath:instancePath+"/reviews",schemaPath:"#/proper
 return false;
 }
 }
-var valid0 = _errs34 === errors;
+var valid0 = _errs36 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.state !== undefined){
-const _errs37 = errors;
+const _errs39 = errors;
 if(typeof data.state !== "string"){
 validate265.errors = [{instancePath:instancePath+"/state",schemaPath:"#/properties/state/type",keyword:"type",params:{type: "string"},message:"must be string"}];
-return false;
-}
-var valid0 = _errs37 === errors;
-}
-else {
-var valid0 = true;
-}
-if(valid0){
-if(data.title !== undefined){
-const _errs39 = errors;
-if(typeof data.title !== "string"){
-validate265.errors = [{instancePath:instancePath+"/title",schemaPath:"#/properties/title/type",keyword:"type",params:{type: "string"},message:"must be string"}];
 return false;
 }
 var valid0 = _errs39 === errors;
@@ -9825,14 +9840,26 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.trouve_review !== undefined){
-let data21 = data.trouve_review;
+if(data.title !== undefined){
 const _errs41 = errors;
-const _errs42 = errors;
+if(typeof data.title !== "string"){
+validate265.errors = [{instancePath:instancePath+"/title",schemaPath:"#/properties/title/type",keyword:"type",params:{type: "string"},message:"must be string"}];
+return false;
+}
+var valid0 = _errs41 === errors;
+}
+else {
+var valid0 = true;
+}
+if(valid0){
+if(data.trouve_review !== undefined){
+let data22 = data.trouve_review;
+const _errs43 = errors;
+const _errs44 = errors;
 let valid4 = false;
 let passing0 = null;
-const _errs43 = errors;
-if(data21 !== null){
+const _errs45 = errors;
+if(data22 !== null){
 const err0 = {instancePath:instancePath+"/trouve_review",schemaPath:"#/properties/trouve_review/oneOf/0/type",keyword:"type",params:{type: "null"},message:"must be null"};
 if(vErrors === null){
 vErrors = [err0];
@@ -9842,17 +9869,17 @@ vErrors.push(err0);
 }
 errors++;
 }
-var _valid0 = _errs43 === errors;
+var _valid0 = _errs45 === errors;
 if(_valid0){
 valid4 = true;
 passing0 = 0;
 }
-const _errs45 = errors;
-if(!(validate156(data21, {instancePath:instancePath+"/trouve_review",parentData:data,parentDataProperty:"trouve_review",rootData,dynamicAnchors}))){
+const _errs47 = errors;
+if(!(validate156(data22, {instancePath:instancePath+"/trouve_review",parentData:data,parentDataProperty:"trouve_review",rootData,dynamicAnchors}))){
 vErrors = vErrors === null ? validate156.errors : vErrors.concat(validate156.errors);
 errors = vErrors.length;
 }
-var _valid0 = _errs45 === errors;
+var _valid0 = _errs47 === errors;
 if(_valid0 && valid4){
 valid4 = false;
 passing0 = [passing0, 1];
@@ -9885,44 +9912,45 @@ validate265.errors = vErrors;
 return false;
 }
 else {
-errors = _errs42;
+errors = _errs44;
 if(vErrors !== null){
-if(_errs42){
-vErrors.length = _errs42;
+if(_errs44){
+vErrors.length = _errs44;
 }
 else {
 vErrors = null;
 }
 }
 }
-var valid0 = _errs41 === errors;
+var valid0 = _errs43 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.url !== undefined){
-const _errs46 = errors;
+const _errs48 = errors;
 if(typeof data.url !== "string"){
 validate265.errors = [{instancePath:instancePath+"/url",schemaPath:"#/properties/url/type",keyword:"type",params:{type: "string"},message:"must be string"}];
-return false;
-}
-var valid0 = _errs46 === errors;
-}
-else {
-var valid0 = true;
-}
-if(valid0){
-if(data.workspace_id !== undefined){
-const _errs48 = errors;
-if(typeof data.workspace_id !== "string"){
-validate265.errors = [{instancePath:instancePath+"/workspace_id",schemaPath:"#/properties/workspace_id/type",keyword:"type",params:{type: "string"},message:"must be string"}];
 return false;
 }
 var valid0 = _errs48 === errors;
 }
 else {
 var valid0 = true;
+}
+if(valid0){
+if(data.workspace_id !== undefined){
+const _errs50 = errors;
+if(typeof data.workspace_id !== "string"){
+validate265.errors = [{instancePath:instancePath+"/workspace_id",schemaPath:"#/properties/workspace_id/type",keyword:"type",params:{type: "string"},message:"must be string"}];
+return false;
+}
+var valid0 = _errs50 === errors;
+}
+else {
+var valid0 = true;
+}
 }
 }
 }
@@ -9954,7 +9982,7 @@ return false;
 validate265.errors = vErrors;
 return errors === 0;
 }
-validate265.evaluated = {"props":{"author":true,"base":true,"checks":true,"comments":true,"draft":true,"head":true,"head_sha":true,"host":true,"last_comment_at":true,"merge_state_status":true,"mergeable":true,"merged_at":true,"number":true,"repository":true,"requested_reviewers":true,"reviews":true,"state":true,"title":true,"trouve_review":true,"url":true,"workspace_id":true},"dynamicProps":false,"dynamicItems":false};
+validate265.evaluated = {"props":{"author":true,"base":true,"checks":true,"comments":true,"draft":true,"head":true,"head_sha":true,"host":true,"last_comment_at":true,"local_repository":true,"merge_state_status":true,"mergeable":true,"merged_at":true,"number":true,"repository":true,"requested_reviewers":true,"reviews":true,"state":true,"title":true,"trouve_review":true,"url":true,"workspace_id":true},"dynamicProps":false,"dynamicItems":false};
 
 
 function validate264(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
