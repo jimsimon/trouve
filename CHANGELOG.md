@@ -62,6 +62,33 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   writes; Claude's report is kept only for a call the bridge never ran. Rows
   already recorded twice in existing chats stay as they are.
 
+## [4.13.1] - 2026-12-28
+
+This patch updates the Codex and Cursor model catalogs and fixes how existing
+installations pick up catalog corrections.
+
+### Changed
+
+- **Codex and Cursor catalog overrides** now cover GPT-6.3 Astra and
+  earlier Codex models. GPT-6.1 Sol, GPT-6.1 Terra and GPT-6.2 Sol use
+  a 500k context window. GPT-5.6 Luna/Sol/Terra, GPT-6 Astra/Luna/Sol,
+  GPT-6.2 Astra and GPT-6.3 Astra use 272k. These windows match Codex
+  defaults instead of the 1.05M API limit. GPT-5.5 was removed. Cursor's
+  `glm-5p3`, `glm-5p3-flash` and `gemini-3-flash` slugs now inherit limits
+  and capabilities from their public records, and Cursor's Muse and DeepSeek
+  models do so whenever the public catalog has a record under the same id.
+
+### Fixed
+
+- **Catalog override updates reach existing installs**: a vendor roster
+  refresh now starts from the overrides bundled with the running release
+  instead of from the previously saved roster. Before, an install that had
+  already saved a roster never picked up a new or corrected override, and a
+  model first seen before its public record existed stayed without limits.
+- **Vendor models stay selectable** when their matching public catalog record
+  is missing. Codex and Cursor use the vendor listing and bundled metadata
+  until the public record becomes available.
+
 ## [4.13.0] - 2026-09-21
 
 This release brings live steering and model options to automatic routes and
@@ -1661,6 +1688,7 @@ semble ([BENCHMARKS.md](BENCHMARKS.md)):
 - Incremental reindex (1 file touched): 0.86 s vs ~3 min (212x)
 - Warm query: 0.55 s vs 7.2 s (13x)
 
+[4.13.1]: https://github.com/jimsimon/trouve/compare/v4.13.0...v4.13.1
 [4.13.0]: https://github.com/jimsimon/trouve/compare/v4.12.0...v4.13.0
 [4.12.0]: https://github.com/jimsimon/trouve/compare/v4.11.0...v4.12.0
 [4.11.0]: https://github.com/jimsimon/trouve/compare/v4.10.1...v4.11.0
