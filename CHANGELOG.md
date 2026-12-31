@@ -46,11 +46,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Repositories attach themselves**: in a chat across repositories, reading
   or changing a path under `<repository>/`, or running `cd <repository>`,
   attaches that repository first. `attach_repository` remains for choosing a
-  base branch. A repository you detached is not brought back this way.
+  base branch. A repository you detached is not brought back this way. A
+  change that is the first use of a repository with its own instructions is
+  held back once, so the agent reads them first.
 - **Unchanged repositories stay current**: a repository a chat has attached
   but not changed is fast-forwarded to its base branch at the start of a
-  turn (its remote is asked at most every five minutes), and the agent is
-  told which ones moved. A repository the chat has edited or committed in is
+  turn (its remote is asked at most every five minutes, and a slow one
+  delays the turn by three seconds at most), and the agent is told which
+  ones moved. A repository the chat has edited or committed in is
   never moved.
 - **Finding repositories that are not cloned**: `list_repositories` with a
   query that matches nothing locally, and `search_workspace` given

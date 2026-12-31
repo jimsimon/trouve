@@ -12453,8 +12453,8 @@ impl Engine {
     ) -> Result<WorkspaceRepositoryList, EngineError> {
         let workspace = self.directory_workspace(id)?;
         let directory = PathBuf::from(&workspace.path);
-        // Reading an index's status waits while that index is being built,
-        // so it happens with the listing, off the async workers.
+        // The status of an index that is being built is left out rather
+        // than waited for: the listing must not take as long as a build.
         let index_cache = self.workspace_index_cache.clone();
         let repositories = tokio::task::spawn_blocking(move || {
             crate::workspace::discover(&directory).map(|mut repositories| {
@@ -20833,6 +20833,26 @@ impl Engine {
             *attachments = self
                 .attach_repositories_for_call(session, mode, ctx, call)
                 .await;
+            // A repository's instructions say how it may be changed, and the
+            // model has not seen those of one attached just now. A call that
+            // changes things waits for them: it is answered with the
+            // instructions instead of being run, and the model sends it
+            // again. A call that only reads runs, and brings them along.
+            if mutates && attachments.bring_instructions() {
+                let message = repositories::INSTRUCTIONS_FIRST;
+                self.store
+                    .append_event_async(
+                        scope.clone(),
+                        Event::ToolCompleted {
+                            call_id: call_id.clone(),
+                            status: ToolStatus::Error,
+                            result: serde_json::json!({ "error": message }),
+                            execution_duration_ms: None,
+                        },
+                    )
+                    .await?;
+                return Ok((message.into(), Vec::new()));
+            }
         }
 
         // Repository discovery and classification do not depend on the tool
@@ -27618,32 +27638,34 @@ mod tests {
     async fn a_path_under_an_unattached_repository_attaches_it() {
         let temp = tempfile::tempdir().unwrap();
         let directory = temp.path().join("git");
-        for name in ["alpha", "beta", "gamma"] {
+        for name in ["alpha", "beta", "gamma", "delta"] {
             init_engine_test_repo(&directory.join(name));
         }
-        // beta carries its own instructions.
-        std::fs::write(directory.join("beta").join("AGENTS.md"), "BETA RULES\n").unwrap();
-        for args in [
-            &["add", "AGENTS.md"][..],
-            &[
-                "-c",
-                "user.name=trouve test",
-                "-c",
-                "user.email=trouve@example.invalid",
-                "commit",
-                "-q",
-                "-m",
-                "instructions",
-            ],
-        ] {
-            let mut command = std::process::Command::new("git");
-            command.arg("-C").arg(directory.join("beta")).args(args);
-            assert!(
-                trouve_process::output(&mut command)
-                    .unwrap()
-                    .status
-                    .success()
-            );
+        // beta and delta carry their own instructions.
+        for (name, rules) in [("beta", "BETA RULES\n"), ("delta", "DELTA RULES\n")] {
+            std::fs::write(directory.join(name).join("AGENTS.md"), rules).unwrap();
+            for args in [
+                &["add", "AGENTS.md"][..],
+                &[
+                    "-c",
+                    "user.name=trouve test",
+                    "-c",
+                    "user.email=trouve@example.invalid",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "instructions",
+                ],
+            ] {
+                let mut command = std::process::Command::new("git");
+                command.arg("-C").arg(directory.join(name)).args(args);
+                assert!(
+                    trouve_process::output(&mut command)
+                        .unwrap()
+                        .status
+                        .success()
+                );
+            }
         }
         let engine = Arc::new(
             Engine::new(
@@ -27795,6 +27817,9 @@ mod tests {
             "{allowed}"
         );
         assert_eq!(attached(), ["alpha", "beta", "gamma"]);
+        // gamma has no instructions, so the write that attached it ran.
+        let root = PathBuf::from(&session.worktree_path);
+        assert!(root.join("gamma").join("note.txt").exists());
 
         // Detaching is the user's decision; a later read does not undo it.
         engine
@@ -27805,6 +27830,40 @@ mod tests {
         assert_eq!(attached(), ["alpha", "gamma"]);
         // The model is told why the files are not there.
         assert!(refused.contains("the user detached it"), "{refused}");
+
+        // A call that changes a repository attached just now, which has
+        // instructions, is answered with them instead of being run: the
+        // model has to see them before it changes anything there.
+        let change = |id: &str| {
+            let call = trouve_providers::ToolCallRequest {
+                id: id.into(),
+                name: "write_file".into(),
+                arguments: serde_json::json!({ "path": "delta/note.txt", "content": "x" }),
+            };
+            let (engine, live, thread, ctx, cancel, mode) = (
+                engine.clone(),
+                live.clone(),
+                thread.clone(),
+                ctx.clone(),
+                cancel.clone(),
+                mode.clone(),
+            );
+            async move {
+                engine
+                    .handle_tool_call(&live, &thread, 1, &mode, &ctx, &call, &cancel)
+                    .await
+                    .unwrap()
+                    .0
+            }
+        };
+        let held_back = change("call-5").await;
+        assert!(held_back.contains("was not run"), "{held_back}");
+        assert!(held_back.contains("DELTA RULES"), "{held_back}");
+        assert_eq!(attached(), ["alpha", "delta", "gamma"]);
+        assert!(!root.join("delta").join("note.txt").exists());
+        let sent_again = change("call-6").await;
+        assert!(!sent_again.contains("was not run"), "{sent_again}");
+        assert!(root.join("delta").join("note.txt").exists());
     }
 
     #[tokio::test]
@@ -27970,6 +28029,29 @@ mod tests {
                 .status
                 .success()
         );
+
+        // A repository that is busy elsewhere does not hold the turn up:
+        // the refresh gives up when its time is spent, and the next turn
+        // brings the repository up to date.
+        base_gains("beta", "later.txt");
+        let busy = engine.repository_git_lock(&directory.join("beta"));
+        let held = busy.lock().await;
+        let live = engine.get_session(&session.id).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            engine.refresh_untouched_repositories_within(
+                &live,
+                &thread.id,
+                &cancel,
+                Duration::from_millis(200),
+            ),
+        )
+        .await
+        .expect("the refresh gives up instead of waiting for the repository");
+        assert!(!root.join("beta").join("later.txt").exists());
+        drop(held);
+        refresh().await;
+        assert!(root.join("beta").join("later.txt").exists());
 
         // Once the chat has work in beta, beta is the chat's and no longer
         // follows its base.

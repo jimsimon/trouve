@@ -21,7 +21,7 @@ impl Engine {
     /// Serialize git operations that touch one repository's shared state
     /// (fetch, `worktree add`, branch creation) across every session, so
     /// concurrent chats attaching the same repository do not race.
-    fn repository_git_lock(&self, repository: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    pub(super) fn repository_git_lock(&self, repository: &Path) -> Arc<tokio::sync::Mutex<()>> {
         let key = repository
             .canonicalize()
             .unwrap_or_else(|_| repository.to_path_buf());
@@ -789,8 +789,24 @@ impl Engine {
         thread_id: &str,
         cancel: &tokio_util::sync::CancellationToken,
     ) {
+        /// How long a turn waits to have its repositories brought up to
+        /// date. Past it the turn starts on the worktrees as they are.
+        const STARTUP_BUDGET: Duration = Duration::from_secs(3);
+        self.refresh_untouched_repositories_within(session, thread_id, cancel, STARTUP_BUDGET)
+            .await;
+    }
+
+    /// [`Self::refresh_untouched_repositories`] with the time it may take.
+    pub(super) async fn refresh_untouched_repositories_within(
+        &self,
+        session: &Session,
+        thread_id: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+        budget: Duration,
+    ) {
         /// A repository's remote is asked at most this often.
         const FETCH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+        let deadline = tokio::time::Instant::now() + budget;
         if !self.session_is_multi_repository(session).unwrap_or(false) {
             return;
         }
@@ -843,21 +859,28 @@ impl Engine {
         // worktree: it runs without the session's mutation lane and ends
         // as soon as the turn is cancelled.
         let fetches = requests.iter().map(|(mount, request)| async move {
-            let due = {
-                let mut fetched = self.repository_refresh_fetches.lock().unwrap();
-                let due = fetched
+            let fetch_due = || {
+                self.repository_refresh_fetches
+                    .lock()
+                    .unwrap()
                     .get(&mount.repository_path)
-                    .is_none_or(|last| last.elapsed() >= FETCH_INTERVAL);
-                if due {
-                    fetched.insert(mount.repository_path.clone(), Instant::now());
-                }
-                due
+                    .is_none_or(|last| last.elapsed() >= FETCH_INTERVAL)
             };
-            if !due {
+            if !fetch_due() {
                 return;
             }
             let repository_lock = self.repository_git_lock(Path::new(&mount.repository_path));
             let _repository = repository_lock.lock().await;
+            // Another chat may have asked while this one waited for the
+            // repository. The fetch is counted only once it starts, so one
+            // abandoned in the wait is tried again by the next turn.
+            if !fetch_due() {
+                return;
+            }
+            self.repository_refresh_fetches
+                .lock()
+                .unwrap()
+                .insert(mount.repository_path.clone(), Instant::now());
             if let Err(error) = self.executor.fetch_session_repository_base(request).await {
                 tracing::debug!(
                     session_id = %session.id,
@@ -871,21 +894,30 @@ impl Engine {
             biased;
             _ = cancel.cancelled() => return,
             _ = futures::future::join_all(fetches) => {}
+            // A slow remote does not hold the turn up. A fetch that has
+            // started ends on its own, and the next turn finds what it
+            // brought without asking again.
+            _ = tokio::time::sleep_until(deadline) => return,
         }
 
         // Then the worktrees, which is local and quick, under the lane that
-        // keeps tools out of them.
+        // keeps tools out of them. Waiting for that lane, or for a
+        // repository another chat is working in, counts against the same
+        // budget.
         let _mutation = tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
             permit = self.tool_mutation_permit(&session.id) => permit,
+            _ = tokio::time::sleep_until(deadline) => return,
         };
         if in_use() {
             return;
         }
         let refreshes = requests.into_iter().map(|(mount, mut request)| async move {
             let repository_lock = self.repository_git_lock(Path::new(&mount.repository_path));
-            let _repository = repository_lock.lock().await;
+            let _repository = tokio::time::timeout_at(deadline, repository_lock.lock())
+                .await
+                .ok()?;
             // Another turn may have recorded work here while the fetch ran,
             // and undone it again. What counts is the history as it is now,
             // with nothing else able to add to it.
@@ -1402,6 +1434,23 @@ pub(super) struct CallAttachments {
     pub(super) left_detached: Vec<String>,
 }
 
+impl CallAttachments {
+    /// Whether a repository attached for this call has instructions the
+    /// model has not seen yet.
+    pub(super) fn bring_instructions(&self) -> bool {
+        self.attached.iter().any(|repository| {
+            repository_instructions(&repository.name, Path::new(&repository.worktree_path))
+                .is_some()
+        })
+    }
+}
+
+/// What a call that changes things is answered with when a repository was
+/// attached for it and has instructions: they follow in the same result.
+pub(super) const INSTRUCTIONS_FIRST: &str = "This call was not run. It is the first to use a \
+     repository that has just been attached to this chat, and that repository has instructions \
+     for changing it. They follow. Send the call again once it fits them.";
+
 /// What the model is told when a call referred to a repository the user
 /// detached: why its files are not there, and how to get them back.
 pub(super) fn detached_repository_note(name: &str) -> String {
@@ -1564,7 +1613,9 @@ pub fn attach_repository_spec() -> ToolSpec {
                       repository's own instructions. A repository is also attached \
                       automatically when a tool call uses a path under `<name>/` or a command \
                       runs `cd <name>`, so call this to choose `base_ref` or before a command \
-                      that does not name the repository's directory. Attaching one that is \
+                      that does not name the repository's directory. A call that would change \
+                      a repository attached this way, when it has instructions, is answered \
+                      with them instead of being run; send it again. Attaching one that is \
                       already attached is a no-op."
             .into(),
         parameters: serde_json::json!({

@@ -121,13 +121,13 @@ fn index_status(
     }
 }
 
-/// A repository's index status, waiting for a build in progress. Blocking:
-/// for `spawn_blocking`.
+/// A repository's index status, or `None` while the index is not loaded or
+/// is being built: a listing never waits for a build.
 pub(super) fn repository_index_status(
     cache: &trouve_search::mcp::IndexCache,
     repository: &str,
 ) -> Option<trouve_protocol::RepositoryIndexStatus> {
-    cache.loaded_status(repository).map(index_status)
+    cache.loaded_status_if_idle(repository).map(index_status)
 }
 
 /// A stand-in for a GitHub credential in cache keys: results fetched with
