@@ -1435,14 +1435,53 @@ pub(super) struct CallAttachments {
 }
 
 impl CallAttachments {
-    /// Whether a repository attached for this call has instructions the
-    /// model has not seen yet.
-    pub(super) fn bring_instructions(&self) -> bool {
-        self.attached.iter().any(|repository| {
+    /// The repositories attached for this call that have instructions,
+    /// which the model has not seen yet.
+    fn with_instructions(&self) -> impl Iterator<Item = &SessionRepository> {
+        self.attached.iter().filter(|repository| {
             repository_instructions(&repository.name, Path::new(&repository.worktree_path))
                 .is_some()
         })
     }
+
+    pub(super) fn bring_instructions(&self) -> bool {
+        self.with_instructions().next().is_some()
+    }
+}
+
+impl Engine {
+    /// Record the repositories `attachments` brought instructions for, and
+    /// return every repository whose instructions the model has still to
+    /// read. Only the calls of one model response are tracked: a call that
+    /// arrives on its own is judged by what it attached itself.
+    pub(super) fn note_unread_repository_instructions(
+        &self,
+        thread_id: &str,
+        attachments: &CallAttachments,
+    ) -> HashSet<String> {
+        let mut unread = self.unread_repository_instructions.lock().unwrap();
+        let Some(repositories) = unread.get_mut(thread_id) else {
+            return HashSet::new();
+        };
+        repositories.extend(
+            attachments
+                .with_instructions()
+                .map(|repository| repository.name.clone()),
+        );
+        repositories.clone()
+    }
+}
+
+/// Whether `call` names a path in one of `repositories`.
+pub(super) fn call_refers_to(
+    session_root: &Path,
+    call: &trouve_providers::ToolCallRequest,
+    repositories: &HashSet<String>,
+) -> bool {
+    !repositories.is_empty()
+        && referenced_repository_names(session_root, &call.name, &call.arguments)
+            .iter()
+            .any(|name| repositories.contains(name))
 }
 
 /// What a call that changes things is answered with when a repository was

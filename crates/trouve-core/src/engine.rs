@@ -3780,6 +3780,10 @@ pub struct Engine {
     /// When each repository's base was last fetched to refresh a worktree,
     /// so consecutive turns do not each wait on the network.
     repository_refresh_fetches: Mutex<HashMap<String, Instant>>,
+    /// Per thread, while the calls of one model response run: repositories
+    /// attached for one of them whose instructions the model gets with that
+    /// response's results, and so has not read yet.
+    unread_repository_instructions: Mutex<HashMap<String, HashSet<String>>>,
     /// Repositories brought up to their base branch at the start of each
     /// session's current turn, for that turn's prompt.
     refreshed_repositories: Mutex<HashMap<String, Vec<String>>>,
@@ -4447,6 +4451,7 @@ impl Engine {
             repository_git_locks: Mutex::new(HashMap::new()),
             github_discovery: Mutex::new(workspace_search::GithubDiscovery::default()),
             repository_refresh_fetches: Mutex::new(HashMap::new()),
+            unread_repository_instructions: Mutex::new(HashMap::new()),
             refreshed_repositories: Mutex::new(HashMap::new()),
             session_mount_names: Mutex::new(HashMap::new()),
             workspace_index_cache: Arc::new(trouve_search::mcp::IndexCache::unbounded(vec![
@@ -20406,6 +20411,21 @@ impl Engine {
         calls: Vec<trouve_providers::ToolCallRequest>,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Vec<(String, NativeToolCallResult)> {
+        // The results of these calls reach the model together. Until then
+        // it has not read the instructions of a repository one of them
+        // attaches, so the others must not change that repository either.
+        struct UnreadInstructions<'a>(&'a Engine, &'a str);
+        impl Drop for UnreadInstructions<'_> {
+            fn drop(&mut self) {
+                let mut unread = self.0.unread_repository_instructions.lock().unwrap();
+                unread.remove(self.1);
+            }
+        }
+        self.unread_repository_instructions
+            .lock()
+            .unwrap()
+            .insert(thread.id.clone(), HashSet::new());
+        let _unread_instructions = UnreadInstructions(self, &thread.id);
         let mut results = Vec::with_capacity(calls.len());
         let mut read_batch = Vec::new();
         for (index, call) in calls.into_iter().enumerate() {
@@ -20834,11 +20854,16 @@ impl Engine {
                 .attach_repositories_for_call(session, mode, ctx, call)
                 .await;
             // A repository's instructions say how it may be changed, and the
-            // model has not seen those of one attached just now. A call that
-            // changes things waits for them: it is answered with the
-            // instructions instead of being run, and the model sends it
-            // again. A call that only reads runs, and brings them along.
-            if mutates && attachments.bring_instructions() {
+            // model has not seen those of one attached just now, by this
+            // call or by another of the same response. A call that changes
+            // things waits for them: it is answered with the instructions
+            // instead of being run, and the model sends it again. A call
+            // that only reads runs, and brings them along.
+            let unread = self.note_unread_repository_instructions(&thread.id, attachments);
+            if mutates
+                && (attachments.bring_instructions()
+                    || repositories::call_refers_to(&ctx.worktree, call, &unread))
+            {
                 let message = repositories::INSTRUCTIONS_FIRST;
                 self.store
                     .append_event_async(
@@ -27638,11 +27663,15 @@ mod tests {
     async fn a_path_under_an_unattached_repository_attaches_it() {
         let temp = tempfile::tempdir().unwrap();
         let directory = temp.path().join("git");
-        for name in ["alpha", "beta", "gamma", "delta"] {
+        for name in ["alpha", "beta", "gamma", "delta", "epsilon"] {
             init_engine_test_repo(&directory.join(name));
         }
-        // beta and delta carry their own instructions.
-        for (name, rules) in [("beta", "BETA RULES\n"), ("delta", "DELTA RULES\n")] {
+        // beta, delta and epsilon carry their own instructions.
+        for (name, rules) in [
+            ("beta", "BETA RULES\n"),
+            ("delta", "DELTA RULES\n"),
+            ("epsilon", "EPSILON RULES\n"),
+        ] {
             std::fs::write(directory.join(name).join("AGENTS.md"), rules).unwrap();
             for args in [
                 &["add", "AGENTS.md"][..],
@@ -27864,6 +27893,63 @@ mod tests {
         let sent_again = change("call-6").await;
         assert!(!sent_again.contains("was not run"), "{sent_again}");
         assert!(root.join("delta").join("note.txt").exists());
+
+        // The calls of one model response get their results together, so
+        // none of them may change a repository another of them attached:
+        // not the write beside the read, and not the second write.
+        let response = |ids: [&str; 3]| {
+            let call = |id: &str, name: &str, arguments: serde_json::Value| {
+                trouve_providers::ToolCallRequest {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments,
+                }
+            };
+            let calls = vec![
+                call(
+                    ids[0],
+                    "read_file",
+                    serde_json::json!({ "path": "epsilon/README.md" }),
+                ),
+                call(
+                    ids[1],
+                    "write_file",
+                    serde_json::json!({ "path": "epsilon/a.txt", "content": "a" }),
+                ),
+                call(
+                    ids[2],
+                    "write_file",
+                    serde_json::json!({ "path": "epsilon/b.txt", "content": "b" }),
+                ),
+            ];
+            let (engine, live, thread, ctx, cancel, mode) = (
+                engine.clone(),
+                live.clone(),
+                thread.clone(),
+                ctx.clone(),
+                cancel.clone(),
+                mode.clone(),
+            );
+            async move {
+                engine
+                    .handle_tool_calls_parallel(&live, &thread, 1, &mode, &ctx, calls, &cancel)
+                    .await
+                    .into_iter()
+                    .map(|(_, result)| result.unwrap().0)
+                    .collect::<Vec<_>>()
+            }
+        };
+        let first = response(["call-7", "call-8", "call-9"]).await;
+        assert!(first[0].contains("EPSILON RULES"), "{}", first[0]);
+        assert!(first[1].contains("was not run"), "{}", first[1]);
+        assert!(first[2].contains("was not run"), "{}", first[2]);
+        assert!(!root.join("epsilon").join("a.txt").exists());
+        assert!(!root.join("epsilon").join("b.txt").exists());
+        // The model has the instructions now; the next response's run.
+        let second = response(["call-10", "call-11", "call-12"]).await;
+        assert!(!second[1].contains("was not run"), "{}", second[1]);
+        assert!(root.join("epsilon").join("a.txt").exists());
+        assert!(root.join("epsilon").join("b.txt").exists());
     }
 
     #[tokio::test]
