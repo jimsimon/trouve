@@ -567,7 +567,7 @@ export class TrouveSessionPrPanel extends withSignalTracking(LitElement) {
                 }}
               >
                 ${prs.map((pr) => html`
-                  <option value=${pullRequestOptionValue(pr)}>${pr.state}${pr.draft ? " · draft" : ""} · ${pullRequestsSpanRepositories(prs) ? `${pr.repository} ` : ""}#${pr.number} · ${pr.title}</option>
+                  <option value=${pullRequestOptionValue(pr)}>${pr.state}${pr.draft ? " · draft" : ""} · ${pullRequestsSpanRepositories(prs) ? `${pullRequestSelector(pr)} ` : ""}#${pr.number} · ${pr.title}</option>
                 `)}
               </select>
             `
@@ -1416,7 +1416,25 @@ export class TrouveSessionPrPanel extends withSignalTracking(LitElement) {
   #currentPullRequests(): readonly ProtocolPrInfo[] {
     const projected = this.#store.value?.sessionPullRequests(this.#effectiveSessionId);
     if (projected === undefined) return this.#prs;
-    return projected.length > 0 || this.#prs.length === 0 ? projected : this.#prs;
+    if (projected.length > 0 || this.#prs.length === 0) return projected;
+    // The panel's own list stands in while the projection has nothing yet,
+    // but not for a repository the chat no longer has attached: an empty
+    // projection after a detach means the chat has no pull requests.
+    if (!this.#acrossRepositories()) return this.#prs;
+    const attached = new Set(this.#attachedRepositories());
+    return this.#prs.filter((pr) =>
+      typeof pr.local_repository !== "string" || attached.has(pr.local_repository)
+    );
+  }
+
+  /** Whether the chat is in the workspace directory, where it has the pull
+   * requests of the repositories it has attached and no others. */
+  #acrossRepositories(): boolean {
+    const store = this.#store.value;
+    const workspaceId = store?.sessionMetadata(this.#effectiveSessionId)?.workspace_id;
+    if (store === undefined || workspaceId === undefined) return false;
+    return readSignal(store.workspaces)
+      .find((workspace) => workspace.id === workspaceId)?.kind === "directory";
   }
 
   async #load(): Promise<void> {
@@ -1466,8 +1484,20 @@ export class TrouveSessionPrPanel extends withSignalTracking(LitElement) {
     const selected = prs.find((pr) => this.#isSelectedPr(pr)) ?? prs[0];
     const key = prProjectionKey(selected);
     if (key === this.#loadedPrProjectionKey) return;
+    const repository = selected === undefined ? undefined : pullRequestSelector(selected);
+    // A confirmation or an edit in progress belongs to the pull request it
+    // was started on. When another takes its place, even one with the same
+    // number in another repository, it must not carry over.
+    if (selected?.number !== this.#selectedPrNumber || repository !== this.#selectedPrRepository) {
+      this.#confirmAction = "";
+      this.#mergeCommitTitle = "";
+      this.#mergeCommitMessage = "";
+      this.#editingComment = undefined;
+      this.#editingReviewId = "";
+      this.#dismissingReviewId = "";
+    }
     this.#selectedPrNumber = selected?.number;
-    this.#selectedPrRepository = selected === undefined ? undefined : pullRequestSelector(selected);
+    this.#selectedPrRepository = repository;
     this.#loadedPrProjectionKey = key;
     this.#detailGeneration += 1;
     this.#detail = undefined;

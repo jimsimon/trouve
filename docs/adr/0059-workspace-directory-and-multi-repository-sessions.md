@@ -55,12 +55,15 @@ them.
 - Repositories are attached on demand; a new chat in the workspace directory
   starts with no mounts. Attaching is a session-lifecycle operation available
   to every persona, as session creation is. It happens on its own the first
-  time a tool call names a path under `<repository>/` or a command runs
-  `cd <repository>`; the explicit tool remains for choosing a base branch.
+  time a permitted tool call names a path under `<repository>/` or a command
+  runs `cd <repository>`; a call that is denied attaches nothing. The
+  explicit tool remains for choosing a base branch.
 - A repository a chat has attached but never changed follows its base
   branch: at the start of a turn it is fast-forwarded, and the chat's
   history is moved with it, since such a repository has one state at every
   point of that history. Once the chat edits or commits there it stays put.
+  Nothing moves while another turn or a background job of the chat is
+  running, or where it would overwrite a file git ignores.
 - The session root is the confinement root for tools, the shell working
   directory, and vendor agent working directory. File-mutation tools reject
   paths that are not inside a mount, so every change the agent makes through

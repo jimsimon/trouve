@@ -2609,28 +2609,12 @@ fn fetch_base_remote(repo: &Path, base_ref: &str) -> Result<()> {
     Ok(())
 }
 
-/// Bring a worktree its session has not changed up to the tip of its base
-/// branch, and snapshot it there.
-///
-/// "Not changed" is strict: the worktree is clean, every snapshot the
-/// session recorded for it (`snapshots`) is exactly the commit it was taken
-/// on, and the worktree's HEAD can be fast-forwarded to the base. A worktree
-/// the session edited, committed in, or once held work in is left alone, as
-/// is one whose base was rewritten.
-///
-/// Returns the new snapshot, anchored under `checkpoint_id`, when the
-/// worktree moved or its recorded snapshots no longer describe it. The
-/// caller then makes the session's history refer to it. `fetch` asks the
-/// base's remote first; a remote that cannot be reached is not an error.
-pub fn refresh_untouched_worktree(
-    worktree: &Path,
-    session_id: &str,
-    checkpoint_id: &str,
-    base_ref: &str,
-    snapshots: &[String],
-    fetch: bool,
-) -> Result<Option<String>> {
-    ensure_safe_ref(base_ref)?;
+/// The HEAD of a worktree its session has not changed, or `None` when the
+/// session has. "Not changed" is strict: the worktree is clean, and every
+/// snapshot the session recorded for it (`snapshots`) was taken on the
+/// commit HEAD is at now and holds exactly that commit's files. A worktree
+/// the session edited, committed in, or once held work in is the session's.
+fn untouched_worktree_head(worktree: &Path, snapshots: &[String]) -> Result<Option<String>> {
     if has_changes(worktree)? {
         return Ok(None);
     }
@@ -2639,55 +2623,84 @@ pub fn refresh_untouched_worktree(
             .ok()
             .map(|commit| commit.trim().to_string())
     };
-    let is_ancestor = |ancestor: &str, descendant: &str| {
-        git(
-            worktree,
-            &["merge-base", "--is-ancestor", ancestor, descendant],
-        )
-        .is_ok()
-    };
     let (Some(head), Some(head_tree)) = (resolve("HEAD^{commit}"), resolve("HEAD^{tree}")) else {
         return Ok(None);
     };
-    let mut snapshots_describe_head = true;
     for snapshot in snapshots {
-        let (Some(tree), Some(parent_tree)) = (
-            resolve(&format!("{snapshot}^{{tree}}")),
-            resolve(&format!("{snapshot}^^{{tree}}")),
-        ) else {
-            return Ok(None);
-        };
-        if tree != parent_tree || !is_ancestor(&format!("{snapshot}^"), &head) {
+        let taken_on_head = resolve(&format!("{snapshot}^")).as_deref() == Some(head.as_str());
+        let holds_head = resolve(&format!("{snapshot}^{{tree}}")).as_deref() == Some(&head_tree);
+        if !taken_on_head || !holds_head {
             return Ok(None);
         }
-        snapshots_describe_head &= tree == head_tree;
     }
-    if fetch && let Err(error) = fetch_base_remote(worktree, base_ref) {
-        tracing::debug!(%error, base_ref, "could not fetch the base of an attached repository");
+    Ok(Some(head))
+}
+
+/// Ask the remote of an untouched worktree's base branch for news, so a
+/// following [`refresh_untouched_worktree`] sees it. Changes nothing in the
+/// worktree, and does nothing for one its session has changed.
+pub fn fetch_untouched_worktree_base(
+    worktree: &Path,
+    base_ref: &str,
+    snapshots: &[String],
+) -> Result<()> {
+    ensure_safe_ref(base_ref)?;
+    if untouched_worktree_head(worktree, snapshots)?.is_some() {
+        fetch_base_remote(worktree, base_ref)?;
     }
-    let Some(tip) = resolve(&format!("{base_ref}^{{commit}}")) else {
+    Ok(())
+}
+
+/// Bring a worktree its session has not changed (see
+/// [`untouched_worktree_head`]) up to the local tip of its base branch, and
+/// snapshot it there. Returns the new snapshot, anchored under
+/// `checkpoint_id`, when the worktree moved; the caller then makes the
+/// session's history refer to it.
+///
+/// The worktree is left where it is when its base was rewritten, and when
+/// moving would overwrite a file git ignores: such a file is in no snapshot.
+pub fn refresh_untouched_worktree(
+    worktree: &Path,
+    session_id: &str,
+    checkpoint_id: &str,
+    base_ref: &str,
+    snapshots: &[String],
+) -> Result<Option<String>> {
+    ensure_safe_ref(base_ref)?;
+    let Some(head) = untouched_worktree_head(worktree, snapshots)? else {
         return Ok(None);
     };
-    if tip == head {
-        if snapshots_describe_head {
-            return Ok(None);
-        }
-    } else {
-        if !is_ancestor(&head, &tip) {
-            return Ok(None);
-        }
-        // The user's hooks are not this chat's to run.
-        git(
-            worktree,
-            &[
-                "-c",
-                "core.hooksPath=/dev/null",
-                "merge",
-                "--ff-only",
-                "--quiet",
-                &tip,
-            ],
-        )?;
+    let Ok(tip) = git(
+        worktree,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{base_ref}^{{commit}}"),
+        ],
+    ) else {
+        return Ok(None);
+    };
+    let tip = tip.trim().to_string();
+    if tip == head || git(worktree, &["merge-base", "--is-ancestor", &head, &tip]).is_err() {
+        return Ok(None);
+    }
+    // The user's hooks are not this chat's to run, and an ignored file in
+    // the way of a path the base now tracks is not this chat's to replace.
+    if let Err(error) = git(
+        worktree,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "merge",
+            "--ff-only",
+            "--no-overwrite-ignore",
+            "--quiet",
+            &tip,
+        ],
+    ) {
+        tracing::debug!(%error, "an untouched worktree could not follow its base");
+        return Ok(None);
     }
     // The worktree is clean, so its snapshot is its HEAD's tree.
     let tree = git(worktree, &["rev-parse", "--verify", "HEAD^{tree}"])?;
@@ -4976,15 +4989,9 @@ line three
 
         // Nothing new upstream: nothing to do.
         let refresh = |checkpoint_id: &str, snapshots: &[String]| {
-            refresh_untouched_worktree(
-                &wt,
-                "se_refresh",
-                checkpoint_id,
-                "origin/main",
-                snapshots,
-                true,
-            )
-            .unwrap()
+            fetch_untouched_worktree_base(&wt, "origin/main", snapshots).unwrap();
+            refresh_untouched_worktree(&wt, "se_refresh", checkpoint_id, "origin/main", snapshots)
+                .unwrap()
         };
         assert_eq!(refresh("cp_1", std::slice::from_ref(&baseline)), None);
 
@@ -4999,6 +5006,25 @@ line three
         );
         assert!(checkpoint_ref_exists(&repo, "se_refresh", "cp_2").unwrap());
         assert!(snapshot_matches_head(&wt, &refreshed));
+
+        // An ignored local file in the way of a path the base now tracks is
+        // in no snapshot: the worktree stays where it is rather than lose it.
+        std::fs::write(wt.join(".git-ignore-me"), "local\n").unwrap();
+        std::fs::write(repo.join(".git/info/exclude"), ".git-ignore-me\n").unwrap();
+        std::fs::write(publisher.join(".git-ignore-me"), "tracked upstream\n").unwrap();
+        run(&publisher, &["add", "-f", ".git-ignore-me"]);
+        run(&publisher, &["commit", "-m", "track it"]);
+        run(&publisher, &["push", "origin", "main"]);
+        assert_eq!(
+            refresh("cp_ignored", std::slice::from_ref(&refreshed)),
+            None
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join(".git-ignore-me")).unwrap(),
+            "local\n"
+        );
+        std::fs::remove_file(wt.join(".git-ignore-me")).unwrap();
+        let refreshed = refresh("cp_2b", std::slice::from_ref(&refreshed)).unwrap();
 
         // Work in the worktree makes it the session's: it stays put, with
         // uncommitted changes and after a commit alike.
@@ -5020,6 +5046,41 @@ line three
         );
         assert_eq!(refresh("cp_4", std::slice::from_ref(&refreshed)), None);
         assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "two\n");
+
+        // It stays the session's even once the base contains that commit,
+        // as it does after the session's branch is merged: history that
+        // records the session's own work is never rewritten.
+        let after_commit = checkpoint(&wt, "se_refresh", "cp_5", "after commit").unwrap();
+        let merged = run(
+            &wt,
+            &[
+                "-c",
+                "user.name=trouve test",
+                "-c",
+                "user.email=trouve@example.invalid",
+                "commit-tree",
+                "HEAD^{tree}",
+                "-p",
+                "HEAD",
+                "-m",
+                "base after the merge",
+            ],
+        );
+        run(
+            &repo,
+            &["update-ref", "refs/remotes/origin/main", merged.trim()],
+        );
+        assert_eq!(
+            refresh_untouched_worktree(
+                &wt,
+                "se_refresh",
+                "cp_6",
+                "origin/main",
+                &[refreshed.clone(), after_commit],
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]

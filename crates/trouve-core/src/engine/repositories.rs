@@ -77,6 +77,33 @@ impl Engine {
         }
     }
 
+    /// The commit every attached repository is at in the session's selected
+    /// checkpoint. One the checkpoint does not mention, because it was
+    /// attached after the point an undo returned to, is at its attach
+    /// baseline, where a restore leaves it. Attach, detach, and
+    /// `spawn_session` all start from this map, so none of them drops an
+    /// attached repository from history.
+    pub(super) fn attached_mount_commits(&self, session_id: &str) -> Result<Vec<(String, String)>> {
+        let recorded = self
+            .store
+            .current_checkpoint_commits(session_id)?
+            .into_iter()
+            .collect::<HashMap<_, _>>();
+        let mut commits = Vec::new();
+        for mount in self.store.session_mounts(session_id)? {
+            let commit = match recorded.get(&mount.mount_path) {
+                Some(commit) => Some(commit.clone()),
+                None => self
+                    .store
+                    .mount_baseline_commit(session_id, &mount.mount_path)?,
+            };
+            if let Some(commit) = commit {
+                commits.push((mount.mount_path, commit));
+            }
+        }
+        Ok(commits)
+    }
+
     /// Repository worktrees a session owns.
     pub fn session_repositories(
         &self,
@@ -447,7 +474,8 @@ impl Engine {
         };
         let attached = session_repository(&mount);
         let persisted = (|| -> Result<()> {
-            let mut commits = self.store.current_checkpoint_commits(session_id)?;
+            let mut commits = self.attached_mount_commits(session_id)?;
+            commits.retain(|(mount_path, _)| mount_path != name);
             commits.push((name.to_string(), creation.checkpoint_commit.clone()));
             let checkpoint = CheckpointRow {
                 id: checkpoint_id.clone(),
@@ -675,12 +703,8 @@ impl Engine {
             )
             .await
             .map_err(|error| EngineError::Internal(anyhow!(error)))?;
-        let mut commits = self
-            .store
-            .current_checkpoint_commits(session_id)?
-            .into_iter()
-            .filter(|(mount_path, _)| mount_path != name)
-            .collect::<Vec<_>>();
+        let mut commits = self.attached_mount_commits(session_id)?;
+        commits.retain(|(mount_path, _)| mount_path != name);
         commits.push((name.to_string(), snapshot.clone()));
         let checkpoint = CheckpointRow {
             id: checkpoint_id.clone(),
@@ -756,7 +780,9 @@ impl Engine {
     /// state at every point of that history, its base branch's.
     ///
     /// Nothing here can fail the turn. A repository that cannot be reached,
-    /// fast-forwarded, or recorded simply stays where it is.
+    /// fast-forwarded, or recorded simply stays where it is. The caller
+    /// holds the session's lifecycle lease, so no restore or deletion runs
+    /// alongside.
     pub(super) async fn refresh_untouched_repositories(
         &self,
         session: &Session,
@@ -772,33 +798,52 @@ impl Engine {
             .lock()
             .unwrap()
             .remove(&session.id);
-        // Files must not change under another turn that is reading them.
-        if self
-            .active_threads
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(thread, active_session)| *active_session == session.id && thread != thread_id)
-        {
+        // Files must not change under anything that is reading them: another
+        // turn of this chat, or a background job it left running.
+        let in_use = || {
+            self.active_threads
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(thread, active)| *active == session.id && thread != thread_id)
+                || !self
+                    .executor
+                    .running_background_jobs(Path::new(&session.worktree_path))
+                    .is_empty()
+        };
+        if in_use() {
             return;
         }
         let Ok(mounts) = self.store.session_mounts(&session.id) else {
             return;
         };
-        if mounts.is_empty() {
+        let requests = mounts
+            .into_iter()
+            .filter_map(|mount| {
+                let snapshots = self
+                    .store
+                    .mount_snapshot_commits(&session.id, &mount.mount_path)
+                    .ok()?;
+                let request = crate::tools::SessionRepositoryRefresh {
+                    managed_worktree_root: self.data_dir.join("worktrees"),
+                    worktree: PathBuf::from(&mount.worktree_path),
+                    session_id: session.id.clone(),
+                    checkpoint_id: new_id("cp"),
+                    base_ref: mount.base_ref.clone(),
+                    snapshots,
+                };
+                Some((mount, request))
+            })
+            .collect::<Vec<_>>();
+        if requests.is_empty() {
             return;
         }
-        let _mutation = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return,
-            permit = self.tool_mutation_permit(&session.id) => permit,
-        };
-        let refreshes = mounts.into_iter().map(|mount| async move {
-            let snapshots = self
-                .store
-                .mount_snapshot_commits(&session.id, &mount.mount_path)
-                .ok()?;
-            let fetch = {
+
+        // First the network, which can be slow and changes nothing in any
+        // worktree: it runs without the session's mutation lane and ends
+        // as soon as the turn is cancelled.
+        let fetches = requests.iter().map(|(mount, request)| async move {
+            let due = {
                 let mut fetched = self.repository_refresh_fetches.lock().unwrap();
                 let due = fetched
                     .get(&mount.repository_path)
@@ -808,21 +853,42 @@ impl Engine {
                 }
                 due
             };
+            if !due {
+                return;
+            }
             let repository_lock = self.repository_git_lock(Path::new(&mount.repository_path));
             let _repository = repository_lock.lock().await;
-            let checkpoint_id = new_id("cp");
-            let worktree = PathBuf::from(&mount.worktree_path);
+            if let Err(error) = self.executor.fetch_session_repository_base(request).await {
+                tracing::debug!(
+                    session_id = %session.id,
+                    repository = mount.mount_path,
+                    error,
+                    "could not fetch the base of an attached repository"
+                );
+            }
+        });
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            _ = futures::future::join_all(fetches) => {}
+        }
+
+        // Then the worktrees, which is local and quick, under the lane that
+        // keeps tools out of them.
+        let _mutation = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            permit = self.tool_mutation_permit(&session.id) => permit,
+        };
+        if in_use() {
+            return;
+        }
+        let refreshes = requests.into_iter().map(|(mount, request)| async move {
+            let repository_lock = self.repository_git_lock(Path::new(&mount.repository_path));
+            let _repository = repository_lock.lock().await;
             let snapshot = match self
                 .executor
-                .refresh_session_repository_worktree(&crate::tools::SessionRepositoryRefresh {
-                    managed_worktree_root: self.data_dir.join("worktrees"),
-                    worktree: worktree.clone(),
-                    session_id: session.id.clone(),
-                    checkpoint_id: checkpoint_id.clone(),
-                    base_ref: mount.base_ref.clone(),
-                    snapshots,
-                    fetch,
-                })
+                .refresh_session_repository_worktree(&request)
                 .await
             {
                 Ok(snapshot) => snapshot?,
@@ -846,7 +912,7 @@ impl Engine {
             if let Err(error) = self.store.move_mount_history(
                 &session.id,
                 &mount.mount_path,
-                &checkpoint_id,
+                &request.checkpoint_id,
                 &snapshot,
             ) {
                 // The worktree moved but history did not: the next
@@ -862,7 +928,12 @@ impl Engine {
             if let Some(earliest) = earliest
                 && let Err(error) = self
                     .executor
-                    .move_checkpoint_worktree_ref(&worktree, &session.id, &earliest, &snapshot)
+                    .move_checkpoint_worktree_ref(
+                        &request.worktree,
+                        &session.id,
+                        &earliest,
+                        &snapshot,
+                    )
                     .await
             {
                 tracing::warn!(
@@ -1030,10 +1101,8 @@ impl Engine {
             // something in one that is not cloned. GitHub is asked without
             // being told to: first by name and description, below, then by
             // what is in the code.
-            let fall_back = !include_remote
-                && nothing_local
-                && text("query").is_some()
-                && self.github_discovery_available();
+            let fall_back =
+                nothing_local && text("query").is_some() && self.github_discovery_available();
             // Repositories the account can reach but that are not cloned
             // yet, so the model can find one to clone.
             if include_remote || fall_back {
@@ -1307,6 +1376,16 @@ fn repository_instructions(name: &str, worktree: &Path) -> Option<String> {
     (!sections.is_empty()).then(|| sections.join("\n\n"))
 }
 
+/// Name of the one attached repository `session` is narrowed to, as
+/// [`Engine::session_scoped_to_repository`] leaves it. `None` for a session
+/// that is itself one repository.
+pub(super) fn scoped_repository_name(session: &Session) -> Option<String> {
+    match session.repositories.as_slice() {
+        [repository] if !repository.name.is_empty() => Some(repository.name.clone()),
+        _ => None,
+    }
+}
+
 /// What happened to the repositories a tool call referred to but the chat
 /// did not have attached.
 #[derive(Default)]
@@ -1413,7 +1492,14 @@ fn referenced_repository_names(
             }
         }
     }
-    for command in shell_command_values(tool, args) {
+    // Only a command is read as one: an edit script's body is file content,
+    // and a path it happens to mention is not a place the call goes.
+    let commands = if tool == "shell" {
+        shell_command_values(tool, args)
+    } else {
+        Vec::new()
+    };
+    for command in commands {
         let words = command
             .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
             .filter(|word| !word.is_empty())
@@ -1878,6 +1964,16 @@ mod tests {
         assert!(shell("ls -la && echo done").is_empty());
         assert!(names("read_file", serde_json::json!({ "path": "/etc/alpha/x" })).is_empty());
         assert!(names("read_file", serde_json::json!({ "path": "../alpha/x" })).is_empty());
+        // What an edit writes is content, whatever paths it mentions.
+        assert_eq!(
+            names(
+                "apply_patch",
+                serde_json::json!({
+                    "input": "*** Begin Patch\n*** Update File: alpha/README.md\n+See beta/src for details\n*** End Patch"
+                })
+            ),
+            ["alpha"]
+        );
         // Another MCP server's arguments are not interpreted.
         assert!(
             names(

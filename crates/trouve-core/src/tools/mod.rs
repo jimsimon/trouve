@@ -1210,6 +1210,15 @@ pub trait ToolExecutor: Send + Sync {
     ) -> Result<Option<String>, String> {
         Ok(None)
     }
+    /// Ask the remote of a repository worktree's base branch for news,
+    /// without changing the worktree. Nothing is asked for a worktree the
+    /// session has changed.
+    async fn fetch_session_repository_base(
+        &self,
+        _request: &SessionRepositoryRefresh,
+    ) -> Result<(), String> {
+        Ok(())
+    }
     /// Re-anchor an existing checkpoint id at `commit` in one repository.
     async fn move_checkpoint_worktree_ref(
         &self,
@@ -1328,8 +1337,6 @@ pub struct SessionRepositoryRefresh {
     pub base_ref: String,
     /// Every snapshot the session has recorded for this repository.
     pub snapshots: Vec<String>,
-    /// Ask the base branch's remote first.
-    pub fetch: bool,
 }
 
 /// Best effort: a branch that cannot be examined or deleted is simply left,
@@ -4320,7 +4327,6 @@ impl ToolExecutor for LocalToolExecutor {
         let checkpoint_id = request.checkpoint_id.clone();
         let base_ref = request.base_ref.clone();
         let snapshots = request.snapshots.clone();
-        let fetch = request.fetch;
         tokio::task::spawn_blocking(move || {
             crate::git::refresh_untouched_worktree(
                 &worktree,
@@ -4328,11 +4334,26 @@ impl ToolExecutor for LocalToolExecutor {
                 &checkpoint_id,
                 &base_ref,
                 &snapshots,
-                fetch,
             )
         })
         .await
         .map_err(|error| format!("repository refresh worker failed: {error}"))?
+        .map_err(|error| format!("{error:#}"))
+    }
+
+    async fn fetch_session_repository_base(
+        &self,
+        request: &SessionRepositoryRefresh,
+    ) -> Result<(), String> {
+        let (_, worktree) =
+            canonical_managed_path(&request.managed_worktree_root, &request.worktree)?;
+        let base_ref = request.base_ref.clone();
+        let snapshots = request.snapshots.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::git::fetch_untouched_worktree_base(&worktree, &base_ref, &snapshots)
+        })
+        .await
+        .map_err(|error| format!("repository fetch worker failed: {error}"))?
         .map_err(|error| format!("{error:#}"))
     }
 

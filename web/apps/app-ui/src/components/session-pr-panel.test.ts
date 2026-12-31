@@ -99,6 +99,21 @@ describe("session pull-request workspace", () => {
     );
   });
 
+  it("drops a pending confirmation when another pull request takes the selection", () => {
+    // Detaching a repository can replace alpha#7 with beta#7 under an open
+    // "merge" confirmation; the confirmation is for the one it was asked on.
+    expect(source).toMatch(
+      /selected\?\.number !== this\.#selectedPrNumber \|\| repository !== this\.#selectedPrRepository\) \{\s+this\.#confirmAction = "";/u,
+    );
+  });
+
+  it("does not bring back cached pull requests of a detached repository", () => {
+    expect(source).toContain("if (!this.#acrossRepositories()) return this.#prs;");
+    expect(source).toContain(
+      'typeof pr.local_repository !== "string" || attached.has(pr.local_repository)',
+    );
+  });
+
   it("loads only the selected changed file into the diff workspace", () => {
     expect(source).toContain('class="pr-file-tree"');
     expect(source).toContain('role="tree"');

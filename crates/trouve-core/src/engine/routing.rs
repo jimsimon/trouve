@@ -1328,8 +1328,6 @@ impl Engine {
             .store
             .workspace(&session.workspace_id)?
             .context("workspace vanished")?;
-        self.refresh_untouched_repositories(&session, &thread.id, &cancel)
-            .await;
         let scope = Scope::Thread(thread.id.clone());
         let worktree = PathBuf::from(&session.worktree_path);
         let canonical_worktree = worktree.canonicalize()?;
@@ -1432,6 +1430,8 @@ impl Engine {
             _ = cancel.cancelled() => bail!("turn cancelled"),
             guard = session_lifecycle.read() => guard,
         };
+        self.refresh_untouched_repositories(&session, &thread.id, &cancel)
+            .await;
         let mut first_candidate = 0;
         let mut route_admission = Some(if prompt.background {
             let route = candidates

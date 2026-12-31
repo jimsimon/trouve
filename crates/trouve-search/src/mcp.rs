@@ -145,11 +145,26 @@ impl IndexCache {
 
     /// Status of a repository's index when this cache has it loaded. Never
     /// builds, loads, or revalidates anything.
+    ///
+    /// Waits while the index is being built or revalidated; call it off
+    /// async workers, or use [`Self::loaded_status_if_idle`].
     pub fn loaded_status(&self, repo: &str) -> Option<LoadedIndexStatus> {
         let key = self.cache_key(repo, &self.default_content);
         let entry = lock_unpoisoned(&self.entries).get(&key).cloned()?;
         let built = read_unpoisoned(&entry.built);
-        let built = built.as_ref()?;
+        Self::status_of(built.as_ref()?)
+    }
+
+    /// [`Self::loaded_status`] that never waits: `None` also while the index
+    /// is being built or revalidated.
+    pub fn loaded_status_if_idle(&self, repo: &str) -> Option<LoadedIndexStatus> {
+        let key = self.cache_key(repo, &self.default_content);
+        let entry = lock_unpoisoned(&self.entries).get(&key).cloned()?;
+        let built = entry.built.try_read().ok()?;
+        Self::status_of(built.as_ref()?)
+    }
+
+    fn status_of(built: &BuiltIndex) -> Option<LoadedIndexStatus> {
         Some(LoadedIndexStatus {
             indexed_files: built.index.indexed_file_count(),
             total_chunks: built.index.chunks.len(),

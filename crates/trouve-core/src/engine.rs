@@ -10370,7 +10370,15 @@ impl Engine {
         repository: Option<&str>,
     ) -> Result<Vec<trouve_protocol::PrInfo>, EngineError> {
         let mut targets = self.pr_target_sessions(session_id, repository)?;
-        if targets.len() == 1 {
+        // One repository asked for by name, or a session that is one
+        // repository: its failure is the caller's answer. A chat across
+        // repositories listing all of them skips those without a GitHub
+        // remote, also when it has only one attached.
+        let across_repositories = repository.is_none_or(str::is_empty)
+            && targets
+                .first()
+                .is_some_and(|target| repositories::scoped_repository_name(target).is_some());
+        if targets.len() == 1 && !across_repositories {
             return self.session_prs_in(&targets.remove(0)).await;
         }
         let mut prs = Vec::new();
@@ -10473,6 +10481,13 @@ impl Engine {
                 std::cmp::Reverse(pr.number),
             )
         });
+        // Each pull request says which attached repository it belongs to,
+        // so a client can keep telling them apart after an action.
+        if let Some(name) = repositories::scoped_repository_name(session) {
+            for pr in &mut prs {
+                pr.local_repository.get_or_insert_with(|| name.clone());
+            }
+        }
         Ok(prs)
     }
 
@@ -10665,6 +10680,10 @@ impl Engine {
             .await
             .map_err(github_engine_error)?;
         detail.info.workspace_id = pr.workspace_id.clone();
+        detail.info.local_repository = pr
+            .local_repository
+            .clone()
+            .or_else(|| repositories::scoped_repository_name(session));
         detail.info.trouve_review = pr.trouve_review.clone();
         Ok(self
             .github_pr_detail_cache
@@ -11463,6 +11482,7 @@ impl Engine {
             .await
             .map_err(github_engine_error)?;
         pr.workspace_id = session.workspace_id.clone();
+        pr.local_repository = repositories::scoped_repository_name(&session);
         self.store.append_event(
             Scope::Session(session.id.clone()),
             Event::SessionPrOpened {
@@ -12431,21 +12451,30 @@ impl Engine {
     ) -> Result<WorkspaceRepositoryList, EngineError> {
         let workspace = self.directory_workspace(id)?;
         let directory = PathBuf::from(&workspace.path);
-        let repositories =
-            tokio::task::spawn_blocking(move || crate::workspace::discover(&directory))
-                .await
-                .map_err(|error| EngineError::Internal(anyhow!(error)))?
-                .map_err(|error| {
-                    EngineError::Internal(anyhow!(
-                        "listing workspace directory {}: {error}",
-                        workspace.path
-                    ))
-                })?;
+        // Reading an index's status waits while that index is being built,
+        // so it happens with the listing, off the async workers.
+        let index_cache = self.workspace_index_cache.clone();
+        let repositories = tokio::task::spawn_blocking(move || {
+            crate::workspace::discover(&directory).map(|mut repositories| {
+                for repository in &mut repositories {
+                    repository.index =
+                        workspace_search::repository_index_status(&index_cache, &repository.path);
+                }
+                repositories
+            })
+        })
+        .await
+        .map_err(|error| EngineError::Internal(anyhow!(error)))?
+        .map_err(|error| {
+            EngineError::Internal(anyhow!(
+                "listing workspace directory {}: {error}",
+                workspace.path
+            ))
+        })?;
         let mut repositories = repositories;
         let excluded = self.store.search_excluded_repositories(&workspace.id)?;
         for repository in &mut repositories {
             repository.search_excluded = excluded.contains(&repository.name);
-            repository.index = self.workspace_index_status(&repository.path);
         }
         if self.note_workspace_repository_names(
             &workspace.id,
@@ -16463,8 +16492,6 @@ impl Engine {
             .store
             .workspace(&session.workspace_id)?
             .context("workspace vanished")?;
-        self.refresh_untouched_repositories(&session, &thread.id, &cancel)
-            .await;
         let scope = Scope::Thread(thread.id.clone());
         let worktree = PathBuf::from(&session.worktree_path);
         let canonical_worktree = worktree.canonicalize()?;
@@ -16504,6 +16531,8 @@ impl Engine {
             _ = cancel.cancelled() => bail!("turn cancelled"),
             guard = session_lifecycle.read() => guard,
         };
+        self.refresh_untouched_repositories(&session, &thread.id, &cancel)
+            .await;
         let admission = self.turn_scheduler.admit(&thread.model, &cancel).await?;
         let ConcreteExecutorSnapshot {
             provider_id,
@@ -20452,8 +20481,8 @@ impl Engine {
     }
 
     /// Run one tool call. In a chat across repositories, a repository the
-    /// call refers to by path is attached first, and the model is told so
-    /// with the call's result.
+    /// call refers to by path is attached once the call itself is permitted,
+    /// and the model is told so with the call's result.
     #[allow(clippy::too_many_arguments)]
     async fn handle_tool_call(
         self: &Arc<Self>,
@@ -20465,16 +20494,18 @@ impl Engine {
         call: &trouve_providers::ToolCallRequest,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<(String, Vec<trouve_providers::ToolImage>)> {
-        // Decided without awaiting: a single-repository session, which
-        // includes every review session, goes straight to the call.
-        let repositories = if ctx.repository_mounts.is_some() && !cancel.is_cancelled() {
-            self.attach_repositories_for_call(session, mode, ctx, call)
-                .await
-        } else {
-            repositories::CallAttachments::default()
-        };
+        let mut repositories = repositories::CallAttachments::default();
         let (mut content, images) = self
-            .run_tool_call(session, thread, turn, mode, ctx, call, cancel)
+            .run_tool_call(
+                session,
+                thread,
+                turn,
+                mode,
+                ctx,
+                call,
+                cancel,
+                &mut repositories,
+            )
             .await?;
         for repository in &repositories.attached {
             content.push_str(&repositories::attached_repository_note(repository));
@@ -20497,6 +20528,7 @@ impl Engine {
         ctx: &ToolCtx,
         call: &trouve_providers::ToolCallRequest,
         cancel: &tokio_util::sync::CancellationToken,
+        attachments: &mut repositories::CallAttachments,
     ) -> Result<(String, Vec<trouve_providers::ToolImage>)> {
         // The disposable review task arms this authority before dispatching
         // its prompt. Reserve synchronously before any engine-served wait,
@@ -20791,6 +20823,14 @@ impl Engine {
                 )
                 .await?;
             return Ok(("Tool call denied by the user.".into(), Vec::new()));
+        }
+
+        // The call is permitted. Only now are the repositories it refers to
+        // attached: a call that was denied must leave nothing behind.
+        if ctx.repository_mounts.is_some() && !cancel.is_cancelled() {
+            *attachments = self
+                .attach_repositories_for_call(session, mode, ctx, call)
+                .await;
         }
 
         // Repository discovery and classification do not depend on the tool
@@ -21218,23 +21258,7 @@ impl Engine {
                 // A repository attached after the checkpoint an undo returned
                 // to has no entry there; it is at its attach baseline, as a
                 // restore leaves it.
-                let recorded = self
-                    .store
-                    .current_checkpoint_commits(&session.id)?
-                    .into_iter()
-                    .collect::<HashMap<_, _>>();
-                let mut commits = Vec::new();
-                for mount in self.store.session_mounts(&session.id)? {
-                    let commit = match recorded.get(&mount.mount_path) {
-                        Some(commit) => Some(commit.clone()),
-                        None => self
-                            .store
-                            .mount_baseline_commit(&session.id, &mount.mount_path)?,
-                    };
-                    if let Some(commit) = commit {
-                        commits.push((mount.mount_path, commit));
-                    }
-                }
+                let commits = self.attached_mount_commits(&session.id)?;
                 let child_session = self
                     .create_directory_session_at(session, title, commits)
                     .await
@@ -26997,6 +27021,15 @@ mod tests {
             changed,
             [("alpha/a.txt", Some("alpha")), ("beta/b.txt", Some("beta"))]
         );
+        // Neither repository has a GitHub remote, so the chat has no pull
+        // requests; that is an empty list, not an error.
+        assert!(
+            engine
+                .session_prs(&session.id, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         // The whole-session patch names the repository in every path too.
         let combined = engine.session_diff(&session.id).await.unwrap();
         assert!(
@@ -27448,8 +27481,18 @@ mod tests {
         engine.restore_checkpoint_by_id(&second).await.unwrap();
         assert!(!root.join("beta").join("b.txt").exists());
         // The repository is still attached, at its baseline, though the
-        // checkpoint the undo returned to does not mention it. A session
-        // spawned now gets it too.
+        // checkpoint the undo returned to does not mention it. Whatever
+        // starts from the chat's current state includes it: a later attach
+        // or detach checkpoint, and a session spawned now.
+        assert_eq!(
+            engine
+                .attached_mount_commits(&session.id)
+                .unwrap()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
+            ["alpha", "beta"]
+        );
         let spawned = engine
             .handle_spawn_tool(
                 &session,
@@ -27690,13 +27733,74 @@ mod tests {
         read("call-3", "gamma/README.md", &restricted).await;
         assert_eq!(attached(), ["alpha", "beta"]);
 
+        // A call the user denies attaches nothing: the repository only
+        // comes in once the call that needs it is allowed to run.
+        let ask_thread = engine
+            .create_thread(CreateThreadRequest {
+                session_id: session.id.clone(),
+                title: None,
+                mode: Some("code".into()),
+                model: None,
+                model_options: serde_json::Map::new(),
+                permission_mode: Some(trouve_protocol::PermissionMode::Ask),
+            })
+            .unwrap();
+        let (ask_live, ask_thread, ask_mode, ask_ctx) = engine
+            .bridged_context_with_cancel(&ask_thread.id, tokio_util::sync::CancellationToken::new())
+            .unwrap();
+        let write = |id: &'static str, decision: ApprovalDecision| {
+            let (engine, live, thread, mode, ctx, cancel) = (
+                engine.clone(),
+                ask_live.clone(),
+                ask_thread.clone(),
+                ask_mode.clone(),
+                ask_ctx.clone(),
+                cancel.clone(),
+            );
+            async move {
+                let call = trouve_providers::ToolCallRequest {
+                    id: id.into(),
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({ "path": "gamma/note.txt", "content": "x" }),
+                };
+                let thread_id = thread.id.clone();
+                let running = tokio::spawn({
+                    let engine = engine.clone();
+                    async move {
+                        engine
+                            .handle_tool_call(&live, &thread, 1, &mode, &ctx, &call, &cancel)
+                            .await
+                            .unwrap()
+                            .0
+                    }
+                });
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while engine.resolve_approval(&thread_id, id, decision).is_err() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the write asks for approval");
+                running.await.unwrap()
+            }
+        };
+        let denied = write("call-denied", ApprovalDecision::Deny).await;
+        assert!(denied.contains("denied"), "{denied}");
+        assert_eq!(attached(), ["alpha", "beta"]);
+        let allowed = write("call-allowed", ApprovalDecision::Approve).await;
+        assert!(
+            allowed.contains("Repository `gamma` was attached"),
+            "{allowed}"
+        );
+        assert_eq!(attached(), ["alpha", "beta", "gamma"]);
+
         // Detaching is the user's decision; a later read does not undo it.
         engine
             .detach_session_repository(&session.id, "beta", false)
             .await
             .unwrap();
         let refused = read("call-4", "beta/README.md", &mode).await;
-        assert_eq!(attached(), ["alpha"]);
+        assert_eq!(attached(), ["alpha", "gamma"]);
         // The model is told why the files are not there.
         assert!(refused.contains("the user detached it"), "{refused}");
     }

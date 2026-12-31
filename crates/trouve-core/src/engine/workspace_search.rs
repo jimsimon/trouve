@@ -29,12 +29,19 @@ const GITHUB_CODE_SEARCHES_PER_MINUTE: usize = 8;
 /// Files returned by one code search.
 const GITHUB_CODE_SEARCH_HITS: u8 = 20;
 
+/// A GitHub host and a hash of the credential used on it.
+type GithubCredential = (String, u64);
+/// The login and organizations a code search is scoped to.
+type CodeSearchOwners = (String, Vec<String>);
+
 /// What the engine remembers of its GitHub lookups, per host.
 #[derive(Default)]
 pub(super) struct GithubDiscovery {
-    listings: HashMap<String, (Instant, Vec<RemoteRepository>)>,
-    owners: HashMap<String, (Instant, (String, Vec<String>))>,
-    searches: HashMap<(String, String), (Instant, Vec<crate::github::RemoteCodeHit>)>,
+    // Everything GitHub returned is keyed by host and credential: what one
+    // account may see is not another's, also on the same host.
+    listings: HashMap<GithubCredential, (Instant, Vec<RemoteRepository>)>,
+    owners: HashMap<GithubCredential, (Instant, CodeSearchOwners)>,
+    searches: HashMap<(String, u64, String), (Instant, Vec<crate::github::RemoteCodeHit>)>,
     recent_searches: HashMap<String, std::collections::VecDeque<Instant>>,
 }
 
@@ -57,6 +64,81 @@ impl GithubDiscovery {
         recent.push_back(now);
         Ok(())
     }
+}
+
+/// Group GitHub code hits by repository for a tool result, saying which
+/// repositories are already cloned in the workspace directory. A cloned
+/// repository the user excluded from workspace search is left out: the
+/// setting keeps its code out of search results, whichever copy was searched.
+fn group_code_hits(
+    hits: &[crate::github::RemoteCodeHit],
+    local: &[WorkspaceRepository],
+) -> Vec<serde_json::Value> {
+    let local_clone = |hit: &crate::github::RemoteCodeHit| {
+        local.iter().find(|candidate| {
+            candidate.remote.as_ref().is_some_and(|remote| {
+                remote.host.eq_ignore_ascii_case(&hit.host)
+                    && format!("{}/{}", remote.owner, remote.name)
+                        .eq_ignore_ascii_case(&hit.repository)
+            })
+        })
+    };
+    let mut repositories: Vec<serde_json::Value> = Vec::new();
+    for hit in hits {
+        let clone = local_clone(hit);
+        if clone.is_some_and(|candidate| candidate.search_excluded) {
+            continue;
+        }
+        let matched = serde_json::json!({ "path": hit.path, "lines": hit.fragments });
+        if let Some(entry) = repositories.iter_mut().find(|entry| {
+            entry["repository"] == hit.repository.as_str() && entry["host"] == hit.host.as_str()
+        }) {
+            if let Some(matches) = entry["matches"].as_array_mut() {
+                matches.push(matched);
+            }
+            continue;
+        }
+        repositories.push(serde_json::json!({
+            "repository": hit.repository,
+            "host": hit.host,
+            "private": hit.private,
+            "cloned_as": clone.map(|candidate| candidate.name.clone()),
+            // A full URL: `owner/name` alone means github.com.
+            "clone_url": format!("https://{}/{}.git", hit.host, hit.repository),
+            "matches": [matched],
+        }));
+    }
+    repositories
+}
+
+fn index_status(
+    status: trouve_search::mcp::LoadedIndexStatus,
+) -> trouve_protocol::RepositoryIndexStatus {
+    trouve_protocol::RepositoryIndexStatus {
+        indexed_files: status.indexed_files as u64,
+        chunks: status.total_chunks as u64,
+        memory_bytes: status.heap_bytes as u64,
+        refresh_ms: status.refresh.as_millis() as u64,
+    }
+}
+
+/// A repository's index status, waiting for a build in progress. Blocking:
+/// for `spawn_blocking`.
+pub(super) fn repository_index_status(
+    cache: &trouve_search::mcp::IndexCache,
+    repository: &str,
+) -> Option<trouve_protocol::RepositoryIndexStatus> {
+    cache.loaded_status(repository).map(index_status)
+}
+
+/// A stand-in for a GitHub credential in cache keys: results fetched with
+/// one account must never be served to another on the same host. The token
+/// itself is not kept.
+fn credential_key(token: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    token.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// What one workspace search asks for.
@@ -127,8 +209,11 @@ impl Engine {
             let failed_name = name.clone();
             let query = query.clone();
             async move {
-                let _permit = permits.acquire_owned().await;
+                let permit = permits.acquire_owned().await;
                 tokio::task::spawn_blocking(move || {
+                    // Held by the job, not by the request: a caller that
+                    // goes away does not free a slot its search still uses.
+                    let _permit = permit;
                     let output = trouve_search::mcp::call_tool(
                         &cache,
                         "search",
@@ -229,7 +314,15 @@ impl Engine {
                             |current| current.contains(name),
                         )
                 };
+                let still_open = || {
+                    store.open_directory_workspace().map_or(true, |open| {
+                        open.is_some_and(|open| open.id == workspace_id)
+                    })
+                };
                 for name in &names {
+                    if !still_open() {
+                        break;
+                    }
                     if excluded_now(name) {
                         continue;
                     }
@@ -246,6 +339,12 @@ impl Engine {
                     ) {
                         Ok(_) if excluded_now(name) => {
                             cache.remove(&repository.to_string_lossy());
+                        }
+                        // The directory was closed while this ran; closing
+                        // cleared the cache, so what was just built goes too.
+                        Ok(_) if !still_open() => {
+                            cache.remove(&repository.to_string_lossy());
+                            break;
                         }
                         Ok(_) => built += 1,
                         // Not fatal: an empty repository or a missing
@@ -295,18 +394,16 @@ impl Engine {
         self.described_workspace_repository(&workspace, &name)
     }
 
-    /// What the workspace search cache holds for one repository checkout.
+    /// What the workspace search cache holds for one repository checkout,
+    /// without waiting: nothing is reported while its index is being built.
+    /// The repository listing waits instead, off the async workers.
     pub(super) fn workspace_index_status(
         &self,
         repository: &str,
     ) -> Option<trouve_protocol::RepositoryIndexStatus> {
-        let status = self.workspace_index_cache.loaded_status(repository)?;
-        Some(trouve_protocol::RepositoryIndexStatus {
-            indexed_files: status.indexed_files as u64,
-            chunks: status.total_chunks as u64,
-            memory_bytes: status.heap_bytes as u64,
-            refresh_ms: status.refresh.as_millis() as u64,
-        })
+        self.workspace_index_cache
+            .loaded_status_if_idle(repository)
+            .map(index_status)
     }
 
     /// `(host, token)` of every signed-in GitHub account.
@@ -395,12 +492,13 @@ impl Engine {
         for (host, token) in accounts {
             // A full listing is several requests, and discovery asks for
             // it often; a recent one is reused.
+            let listing_key = (host.clone(), credential_key(&token));
             let cached = self
                 .github_discovery
                 .lock()
                 .unwrap()
                 .listings
-                .get(&host)
+                .get(&listing_key)
                 .filter(|(listed, _)| listed.elapsed() < GITHUB_DISCOVERY_TTL)
                 .map(|(_, repositories)| repositories.clone());
             let listed = match cached {
@@ -416,7 +514,7 @@ impl Engine {
                         .lock()
                         .unwrap()
                         .listings
-                        .insert(host.clone(), (Instant::now(), listed.clone()));
+                        .insert(listing_key.clone(), (Instant::now(), listed.clone()));
                 }),
             };
             match listed {
@@ -508,37 +606,7 @@ impl Engine {
             .await
             .map(|listed| listed.repositories)
             .unwrap_or_default();
-        let cloned_as = |hit: &crate::github::RemoteCodeHit| {
-            local
-                .iter()
-                .find(|candidate| {
-                    candidate.remote.as_ref().is_some_and(|remote| {
-                        remote.host.eq_ignore_ascii_case(&hit.host)
-                            && format!("{}/{}", remote.owner, remote.name)
-                                .eq_ignore_ascii_case(&hit.repository)
-                    })
-                })
-                .map(|candidate| candidate.name.clone())
-        };
-        let mut repositories: Vec<serde_json::Value> = Vec::new();
-        for hit in &hits {
-            let matched = serde_json::json!({ "path": hit.path, "lines": hit.fragments });
-            if let Some(entry) = repositories.iter_mut().find(|entry| {
-                entry["repository"] == hit.repository.as_str() && entry["host"] == hit.host.as_str()
-            }) {
-                if let Some(matches) = entry["matches"].as_array_mut() {
-                    matches.push(matched);
-                }
-                continue;
-            }
-            repositories.push(serde_json::json!({
-                "repository": hit.repository,
-                "host": hit.host,
-                "private": hit.private,
-                "cloned_as": cloned_as(hit),
-                "matches": [matched],
-            }));
-        }
+        let mut repositories = group_code_hits(&hits, &local);
         // Repositories that still have to be cloned come first.
         repositories.sort_by_key(|entry| !entry["cloned_as"].is_null());
         let nothing_found = repositories.is_empty();
@@ -547,8 +615,8 @@ impl Engine {
             "repositories": repositories,
             "note": "Exact-word matches from GitHub, on each repository's default branch. \
                      A repository with `cloned_as` is already in the workspace directory under \
-                     that name; clone any other with clone_repository (`owner/name`) to read \
-                     or change it. GitHub's code search does not index every repository, so \
+                     that name; clone any other with clone_repository (its `clone_url`) to \
+                     read or change it. GitHub's code search does not index every repository, so \
                      finding nothing here does not rule one out.",
         });
         if !errors.is_empty() {
@@ -558,7 +626,7 @@ impl Engine {
         // that are not cloned are named, so one can still be picked by what
         // it is called.
         if nothing_found {
-            let (names, more) = self.not_cloned_repository_names(workspace_id).await;
+            let (names, more) = self.not_cloned_repositories(workspace_id).await;
             if !names.is_empty() {
                 result["not_cloned"] = names.into();
                 if more > 0 {
@@ -569,21 +637,26 @@ impl Engine {
         result
     }
 
-    /// Names (`owner/name`) of the most recently pushed repositories on
-    /// GitHub that are not in the workspace directory, and how many more
-    /// there are.
-    async fn not_cloned_repository_names(&self, workspace_id: &str) -> (Vec<String>, usize) {
+    /// The most recently pushed repositories on GitHub that are not in the
+    /// workspace directory, each with the URL to clone it from (a bare
+    /// `owner/name` would mean github.com), and how many more there are.
+    async fn not_cloned_repositories(&self, workspace_id: &str) -> (Vec<serde_json::Value>, usize) {
         const LISTED: usize = 40;
-        let names = self
+        let repositories = self
             .remote_repositories(workspace_id, None)
             .await
             .unwrap_or_default()
             .into_iter()
             .filter(|repository| repository.local_name.is_none())
-            .map(|repository| repository.name_with_owner)
+            .map(|repository| {
+                serde_json::json!({
+                    "name": repository.name_with_owner,
+                    "clone_url": repository.preferred_url,
+                })
+            })
             .collect::<Vec<_>>();
-        let more = names.len().saturating_sub(LISTED);
-        (names.into_iter().take(LISTED).collect(), more)
+        let more = repositories.len().saturating_sub(LISTED);
+        (repositories.into_iter().take(LISTED).collect(), more)
     }
 
     async fn search_github_host(
@@ -594,12 +667,13 @@ impl Engine {
     ) -> Result<Vec<crate::github::RemoteCodeHit>, String> {
         let account =
             crate::github::GitHubAccount::new(token, host).map_err(|error| format!("{error:#}"))?;
+        let credential = credential_key(token);
         let cached_owners = self
             .github_discovery
             .lock()
             .unwrap()
             .owners
-            .get(host)
+            .get(&(host.to_string(), credential))
             .filter(|(read, _)| read.elapsed() < GITHUB_DISCOVERY_TTL)
             .map(|(_, owners)| owners.clone());
         let (login, organizations) = match cached_owners {
@@ -609,18 +683,17 @@ impl Engine {
                     .code_search_owners()
                     .await
                     .map_err(|error| format!("{error:#}"))?;
-                self.github_discovery
-                    .lock()
-                    .unwrap()
-                    .owners
-                    .insert(host.to_string(), (Instant::now(), owners.clone()));
+                self.github_discovery.lock().unwrap().owners.insert(
+                    (host.to_string(), credential),
+                    (Instant::now(), owners.clone()),
+                );
                 owners
             }
         };
         let Some(query) = crate::github::code_search_query(keywords, &login, &organizations) else {
             return Err("no searchable keyword was given".into());
         };
-        let key = (host.to_string(), query.clone());
+        let key = (host.to_string(), credential, query.clone());
         {
             let mut discovery = self.github_discovery.lock().unwrap();
             if let Some((_, hits)) = discovery
@@ -762,6 +835,63 @@ pub fn search_workspace_spec() -> ToolSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_code_hits_respect_search_exclusion_and_name_their_clone() {
+        let hit = |repository: &str, path: &str| crate::github::RemoteCodeHit {
+            host: "github.example.com".into(),
+            repository: repository.into(),
+            private: true,
+            path: path.into(),
+            url: String::new(),
+            fragments: vec!["matched line".into()],
+        };
+        let local = |name: &str, remote: &str, search_excluded: bool| WorkspaceRepository {
+            name: name.into(),
+            path: format!("/git/{name}"),
+            origin_url: None,
+            remote: Some(trouve_protocol::RepositoryRemote {
+                host: "github.example.com".into(),
+                owner: "acme".into(),
+                name: remote.into(),
+            }),
+            default_branch: None,
+            current_branch: None,
+            description: None,
+            search_excluded,
+            index: None,
+        };
+        let grouped = group_code_hits(
+            &[
+                hit("acme/modpacks", "packs/a.toml"),
+                hit("acme/secret", "keys.txt"),
+                hit("acme/modpacks", "packs/b.toml"),
+                hit("Acme/Site", "index.html"),
+            ],
+            &[
+                local("site", "site", false),
+                local("secret", "secret", true),
+            ],
+        );
+        // The excluded repository's code is not returned from GitHub either.
+        assert_eq!(
+            grouped
+                .iter()
+                .map(|entry| entry["repository"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["acme/modpacks", "Acme/Site"]
+        );
+        assert_eq!(grouped[0]["matches"].as_array().unwrap().len(), 2);
+        assert!(grouped[0]["cloned_as"].is_null());
+        // A host other than github.com needs the whole URL to be cloned.
+        assert_eq!(
+            grouped[0]["clone_url"],
+            "https://github.example.com/acme/modpacks.git"
+        );
+        assert_eq!(grouped[1]["cloned_as"], "site");
+        // Two accounts on one host never share cached results.
+        assert_ne!(credential_key("token-a"), credential_key("token-b"));
+    }
 
     #[test]
     fn github_code_searches_stay_under_the_accounts_limit() {
