@@ -450,6 +450,36 @@ describe("ProtocolClient", () => {
     );
   });
 
+  it("detaches a repository, discarding ignored files only when told to", async () => {
+    const requests: Request[] = [];
+    const fakeFetch = vi.fn<typeof fetch>(async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      requests.push(request);
+      // The server refuses while git-ignored files would be deleted.
+      return new URL(request.url).searchParams.get("discard_ignored") === "true"
+        ? new Response(null, { status: 204 })
+        : Response.json(
+            { code: "discard_required", message: "Detaching site.io would delete target/." },
+            { status: 409 },
+          );
+    });
+    const client = new ProtocolClient("http://127.0.0.1:43127", { fetch: fakeFetch });
+
+    await expect(client.detachSessionRepository("se_1", "site.io")).rejects.toMatchObject({
+      status: 409,
+      code: "discard_required",
+      message: "Detaching site.io would delete target/.",
+    });
+    await expect(
+      client.detachSessionRepository("se_1", "site.io", { discardIgnored: true }),
+    ).resolves.toBeUndefined();
+    expect(requests.map((request) => `${request.method} ${new URL(request.url).pathname}`))
+      .toEqual([
+        "DELETE /v1/sessions/se_1/repositories/site.io",
+        "DELETE /v1/sessions/se_1/repositories/site.io",
+      ]);
+  });
+
   it("rejects malformed optional workspace repository identity", async () => {
     const client = new ProtocolClient("http://127.0.0.1:43127", {
       fetch: vi.fn<typeof fetch>(async () => Response.json([{
@@ -1293,11 +1323,11 @@ describe("protocol compatibility", () => {
   });
 
   it("accepts the exact generated protocol version", () => {
-    expect(() => assertProtocolCompatibility("9.10")).not.toThrow();
+    expect(() => assertProtocolCompatibility("9.15")).not.toThrow();
   });
 
   it("rejects older, newer, other-major, and malformed servers", () => {
-    for (const version of ["4.0", "5.2", "6.1", "7.0", "7.1", "7.2", "7.3", "7.4", "7.5", "7.6", "7.7", "7.8", "7.9", "7.10", "7.11", "7.12", "7.13", "7.14", "7.15", "7.16", "7.17", "7.18", "7.19", "7.20", "7.21", "7.22", "7.23", "7.24", "7.25", "7.26", "7.27", "7.28", "7.28.1", "7.29", "7.29.1", "7.30", "7.30.1", "7.31", "7.31.1", "7.32", "8.0", "8.1", "8.2", "8.3", "8.4", "9.0", "9.1", "9.2", "9.3", "9.3.1", "9.4", "9.4.1", "9.5", "9.5.1", "9.6", "9.7.1", "9.7", "9.8", "9.9", "9.9.1", "unknown", ""]) {
+    for (const version of ["4.0", "5.2", "6.1", "7.0", "7.1", "7.2", "7.3", "7.4", "7.5", "7.6", "7.7", "7.8", "7.9", "7.10", "7.11", "7.12", "7.13", "7.14", "7.15", "7.16", "7.17", "7.18", "7.19", "7.20", "7.21", "7.22", "7.23", "7.24", "7.25", "7.26", "7.27", "7.28", "7.28.1", "7.29", "7.29.1", "7.30", "7.30.1", "7.31", "7.31.1", "7.32", "8.0", "8.1", "8.2", "8.3", "8.4", "9.0", "9.1", "9.2", "9.3", "9.3.1", "9.4", "9.4.1", "9.5", "9.5.1", "9.6", "9.7.1", "9.7", "9.8", "9.9", "9.9.1", "9.10", "9.11", "9.12", "9.13", "9.14", "unknown", ""]) {
       expect(() => assertProtocolCompatibility(version)).toThrowError(
         expect.objectContaining({ kind: "incompatible-protocol" }),
       );

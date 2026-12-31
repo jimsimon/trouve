@@ -31,6 +31,10 @@ impl Tool for GitDiff {
                     "type": "string",
                     "description": "Optional repository-relative changed path"
                 },
+                "repository": {
+                    "type": "string",
+                    "description": "Attached repository to diff. Required when the chat has several repositories attached."
+                },
                 "offset": {
                     "type": "integer",
                     "minimum": 0,
@@ -57,7 +61,10 @@ impl Tool for GitDiff {
         let Some(base) = args.get("base").and_then(Value::as_str) else {
             return ToolResult::error("missing required argument: base");
         };
-        let worktree = ctx.worktree.clone();
+        let worktree = match ctx.repository_dir(args.get("repository").and_then(Value::as_str)) {
+            Ok(worktree) => worktree,
+            Err(error) => return ToolResult::error(error),
+        };
         let base = base.to_string();
         let path = args.get("path").and_then(Value::as_str).map(str::to_string);
         if let Some(path) = path.as_deref() {

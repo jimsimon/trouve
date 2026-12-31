@@ -25,6 +25,8 @@ export const PULL_REQUEST_FIX_EVENT = "trouve-pull-request-fix";
 export interface PullRequestChatDetail {
   readonly workspaceId: string;
   readonly branch: string;
+  /** `owner/name` of the pull request's repository. */
+  readonly repository?: string;
 }
 
 export interface PullRequestFixDetail extends PullRequestChatDetail {
@@ -882,7 +884,7 @@ export class TrouvePullRequestsDashboard extends withSignalTracking(LitElement) 
   #chat(row: PullRequestRow): void {
     if (row.workspaceId === "" || row.branch === "") return;
     this.dispatchEvent(new CustomEvent<PullRequestChatDetail>(PULL_REQUEST_CHAT_EVENT, {
-      detail: { workspaceId: row.workspaceId, branch: row.branch },
+      detail: { workspaceId: row.workspaceId, branch: row.branch, repository: row.repository },
       bubbles: true,
       composed: true,
     }));
@@ -891,7 +893,12 @@ export class TrouvePullRequestsDashboard extends withSignalTracking(LitElement) 
   #fix(row: PullRequestRow, prompt: string): void {
     if (row.workspaceId === "" || row.branch === "" || prompt === "") return;
     this.dispatchEvent(new CustomEvent<PullRequestFixDetail>(PULL_REQUEST_FIX_EVENT, {
-      detail: { workspaceId: row.workspaceId, branch: row.branch, prompt },
+      detail: {
+        workspaceId: row.workspaceId,
+        branch: row.branch,
+        repository: row.repository,
+        prompt,
+      },
       bubbles: true,
       composed: true,
     }));

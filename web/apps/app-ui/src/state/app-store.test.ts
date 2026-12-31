@@ -9,7 +9,7 @@ import type {
   ProtocolThreadViewSnapshot,
 } from "@trouve-ai/protocol/client";
 import { readSignal } from "@trouve-ai/ui-foundation/reactivity";
-import { AppStore } from "./app-store.js";
+import { AppStore, projectSessionPullRequests } from "./app-store.js";
 
 const metadata = {
   id: "se_1",
@@ -84,6 +84,53 @@ const pullRequest = (
   checks: [],
   reviews: [],
   ...overrides,
+});
+
+describe("session pull requests across repositories", () => {
+  const list = (prs: readonly ProtocolPrInfo[]) => [
+    { viewer: "octocat", host: "github.com", prs: [...prs] },
+  ];
+
+  it("lists only the pull requests of repositories the chat has attached", () => {
+    const branch = "trouve/generated-metadata";
+    const prs = [
+      pullRequest(1, { workspace_id: "ws_directory", local_repository: "alpha" }),
+      // The same branch name in a repository this chat never attached.
+      pullRequest(2, { workspace_id: "ws_directory", local_repository: "beta" }),
+      // The same branch, but it does not say which repository of the
+      // directory it is in: the workspace id alone does not make it this
+      // chat's.
+      pullRequest(3, { workspace_id: "ws_directory" }),
+      // The attached checkout is also registered as its own workspace.
+      pullRequest(4, { workspace_id: "ws_alpha_alone", local_repository: "alpha" }),
+    ];
+    // Recorded as this chat's, but its repository is detached now.
+    const known = [pullRequest(5, { workspace_id: "ws_directory", local_repository: "beta" })];
+
+    const across = projectSessionPullRequests(
+      { workspaceId: "ws_directory", branch, repositories: ["alpha"] },
+      list(prs),
+      known,
+    );
+    expect(across.map((pr) => pr.number)).toEqual([4, 1]);
+
+    // With its last repository detached the chat has none, also not the
+    // ones it recorded while that repository was attached.
+    const detached = projectSessionPullRequests(
+      { workspaceId: "ws_directory", branch, repositories: [] },
+      list(prs),
+      [pullRequest(1, { workspace_id: "ws_directory", local_repository: "alpha" })],
+    );
+    expect(detached).toEqual([]);
+
+    // A chat that is one repository is unchanged: workspace and branch decide.
+    const single = projectSessionPullRequests(
+      { workspaceId: "ws_directory", branch },
+      list(prs),
+      known,
+    );
+    expect(single.map((pr) => pr.number).sort()).toEqual([1, 2, 3, 5]);
+  });
 });
 
 describe("AppStore", () => {

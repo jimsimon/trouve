@@ -1331,6 +1331,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/sessions/{id}/repositories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["list_session_repositories"];
+        put?: never;
+        post: operations["attach_session_repository"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/sessions/{id}/repositories/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["detach_session_repository"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/sessions/{id}/terminal": {
         parameters: {
             query?: never;
@@ -1775,6 +1807,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/workspaces/{id}/remote-repositories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["remote_repositories"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/workspaces/{id}/repositories": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["workspace_repositories"];
+        put?: never;
+        post: operations["clone_workspace_repository"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/workspaces/{id}/repositories/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["update_workspace_repository"];
+        trace?: never;
+    };
+    "/v1/workspaces/{id}/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["search_workspace"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1842,6 +1938,21 @@ export interface components {
          * @enum {string}
          */
         ApprovalDecision: "approve" | "always_approve" | "deny";
+        /** @description Attach a repository of the workspace directory to a session. */
+        AttachRepositoryRequest: {
+            /**
+             * @description Ref the session branch starts from in this repository (default: the
+             *     repository's checked-out HEAD).
+             */
+            base_ref?: string | null;
+            /**
+             * @description Fetch the base branch's upstream first and start from its latest
+             *     remote commit.
+             */
+            fetch_latest?: boolean;
+            /** @description Repository directory name in the workspace directory. */
+            name: string;
+        };
         /**
          * @description A stored transcript attachment. Bytes are served at
          *     `GET /v1/attachments/{id}`.
@@ -2014,6 +2125,19 @@ export interface components {
         };
         CliList: {
             clis: components["schemas"]["CliInfo"][];
+        };
+        /** @description Clone a repository into the workspace directory as a new immediate child. */
+        CloneRepositoryRequest: {
+            /**
+             * @description Directory name in the workspace directory (default: derived from the
+             *     URL).
+             */
+            name?: string | null;
+            /**
+             * @description `https://`, `ssh://`, or `git@host:path` URL, or a GitHub
+             *     `owner/name` shorthand.
+             */
+            url: string;
         };
         /** @description A reviewer candidate that the final editor chose not to publish. */
         CodeReviewCandidateRejection: {
@@ -2926,7 +3050,11 @@ export interface components {
             title: string;
         };
         CreateSessionRequest: {
-            /** @description Base ref the session branch is created from (default: workspace HEAD). */
+            /**
+             * @description Base ref the session branch is created from (default: workspace HEAD).
+             *     In a `directory` workspace it applies to the one repository named in
+             *     `repositories` and is rejected otherwise.
+             */
             base_ref?: string | null;
             /**
              * @description Optional ref used to create the session branch while `base_ref`
@@ -2944,6 +3072,13 @@ export interface components {
              *     creating a second session if the original response is lost.
              */
             idempotency_key?: string | null;
+            /**
+             * @description Repositories of the workspace directory to attach before the first
+             *     turn. Only meaningful for a `directory` workspace, where a chat
+             *     otherwise starts with none attached; each is attached from its default
+             *     base with `fetch_latest` applied (ADR 0059).
+             */
+            repositories?: string[];
             /**
              * @description Human-readable title. When title-derived branch naming is enabled,
              *     this is also used to derive the branch slug.
@@ -3224,6 +3359,14 @@ export interface components {
             /** @enum {string} */
             type: "checkpoint.created";
         } | {
+            repository: components["schemas"]["SessionRepository"];
+            /** @enum {string} */
+            type: "session.repository_attached";
+        } | {
+            name: string;
+            /** @enum {string} */
+            type: "session.repository_detached";
+        } | {
             checkpoint_id: components["schemas"]["String"];
             direction: components["schemas"]["RestoreDirection"];
             /** @enum {string} */
@@ -3282,6 +3425,10 @@ export interface components {
         } | {
             /** @enum {string} */
             type: "workspace.closed";
+            workspace_id: components["schemas"]["String"];
+        } | {
+            /** @enum {string} */
+            type: "workspace.repositories_changed";
             workspace_id: components["schemas"]["String"];
         } | {
             session_id: components["schemas"]["String"];
@@ -4204,6 +4351,14 @@ export interface components {
              */
             last_comment_at?: string | null;
             /**
+             * @description Name of the workspace-directory repository this pull request's
+             *     repository is cloned as, when it is one. It ties the pull request to
+             *     one attached repository of a multi-repository session, and is an
+             *     unambiguous `repository` selector for it: two hosts can each have an
+             *     `owner/name#7`, two directories cannot share a name.
+             */
+            local_repository?: string | null;
+            /**
              * @description GitHub's detailed merge state (`clean`, `blocked`, `behind`, ...).
              *     `clean` means the PR is mergeable and all required checks and reviews
              *     permit merging. None when unavailable or still unknown.
@@ -4445,9 +4600,36 @@ export interface components {
             thread_id: components["schemas"]["String"];
         };
         RegisterWorkspaceRequest: {
+            kind?: null | components["schemas"]["WorkspaceKind"];
             name?: string | null;
-            /** @description Absolute path to a git repository root. */
+            /**
+             * @description Absolute path to a git repository root, or to the workspace directory
+             *     when `kind` is `directory`.
+             */
             path: string;
+        };
+        /** @description A repository the signed-in GitHub account can reach, for cloning. */
+        RemoteRepository: {
+            /** @description HTTPS clone URL. */
+            clone_url: string;
+            default_branch?: string | null;
+            description?: string | null;
+            host: string;
+            /**
+             * @description Directory name of the local clone in the workspace directory, when
+             *     the repository is already there.
+             */
+            local_name?: string | null;
+            /** @description `owner/name`. */
+            name_with_owner: string;
+            /**
+             * @description The URL to clone with: SSH when the repositories already in the
+             *     workspace directory use SSH, otherwise HTTPS, which authenticates
+             *     with the signed-in account.
+             */
+            preferred_url: string;
+            private: boolean;
+            ssh_url: string;
         };
         /**
          * @description Full desired order for a thread's queue (every queued prompt id, first
@@ -4455,6 +4637,29 @@ export interface components {
          */
         ReorderQueueRequest: {
             ids: string[];
+        };
+        /** @description Cost of keeping one repository in workspace search. */
+        RepositoryIndexStatus: {
+            /** Format: int64 */
+            chunks: number;
+            /** Format: int64 */
+            indexed_files: number;
+            /**
+             * Format: int64
+             * @description Estimated memory the loaded index retains.
+             */
+            memory_bytes: number;
+            /**
+             * Format: int64
+             * @description How long the index last took to build or bring up to date.
+             */
+            refresh_ms: number;
+        };
+        /** @description GitHub-style identity parsed from a repository's `origin` remote. */
+        RepositoryRemote: {
+            host: string;
+            name: string;
+            owner: string;
         };
         /** @description Manual full-branch review request. */
         RequestCodeReviewRequest: {
@@ -4626,6 +4831,10 @@ export interface components {
              *     worktree and history.
              */
             archived?: boolean;
+            /**
+             * @description Comparison base of a single-repository session. Empty when the
+             *     session's repositories each carry their own (see `repositories`).
+             */
             base_ref: string;
             /**
              * @description Branch dedicated to this session. New sessions start as
@@ -4636,9 +4845,18 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             id: components["schemas"]["String"];
+            /**
+             * @description Repository worktrees the session owns. A single-repository session
+             *     has exactly one, named `""`.
+             */
+            repositories?: components["schemas"]["SessionRepository"][];
             title: string;
             workspace_id: components["schemas"]["String"];
-            /** @description Absolute path of the session worktree. */
+            /**
+             * @description Absolute path of the session root: the session worktree for a
+             *     single-repository session, otherwise the directory holding one
+             *     worktree per attached repository.
+             */
             worktree_path: string;
         };
         /**
@@ -4658,7 +4876,16 @@ export interface components {
             binary: boolean;
             /** Format: int64 */
             deletions: number;
+            /**
+             * @description Session-root-relative path. In a session with repositories mounted
+             *     below its root this starts with the repository name.
+             */
             path: string;
+            /**
+             * @description Repository the file belongs to in a multi-repository session; absent
+             *     for a single-repository session (ADR 0059).
+             */
+            repository?: string | null;
         };
         /**
          * @description Lightweight changed-file manifest for a session. File patch content is
@@ -4705,6 +4932,21 @@ export interface components {
         SessionPrProjection: {
             prs: components["schemas"]["PrInfo"][];
             session_id: components["schemas"]["String"];
+        };
+        /** @description One repository worktree owned by a session (ADR 0059). */
+        SessionRepository: {
+            base_ref: string;
+            branch: string;
+            /**
+             * @description Repository name: its directory under both the workspace directory and
+             *     the session root. Empty for a single-repository session, whose root
+             *     is itself the worktree.
+             */
+            name: string;
+            /** @description The user's checkout the worktree is linked to. */
+            repository_path: string;
+            /** @description Absolute path of this repository's worktree in the session. */
+            worktree_path: string;
         };
         /**
          * @description Atomic session-summary snapshot plus the server-scope cursor after which a
@@ -5338,6 +5580,13 @@ export interface components {
             title?: string | null;
         };
         /**
+         * @description Per-repository settings of the workspace directory. Omitted fields are
+         *     unchanged.
+         */
+        UpdateWorkspaceRepositoryRequest: {
+            search_excluded?: boolean | null;
+        };
+        /**
          * @description Create or update an automation (`POST /v1/automations`,
          *     `PUT /v1/automations/{id}`).
          */
@@ -5492,16 +5741,104 @@ export interface components {
             turns: number;
         };
         /**
+         * @description What a workspace's path names (ADR 0059).
+         * @enum {string}
+         */
+        WorkspaceKind: "repository" | "directory";
+        /**
          * @description Workspace presentation returned by the list and registration endpoints.
          *     Separate checkouts and linked worktrees share repository_key when they
          *     resolve to the same configured remote or local Git common directory.
          */
         WorkspaceListItem: {
             id: components["schemas"]["String"];
+            kind?: components["schemas"]["WorkspaceKind"];
             name: string;
             path: string;
             repository_key?: string | null;
             repository_name?: string | null;
+        };
+        /**
+         * @description One git repository that is an immediate child of the workspace directory.
+         *     Derived from the directory on every listing; never stored.
+         */
+        WorkspaceRepository: {
+            /** @description Branch currently checked out in the user's checkout. */
+            current_branch?: string | null;
+            /** @description Default branch recorded for `origin`, when known locally. */
+            default_branch?: string | null;
+            /**
+             * @description First heading or line of the repository's README, used for catalog
+             *     matching.
+             */
+            description?: string | null;
+            index?: null | components["schemas"]["RepositoryIndexStatus"];
+            /**
+             * @description Directory name; unique within the workspace directory and the
+             *     repository's identity in every session and tool.
+             */
+            name: string;
+            /** @description `origin` remote URL, when one is configured. */
+            origin_url?: string | null;
+            /** @description Absolute path of the user's checkout. */
+            path: string;
+            remote?: null | components["schemas"]["RepositoryRemote"];
+            /**
+             * @description Excluded from workspace-wide indexing and search. The repository can
+             *     still be listed and attached.
+             */
+            search_excluded?: boolean;
+        };
+        WorkspaceRepositoryList: {
+            repositories: components["schemas"]["WorkspaceRepository"][];
+            workspace_id: components["schemas"]["String"];
+        };
+        /** @description One matching chunk of a workspace-wide search. */
+        WorkspaceSearchHit: {
+            /** @description Bounded source snippet. */
+            content?: string;
+            /** Format: int32 */
+            end_line: number;
+            /**
+             * @description Path starting with the repository name, as a session with the
+             *     repository attached addresses it.
+             */
+            file_path: string;
+            /**
+             * Format: double
+             * @description Rank score, comparable only within one repository's hits.
+             */
+            score: number;
+            /** Format: int32 */
+            start_line: number;
+        };
+        /** @description One repository's hits of a workspace-wide search. */
+        WorkspaceSearchRepository: {
+            /** @description Branch checked out in the user's checkout that was searched. */
+            branch?: string | null;
+            /** @description Set when this repository could not be searched. */
+            error?: string | null;
+            hits: components["schemas"]["WorkspaceSearchHit"][];
+            /**
+             * Format: double
+             * @description Best semantic similarity between the query and this repository;
+             *     repositories are ordered by it.
+             */
+            relevance?: number | null;
+            repository: string;
+        };
+        /**
+         * @description Result of searching every repository of the workspace directory. Every
+         *     repository that is not excluded is searched; `repositories` lists those
+         *     with hits, most relevant first.
+         */
+        WorkspaceSearchResults: {
+            /** @description Names left out because they are excluded from search. */
+            excluded: string[];
+            query: string;
+            repositories: components["schemas"]["WorkspaceSearchRepository"][];
+            /** @description Names of every repository searched. */
+            searched: string[];
         };
     };
     responses: never;
@@ -8170,7 +8507,10 @@ export interface operations {
     };
     get_session_pr: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Attached repository to act on; required when the session has several attached and the request is otherwise ambiguous */
+                repository?: string;
+            };
             header?: never;
             path: {
                 id: string;
@@ -8199,7 +8539,10 @@ export interface operations {
     };
     create_session_pr: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Attached repository to act on; required when the session has several attached and the request is otherwise ambiguous */
+                repository?: string;
+            };
             header?: never;
             path: {
                 id: string;
@@ -8232,7 +8575,10 @@ export interface operations {
     };
     merge_session_pr: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Attached repository to act on; required when the session has several attached and the request is otherwise ambiguous */
+                repository?: string;
+            };
             header?: never;
             path: {
                 id: string;
@@ -8263,7 +8609,10 @@ export interface operations {
     };
     list_session_prs: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Attached repository to list; omitted lists every attached repository */
+                repository?: string;
+            };
             header?: never;
             path: {
                 id: string;
@@ -8295,6 +8644,8 @@ export interface operations {
             query?: {
                 /** @description Optional lazy PR-page section; omitted loads every section for older clients */
                 section?: components["schemas"]["PrDetailSection"];
+                /** @description Attached repository to act on; required when the session has several attached and the request is otherwise ambiguous */
+                repository?: string;
             };
             header?: never;
             path: {
@@ -8342,7 +8693,10 @@ export interface operations {
     };
     act_on_session_pr: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Attached repository to act on; required when the session has several attached and the request is otherwise ambiguous */
+                repository?: string;
+            };
             header?: never;
             path: {
                 id: string;
@@ -8387,6 +8741,8 @@ export interface operations {
             query: {
                 /** @description Exact changed-file path returned by PrDetail */
                 path: string;
+                /** @description Attached repository to act on; required when the session has several attached and the request is otherwise ambiguous */
+                repository?: string;
             };
             header?: never;
             path: {
@@ -8441,6 +8797,132 @@ export interface operations {
                 content?: never;
             };
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    list_session_repositories: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionRepository"][];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    attach_session_repository: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AttachRepositoryRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SessionRepository"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    detach_session_repository: {
+        parameters: {
+            query?: {
+                /** @description Delete the worktree's git-ignored files with it */
+                discard_ignored?: boolean;
+            };
+            header?: never;
+            path: {
+                id: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description The session has an active turn or running background jobs, or (code `discard_required`) the worktree holds git-ignored files and `discard_ignored` was not set */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -9421,6 +9903,215 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BranchList"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    remote_repositories: {
+        parameters: {
+            query?: {
+                /** @description Match on owner/name and description */
+                query?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RemoteRepository"][];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    workspace_repositories: {
+        parameters: {
+            query?: {
+                /** @description Match on repository name, remote owner/name, and README description */
+                query?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceRepositoryList"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    clone_workspace_repository: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CloneRepositoryRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceRepository"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    update_workspace_repository: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateWorkspaceRepositoryRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceRepository"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    search_workspace: {
+        parameters: {
+            query: {
+                /** @description Natural language or code query */
+                query: string;
+                /** @description Comma-separated repository names to search; omitted searches every repository that is not excluded */
+                repositories?: string;
+                /** @description Results per repository (default 3) */
+                top_k?: number;
+                /** @description Most relevant repositories to return (default 8) */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceSearchResults"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
                 };
             };
             404: {

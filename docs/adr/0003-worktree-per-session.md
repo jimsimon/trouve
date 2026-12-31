@@ -1,6 +1,6 @@
 # ADR 0003: Git worktree per session; threads share the session worktree
 
-Status: Accepted (2026-07)
+Status: Partially superseded by 0059 (2026-12)
 
 ## Context
 

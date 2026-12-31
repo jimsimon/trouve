@@ -86,10 +86,21 @@ const entryLimit = mode === "desktop" ? 856_000 : 850_000;
 // 3,295,013 B and 3,280,168 B. The protocol 9.10 persona
 // `default_model_options` schemas (AgentPersona and UpsertPersonaRequest
 // validators) and the persona settings panel preserving them bring them to
-// 3,296,673 B and 3,281,828 B. Preserve less than 2 kB of
-// headroom for each. Entry, worker, and largest-chunk budgets below still
-// prevent one bundle from hiding in the aggregate.
-const totalJavaScriptLimit = mode === "desktop" ? 3_298_500 : 3_283_500;
+// 3,296,673 B and 3,281,828 B. Protocol 9.11 to 9.13 for the workspace
+// directory and multi-repository chats (ADR 0059) add the repository,
+// workspace-search, remote-repository, and session-repository schemas with
+// their generated validators, the lazily loaded Repos inspection tab, the
+// workspace-directory navigation layout, repository-aware pull-request
+// selection, and the Details pane's repository list, bringing them to
+// 3,364,390 B and 3,349,537 B. Protocol 9.14's detach option, the Repos
+// tab's discard prompt and per-chat reset, and pull-request reconciliation by
+// repository bring them to 3,366,591 B and 3,351,744 B. Protocol 9.15's
+// `local_repository`, selecting and listing pull requests by it, and the
+// discard prompt's binding to its chat bring them to 3,368,620 B and
+// 3,353,773 B. Preserve less
+// than 2 kB of headroom for each. Entry, worker, and largest-chunk budgets
+// below still prevent one bundle from hiding in the aggregate.
+const totalJavaScriptLimit = mode === "desktop" ? 3_370_000 : 3_355_000;
 // beautiful-mermaid 1.1 with elk.bundled emits 1,524,273 B (469 kB gzipped).
 // Preserve less than 6 kB of headroom.
 const diagramEngineLimit = 1_530_000;
@@ -98,8 +109,10 @@ const diagramEngineLimit = 1_530_000;
 // organization styling bring the clean artifact to 190,958 B. The pinned
 // sidebar chrome, sticky workspace headers, and collapsible usage footer
 // bring it to 193,215 B. The continuation rules for turns mounted as several
-// virtual rows bring it to 194,961 B. Preserve less than 2 kB of headroom.
-const totalStyleLimit = 196_000;
+// virtual rows bring it to 194,961 B. The single-line inspection tab strip
+// that fits a sixth tab and the workspace-directory new-chat states bring it
+// to 195,671 B. Preserve less than 2 kB of headroom.
+const totalStyleLimit = 197_500;
 const limits = {
   entry: entryLimit,
   worker: 350_000,

@@ -68,10 +68,16 @@ These are load-bearing. Do not violate them without a new ADR.
    unavoidable vendor-native tools are disabled or confined read-only, and
    approval-only fallbacks hold an engine mutation lease (ADR 0030).
 4. **Sessions own worktrees.** Agent mutations happen in the session's git
-   worktree, never in the user's checkout. Read-only filesystem tools may also
+   worktrees, never in the user's checkouts. A session owns one session root
+   holding one worktree per attached repository; a single-repository session
+   is the degenerate case where the root is the worktree. File-mutation tools
+   are confined to those worktrees. Cloning a repository into the workspace
+   directory is the only sanctioned write outside a session root: it is
+   approval-gated, goes through `ToolExecutor`, and only ever creates a new
+   immediate child (ADR 0059). Read-only filesystem tools may also
    inspect canonical host-registered instruction/package roots, but those
    capabilities never widen mutation paths (ADR 0037). Threads share the
-   session worktree and their turns may run concurrently; read-only tools may
+   session worktrees and their turns may run concurrently; read-only tools may
    overlap, but mutation-capable tool calls and checkpoints are exclusive per
    session. Managed background jobs release that lane after launch so later
    tools can interact with intentionally persistent development services

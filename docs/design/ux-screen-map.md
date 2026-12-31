@@ -31,8 +31,8 @@ Four levels, consistent on every platform (mirrors the session model):
 
 | Level | What it is | Key UI signal |
 | --- | --- | --- |
-| Workspace | a repo bound to a server (local or remote) | workspace switcher = root nav |
-| Session | unit of work; own worktree + branch | status: running / **needs attention** / idle / done |
+| Workspace | the workspace directory of a server: the folder whose immediate child repositories chats work across (ADR 0059). Single-repository workspaces registered earlier remain | workspace group in the navigation |
+| Session | unit of work; own branch, with one worktree per attached repository | status: running / **needs attention** / idle / done |
 | Thread | parallel conversation in a session | tab strip; own mode + model + options |
 | Session detail | the main screen | chat stream + inspection tabs |
 
@@ -42,12 +42,25 @@ signal and the sort key of every session list.
 ## Screen inventory
 
 - **S1 Session inbox** — session list across workspaces, status badges,
-  branch names. Desktop: column 1. Mobile: home screen.
+  branch names. Once a workspace directory is registered the list is titled
+  Chats and has one group: chats of single-repository workspaces inside the
+  directory are listed with it, and repositories registered elsewhere appear
+  under Other repositories with their existing chats and no new-chat action.
+  A chat's repositories are listed in the Details tab, not in this list.
+  Desktop: column 1. Mobile: home screen.
 - **S2 Session detail** — active thread chat + thread tabs. Desktop:
   column 2. Mobile: full-screen view.
-- **S3 Inspection panel** — tabs: terminal, diff, plan, files, Pull request.
-  The Pull request tab covers the session branch's PR status and available
-  lifecycle actions. Desktop: column 3. Mobile: reachable from session detail.
+- **S3 Inspection panel** — tabs: Details, Diff, Files, Repos, Pull Requests,
+  Terminal. Details lists the chat's repositories with its branch, changes,
+  and pull requests. Diff and Files paths start with the repository name in
+  a chat that works across several, so the tree groups them by repository.
+  The Repos tab lists the workspace directory's repositories with
+  attach and detach (a detach that would delete git-ignored files asks
+  first), per-repository inclusion in workspace search, a code
+  search across every repository, and cloning by URL or from the signed-in
+  GitHub account. The Pull requests tab covers every attached repository's
+  PRs; creating one names the repository when several are attached.
+  Desktop: column 3. Mobile: reachable from session detail.
 - **S4 Diff review** — session branch vs base; per-file list; unified or
   split (desktop only).
 - **S5 Settings** — `/settings/<section>` shell with Appearance, Workspaces,
@@ -158,7 +171,12 @@ frontend ownership and rollback policy follow ADR 0028.
 ## Key workflows
 
 1. **New session**: choose a workspace and write the initial prompt, optionally
-   attaching files → generate the session title from that prompt, with a
+   attaching files. In the workspace directory there is no base branch to
+   choose: the chat starts with no repository and attaches them as it needs
+   them, from the Repos tab or through the agent's own tools. Opening a
+   folder that holds repositories from the navigation's add-workspace action
+   registers it as the workspace directory. In a
+   single-repository workspace → generate the session title from that prompt, with a
    bounded prompt-derived fallback if generation is unavailable → choose the
    base branch and whether to fetch its upstream before worktree creation →
    choose optional mode, model, permission, and model-derived thinking value →

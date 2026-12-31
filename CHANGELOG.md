@@ -6,6 +6,121 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Workspace directory**: a server can register one directory whose
+  immediate child git repositories are the repositories chats work across
+  (ADR 0059). `POST /v1/workspaces` accepts `kind: "directory"`,
+  `GET /v1/workspaces/{id}/repositories` lists and filters the repositories
+  found there, and `workspace.repositories_changed` announces changes.
+  Protocol compatibility advances to 9.11 (additive).
+- **Chats across repositories**: a session created in the workspace
+  directory starts with no repository and attaches them on demand, each as
+  its own git worktree under the session root on the chat's branch. Agents
+  get `list_repositories` and `attach_repository`; checkpoints, undo, redo,
+  fork, and deletion cover every attached repository; the session diff
+  groups files by repository; searches fan out across attached repositories;
+  and file edits are confined to them. `Session.repositories`,
+  `POST /v1/sessions/{id}/repositories`, and `session.repository_attached`
+  expose this to clients. Protocol compatibility advances to 9.12
+  (additive). Existing single-repository sessions are unchanged.
+- **Workspace-wide search, cloning, and detach**: `search_workspace`
+  searches every repository in the workspace directory and ranks
+  repositories against each other; `clone_repository` (approval-gated) and
+  `list_repositories` with `include_remote` let an agent find and add a
+  repository that is not there yet; a repository can be excluded from
+  workspace search; and a repository can be detached from a chat without
+  losing its branch or uncommitted work. Opening a folder that holds
+  repositories registers it as the workspace directory. The app gains a
+  Repos tab for all of it, a Repositories section in a chat's Details, and a
+  repository choice when creating a pull request from a chat with several
+  attached.
+  Protocol compatibility advances to 9.13 (additive).
+- **Detach asks before deleting ignored files**: a repository's worktree can
+  hold files git ignores (build output, local settings) that no snapshot
+  keeps. Detaching is refused while any exist, lists them, and proceeds only
+  when told to discard them (`discard_ignored`, error code
+  `discard_required`); it is also refused while the chat has running
+  background jobs. Detaching is done from the Repos tab; agents have no tool
+  for it. Protocol compatibility advances to 9.14 (additive).
+- **Repositories attach themselves**: in a chat across repositories, reading
+  or changing a path under `<repository>/`, or running `cd <repository>`,
+  attaches that repository first. `attach_repository` remains for choosing a
+  base branch. A repository you detached is not brought back this way. A
+  change that is the first use of a repository with its own instructions is
+  held back once, so the agent reads them first.
+- **Unchanged repositories stay current**: a repository a chat has attached
+  but not changed is fast-forwarded to its base branch at the start of a
+  turn (its remote is asked at most every five minutes, and a slow one
+  delays the turn by three seconds at most), and the agent is told which
+  ones moved. A repository the chat has edited or committed in is
+  never moved.
+- **Finding repositories that are not cloned**: `list_repositories` with a
+  query that matches nothing locally, and `search_workspace` given
+  `keywords`, also search the code of your GitHub repositories and those of
+  every organization you belong to. Matches say which repository they are in
+  and whether it is already cloned. GitHub's code search is exact-word, covers
+  default branches, allows ten searches a minute, and does not index every
+  repository; when it finds nothing, the repositories that are not cloned are
+  listed by name instead.
+- **Pull requests know their local repository**: `PrInfo.local_repository`
+  names the workspace-directory repository a pull request belongs to. A chat
+  lists only pull requests of repositories it has attached, and the app
+  selects by that name, which stays unique where two GitHub hosts each have
+  an `owner/name`. Protocol compatibility advances to 9.15 (additive).
+
+- **One place for chats**: with a workspace directory registered, the
+  navigation lists chats instead of workspaces. Chats of repositories you had
+  registered individually inside it appear there under their repository,
+  every new chat starts in the workspace directory, and repositories
+  registered elsewhere keep their chats under Other repositories. Opening a
+  chat from the pull-request inbox attaches that pull request's repository on
+  its branch.
+- **Repository index cost**: the Repos tab shows each repository's indexed
+  files, chunks, memory, and refresh time, and HTTPS clones from a signed-in
+  GitHub host use that account.
+
+### Fixed
+
+- **Pull requests in chats with several repositories**: pull-request
+  endpoints and an agent's own `gh pr create` resolved "the session's
+  repository" to the session root, which is not a repository, so they failed
+  as soon as a second repository was attached. Each request now resolves the
+  repository it names, or the directory the command runs in.
+- **Undo, fork, and re-attach across repositories**: a repository's attach
+  baseline and the work saved when it is detached no longer depend on undo
+  history, so continuing after an undo cannot make a later undo keep edits it
+  should remove or make a re-attach lose saved work. A checkpoint records a
+  repository the agent committed in and one the selected checkpoint did not
+  describe, a fork includes a repository detached since, and
+  `spawn_session` works in a chat across repositories.
+- **Pull requests that share a number**: two attached repositories can each
+  have a `#7`. Recording a pull request, acting on one in the PR tab, and
+  matching a `gh pr create` to its repository now all go by repository as
+  well as number.
+- **Workspace directory hardening**: remote URLs are returned without
+  embedded credentials; a repository's instruction file that is a symlink
+  out of the repository is not read; a clone that fails or is cancelled
+  leaves nothing behind; an emptied workspace directory can be reopened; and
+  the GitHub repository list is no longer limited to the first hundred.
+- **Changes compared with a moving base**: the Changes diff compared a
+  chat's worktree with the tip of its base branch, so every commit the base
+  gained after the chat started (another chat fetching, or your own pull)
+  showed up as if the chat had undone it. It now compares with the commit
+  the chat's branch started from. The whole-session patch names the
+  repository in each path.
+- **Branches left behind by deleted chats**: deleting a chat left its
+  `trouve/...` branch in each repository even when it never committed
+  there. A branch with no commits of its own is now deleted with the chat.
+- **Git commands and inherited `GIT_DIR`**: a server started from a git hook
+  or `rebase --exec` could run its git commands against that other
+  repository. They now ignore the inherited repository location.
+- **Duplicated tool rows on Claude Code threads**: Claude reports each tool it
+  calls through Trouve's tool bridge in its own stream as well, and both
+  records became rows in the chat. The call now has the one row its execution
+  writes; Claude's report is kept only for a call the bridge never ran. Rows
+  already recorded twice in existing chats stay as they are.
+
 ## [4.13.1] - 2026-12-28
 
 This patch updates the Codex and Cursor model catalogs and fixes how existing

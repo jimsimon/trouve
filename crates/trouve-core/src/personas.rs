@@ -65,6 +65,12 @@ pub fn review_inspection_tools() -> Vec<String> {
         "todo_write",
         "spawn_thread",
         "spawn_output",
+        // A chat in the workspace directory starts with no repository, so
+        // an interactive reviewer has to find and attach the one it is
+        // asked about (ADR 0059). Unattended review replaces this list.
+        "list_repositories",
+        "attach_repository",
+        "search_workspace",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -150,6 +156,12 @@ pub fn builtin_personas() -> Vec<AgentPersona> {
                 // invariant and intentionally withholds `spawn_session`.
                 "spawn_thread".into(),
                 "spawn_output".into(),
+                // Attaching a repository creates this chat's own worktree;
+                // like session creation it is lifecycle, not a mutation of
+                // anyone's files (ADR 0059).
+                "list_repositories".into(),
+                "attach_repository".into(),
+                "search_workspace".into(),
             ],
             read_only: true,
             default_permission_mode: None,

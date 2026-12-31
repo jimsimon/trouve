@@ -2,6 +2,39 @@ import { readFileSync } from "node:fs";
 
 import { describe, expect, it } from "vitest";
 
+import {
+  parsePullRequestOptionValue,
+  pullRequestOptionValue,
+  pullRequestSelector,
+  pullRequestsSpanRepositories,
+} from "./session-pr-panel.js";
+
+describe("pull requests across repositories", () => {
+  it("identifies a pull request by repository and number", () => {
+    const alpha = { repository: "acme/alpha", number: 7 };
+    const site = { repository: "acme/site.io", number: 7 };
+    expect(pullRequestOptionValue(alpha)).toBe("acme/alpha#7");
+    expect(pullRequestOptionValue(site)).not.toBe(pullRequestOptionValue(alpha));
+    expect(parsePullRequestOptionValue("acme/site.io#7")).toEqual(["acme/site.io", 7]);
+    expect(parsePullRequestOptionValue("12")).toEqual([undefined, 12]);
+    expect(pullRequestsSpanRepositories([alpha, site])).toBe(true);
+    expect(pullRequestsSpanRepositories([alpha, { ...alpha, number: 8 }])).toBe(false);
+  });
+
+  it("tells two hosts' identically named pull requests apart by local repository", () => {
+    // github.com and an enterprise host can each have acme/widgets#7. The
+    // two are different folders in the workspace directory.
+    const dotcom = { repository: "acme/widgets", local_repository: "widgets", number: 7 };
+    const enterprise = { repository: "acme/widgets", local_repository: "widgets-ghe", number: 7 };
+    expect(pullRequestSelector(dotcom)).toBe("widgets");
+    expect(pullRequestOptionValue(enterprise)).toBe("widgets-ghe#7");
+    expect(pullRequestOptionValue(enterprise)).not.toBe(pullRequestOptionValue(dotcom));
+    expect(pullRequestsSpanRepositories([dotcom, enterprise])).toBe(true);
+    // A server that does not report the local name still gets owner/name.
+    expect(pullRequestSelector({ repository: "acme/widgets" })).toBe("acme/widgets");
+  });
+});
+
 describe("session pull-request workspace", () => {
   const source = readFileSync(
     new URL("./session-pr-panel.ts", import.meta.url),
@@ -50,17 +83,47 @@ describe("session pull-request workspace", () => {
     expect(source).toContain('role="tabpanel"');
     expect(source).toContain("nextHorizontalTabIndex(event.key, index, tabs.length)");
     expect(source).toContain("rovingTabIndex(index, selectedIndex, tabs.length)");
-    expect(source).toContain("services.protocol.sessionPrDetail(sessionId, number, section)");
+    expect(source).toContain("services.protocol.sessionPrDetail(sessionId, number, section, repository)");
     expect(source).toContain("detailSectionForTab");
     expect(source).toContain(
       "this.#loadDetail(selected.number, detailSectionForTab(this.#activeTab))",
     );
   });
 
+  it("applies an action's result only to the pull request it acted on", () => {
+    // Two attached repositories can share a number: the selection guard and
+    // the list update both have to compare the repository as well.
+    expect(source).toContain("|| selectedRepository !== this.#selectedPrRepository");
+    expect(source).toMatch(
+      /pr\.number === detail\.info\.number\s+&& pr\.repository === detail\.info\.repository\s+&& pr\.host === detail\.info\.host/u,
+    );
+  });
+
+  it("drops a pending confirmation when another pull request takes the selection", () => {
+    // Detaching a repository can replace alpha#7 with beta#7 under an open
+    // "merge" confirmation; the confirmation is for the one it was asked on.
+    expect(source).toMatch(
+      /selected\?\.number !== this\.#selectedPrNumber \|\| repository !== this\.#selectedPrRepository\) \{\s+this\.#confirmAction = "";/u,
+    );
+  });
+
+  it("drops a file diff still loading for the previous selection", () => {
+    expect(source).toMatch(
+      /this\.#loadedDetailSections\.clear\(\);\s+\/\/ A file diff still on its way[^\n]*\s+this\.#fileDiffGeneration \+= 1;/u,
+    );
+  });
+
+  it("does not bring back cached pull requests of a detached repository", () => {
+    expect(source).toContain("if (!this.#acrossRepositories()) return this.#prs;");
+    expect(source).toContain(
+      'typeof pr.local_repository === "string" && attached.has(pr.local_repository)',
+    );
+  });
+
   it("loads only the selected changed file into the diff workspace", () => {
     expect(source).toContain('class="pr-file-tree"');
     expect(source).toContain('role="tree"');
-    expect(source).toContain("services.protocol.sessionPrFileDiff(sessionId, number, path)");
+    expect(source).toContain("services.protocol.sessionPrFileDiff(sessionId, number, path, repository)");
     expect(source).toContain("<trouve-diff-view");
     expect(source).toContain("void this.#selectFile(file.path)");
     expect(source).toContain("GitHub could not provide a bounded text preview");

@@ -225,10 +225,20 @@ Session scope:
 - `checkpoint.created` `{checkpoint_id, turn, thread_id, ref}`
 - `checkpoint.restored` `{checkpoint_id, direction}` (undo/redo/exact)
 - `worktree.created` / `worktree.removed` `{path, branch}`
+- `session.repository_detached` `{name}` — a repository was detached; its
+  branch and a checkpoint snapshot of its work stay in the repository, so
+  attaching it again restores them (ADR 0059)
+- `session.repository_attached` `{repository}` — a repository of the
+  workspace directory was attached: its worktree now exists below the
+  session root (ADR 0059). A multi-repository `checkpoint.created` carries
+  an empty `commit` when the checkpoint spans several repositories.
 
 Server scope:
 
 - `workspace.registered` `{workspace_id, path}`
+- `workspace.repositories_changed` `{workspace_id}` — the set of repositories
+  under the workspace directory changed; clients refetch
+  `GET /v1/workspaces/{id}/repositories` (ADR 0059)
 - `thread.status_updated` `{status}` — compact replacement activity,
   attention, outcome, and source cursor for one thread
 - `github.pull_requests_updated` `{pull_requests}` — full account-centric

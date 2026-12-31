@@ -490,6 +490,17 @@ pub enum Event {
         /// Git commit hash the checkpoint points at.
         commit: String,
     },
+    /// A repository of the workspace directory was attached to the session:
+    /// its worktree now exists below the session root (ADR 0059).
+    #[serde(rename = "session.repository_attached")]
+    SessionRepositoryAttached {
+        repository: crate::SessionRepository,
+    },
+    /// A repository was detached from the session: its worktree is gone from
+    /// the session root. Its branch and a snapshot of its work remain in the
+    /// repository, so attaching it again restores them (ADR 0059).
+    #[serde(rename = "session.repository_detached")]
+    SessionRepositoryDetached { name: String },
     #[serde(rename = "checkpoint.restored")]
     CheckpointRestored {
         checkpoint_id: CheckpointId,
@@ -553,6 +564,10 @@ pub enum Event {
     GithubPullRequestsUpdated { pull_requests: crate::GithubPrList },
     #[serde(rename = "workspace.closed")]
     WorkspaceClosed { workspace_id: WorkspaceId },
+    /// The set of repositories under the workspace directory changed (one was
+    /// cloned, added, or removed). Clients refetch the repository list.
+    #[serde(rename = "workspace.repositories_changed")]
+    WorkspaceRepositoriesChanged { workspace_id: WorkspaceId },
     #[serde(rename = "session.created")]
     SessionCreated {
         session_id: SessionId,

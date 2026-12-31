@@ -1345,6 +1345,7 @@ impl Engine {
             config_dir: self.config_dir.clone(),
             workspace_root: Some(PathBuf::from(&workspace.path)),
             edit_strategy: edit_strategy_for_model(&thread.model),
+            repository_mounts: self.tool_repository_mounts(&session)?,
         };
 
         let background = self.store.is_code_review_thread(&thread.id)?;
@@ -1429,6 +1430,8 @@ impl Engine {
             _ = cancel.cancelled() => bail!("turn cancelled"),
             guard = session_lifecycle.read() => guard,
         };
+        self.refresh_untouched_repositories(&session, &thread.id, &cancel)
+            .await;
         let mut first_candidate = 0;
         let mut route_admission = Some(if prompt.background {
             let route = candidates
@@ -1579,6 +1582,7 @@ impl Engine {
             if personas::tool_allowed(&mode, "search_transcript") {
                 specs.push(search_transcript_spec());
             }
+            specs.extend(self.repository_tool_specs(&session, &mode)?);
             if self.thread_can_spawn_subagents(&thread.id)? {
                 if personas::tool_allowed(&mode, "spawn_thread") {
                     specs.push(spawn_thread_spec());
@@ -1596,6 +1600,10 @@ impl Engine {
             self.config_dir.as_deref(),
             Path::new(&workspace.path),
         );
+        if let Some(section) = self.repository_prompt_section(&session, false)? {
+            system.push_str("\n\n");
+            system.push_str(&section);
+        }
         if background {
             personas::append_automated_review_guidance(&mut system);
         }
@@ -2245,8 +2253,9 @@ impl Engine {
             // Engine-served read/question helpers are the only calls outside
             // ToolExecutor that are known not to change durable state.
             side_effect_started |= tool_calls.iter().any(|call| match call.name.as_str() {
-                "ask_question" | "search_transcript" | "spawn_output" => false,
-                "spawn_thread" | "spawn_session" => true,
+                "ask_question" | "search_transcript" | "spawn_output" | "list_repositories"
+                | "search_workspace" => false,
+                "spawn_thread" | "spawn_session" | "attach_repository" => true,
                 _ => self.executor.tool_mutates(&call.name) != Some(false),
             });
             // Keep the same read-only concurrency and mutation barriers used
@@ -2584,6 +2593,12 @@ impl Engine {
             .then(|| self.mcp_bridge_for(&concrete_model, &thread.id))
             .flatten();
         let mut instructions = mode.system_prompt.trim().to_string();
+        if let Some(section) = self.repository_prompt_section(session, true)? {
+            if !instructions.is_empty() {
+                instructions.push_str("\n\n");
+            }
+            instructions.push_str(&section);
+        }
         let full_tool_bridge = mcp_bridge
             .as_ref()
             .is_some_and(|bridge| bridge.bridge_tools);
@@ -2737,6 +2752,8 @@ impl Engine {
             HashMap::<String, (String, serde_json::Value, PullRequestCreationRequest)>::new();
         let mut tool_started_at = HashMap::<String, Instant>::new();
         let mut github_creation_output = HashMap::<String, String>::new();
+        // Repository each pull-request creator targets; see `run_backend_turn`.
+        let mut creator_repositories = HashMap::<String, (String, String, String)>::new();
         let mut vendor_threads = HashMap::<String, String>::new();
         if let Some(vendor_session_id) = active_vendor_session.as_ref() {
             vendor_threads.insert(vendor_session_id.clone(), thread.id.clone());
@@ -2748,6 +2765,7 @@ impl Engine {
             HashMap::<String, tokio_util::sync::CancellationToken>::new();
         let mut backend_mutation_permits = HashMap::<String, SessionMutationPermit>::new();
         let mut suppressed_bridge_calls = HashSet::new();
+        let mut mirrored_bridge_calls = HashMap::<String, (String, serde_json::Value)>::new();
         let mut persisted = Vec::new();
         let mut persist_deadline = None;
         let mut pending_steer = None;
@@ -3048,10 +3066,24 @@ impl Engine {
                         )));
                         break;
                     }
-                    // First-party MCP calls reserve inside handle_tool_call;
-                    // Claude mirrors them here under mcp__trouve__*. Native
-                    // reads on a backend without a true tool-free mode are
-                    // confined but intentionally outside the zero-call cap.
+                    if trouve_direct_bridge_call(&tool) {
+                        // The bridge call that follows writes the card, so
+                        // the text before it has to be durable first.
+                        side_effect_started = true;
+                        if !segment.is_empty() {
+                            persisted.push(Event::AssistantMessage {
+                                turn,
+                                content: std::mem::take(&mut segment),
+                            });
+                        }
+                        flush_backend_event_batch(&self.store, &scope, &mut persisted).await?;
+                        mirrored_bridge_calls
+                            .entry(call_id)
+                            .or_insert((tool, args));
+                        continue;
+                    }
+                    // Native reads on a backend without a true tool-free mode
+                    // are confined but intentionally outside the zero-call cap.
                     open_tools.insert(call_id.clone());
                     let first_start = seen_tool_cards.insert(call_id.clone());
                     if vendor_tool_uses_automated_review_budget(
@@ -3066,19 +3098,21 @@ impl Engine {
                     let could_create = could_request_pull_request_creation(&tool, &args);
                     let mut creation_request = PullRequestCreationRequest::Rejected;
                     if could_create {
-                        if let Some((_, owner, repo)) = github_repository.as_ref() {
+                        // A multi-repository session resolves the repository
+                        // for every creator: two calls can target two of them.
+                        if let Some((_, owner, repo)) = github_repository
+                            .as_ref()
+                            .filter(|_| !self.session_is_multi_repository(session).unwrap_or(false))
+                        {
                             creation_request =
                                 classify_pull_request_creation(&tool, &args, owner, repo);
-                        } else {
-                            let repository = self
-                                .github_repository_for_session(session)
-                                .context("discovering repository for pull request creator")?;
-                            let (_, owner, repo) = &repository;
-                            creation_request =
-                                classify_pull_request_creation(&tool, &args, owner, repo);
-                            if !matches!(creation_request, PullRequestCreationRequest::Rejected) {
-                                *github_repository = Some(repository);
-                            }
+                        } else if let Some(target) =
+                            self.pull_request_creation_target(session, &tool, &args)?
+                        {
+                            creation_request = target.request;
+                            creator_repositories
+                                .insert(call_id.clone(), target.repository.clone());
+                            *github_repository = Some(target.repository);
                         }
                     }
                     tool_calls.insert(
@@ -3104,7 +3138,9 @@ impl Engine {
                     persisted.push(Event::ToolStarted { call_id });
                 }
                 BackendEvent::ToolOutput { call_id, chunk } => {
-                    if suppressed_bridge_calls.contains(&call_id) {
+                    if suppressed_bridge_calls.contains(&call_id)
+                        || mirrored_bridge_calls.contains_key(&call_id)
+                    {
                         continue;
                     }
                     if github_repository.is_some()
@@ -3347,6 +3383,12 @@ impl Engine {
                         backend_mutation_permits.remove(&call_id);
                         continue;
                     }
+                    if let Some((tool, args)) = mirrored_bridge_calls.remove(&call_id) {
+                        persisted.extend(unserved_bridge_call_events(
+                            turn, call_id, tool, args, ok, result,
+                        ));
+                        continue;
+                    }
                     open_tools.remove(&call_id);
                     let status = if ok {
                         ToolStatus::Ok
@@ -3366,9 +3408,11 @@ impl Engine {
                         None => None,
                     };
                     let mut verification = None;
+                    let creator_repository = creator_repositories
+                        .remove(&call_id)
+                        .or_else(|| github_repository.clone());
                     if ok
-                        && let Some(repository @ (host, owner, repo)) =
-                            github_repository.as_ref()
+                        && let Some(repository @ (host, owner, repo)) = &creator_repository
                         && let Some((_, _, request)) = tool_calls.get(&call_id)
                     {
                         if !matches!(request, PullRequestCreationRequest::Rejected) {
@@ -3398,7 +3442,11 @@ impl Engine {
                     // lane until this post-execution attestation is captured.
                     let evidence = if verification.is_some() {
                         let evidence = if backend_mutation_permits.contains_key(&call_id) {
-                            Self::capture_session_pr_head(session).await
+                            self.capture_session_pr_head_for(
+                                session,
+                                verification.as_ref().map(|(repository, ..)| repository),
+                            )
+                            .await
                         } else {
                             None
                         };
@@ -4151,6 +4199,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: format!("se_{suffix}"),
             workspace_id: workspace.id.clone(),
             title: format!("Routing {suffix}"),

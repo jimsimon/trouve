@@ -253,7 +253,7 @@ impl Tool for WriteFile {
         if ctx.cancel.is_cancelled() {
             return ToolResult::error("write cancelled");
         }
-        let full = match ctx.resolve(path) {
+        let full = match ctx.resolve_write(path) {
             Ok(p) => p,
             Err(e) => return ToolResult::error(e),
         };
@@ -317,7 +317,7 @@ impl Tool for EditFile {
             .get("replace_all")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let full = match ctx.resolve(path) {
+        let full = match ctx.resolve_write(path) {
             Ok(p) => p,
             Err(e) => return ToolResult::error(e),
         };
@@ -412,7 +412,7 @@ impl Tool for DeleteFile {
         if ctx.cancel.is_cancelled() {
             return ToolResult::error("delete cancelled");
         }
-        let full = match ctx.resolve(path) {
+        let full = match ctx.resolve_write(path) {
             Ok(path) => path,
             Err(error) => return ToolResult::error(error),
         };

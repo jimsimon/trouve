@@ -25,6 +25,7 @@ pub mod subscription_health;
 pub mod terminal;
 pub mod title_model;
 pub mod tools;
+pub mod workspace;
 
 pub use engine::{BridgedToolImage, BridgedToolResult, Engine};
 

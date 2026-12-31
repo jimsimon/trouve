@@ -144,6 +144,7 @@ impl ProtocolClient {
             &RegisterWorkspaceRequest {
                 path: path.into(),
                 name: None,
+                kind: None,
             },
         )
         .await
@@ -156,6 +157,7 @@ impl ProtocolClient {
             &RegisterWorkspaceRequest {
                 path: path.into(),
                 name: None,
+                kind: None,
             },
         )
         .await

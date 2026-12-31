@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the start of a turn waits for a base branch's remote before it
+/// goes on with what is already local.
+const REFRESH_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const COMMAND_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const CHECKPOINT_IDENTITY_NAME: &str = "trouve";
 const CHECKPOINT_IDENTITY_EMAIL: &str = "trouve@localhost";
@@ -37,6 +40,8 @@ const SESSION_PUSH_GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const PROCESS_TREE_CLEANUP_RESERVE: Duration = Duration::from_secs(5);
 const MAX_GIT_STDERR_BYTES: usize = 64 * 1024;
 const REVIEW_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound for cloning one repository into the workspace directory.
+const CLONE_GIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MATERIALIZED_ATTACHMENTS_PREFIX: &str = ".trouve/attachments/";
 
 fn is_session_internal_path(path: &str) -> bool {
@@ -124,9 +129,33 @@ impl TemporaryCheckpointIndex {
     }
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
+/// `git -C <dir>` that cannot be pointed at another repository by the
+/// server's own environment. A process started from a git hook or
+/// `rebase --exec` inherits `GIT_DIR` and friends, which override `-C`.
+/// Credential and transport settings are left alone: pushes and fetches
+/// rely on the user's own.
+fn git_command(dir: &Path) -> Command {
+    const REPOSITORY_LOCATION_ENV: &[&str] = &[
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+    ];
     let mut command = Command::new("git");
-    command.arg("-C").arg(dir).args(args);
+    for name in REPOSITORY_LOCATION_ENV {
+        command.env_remove(name);
+    }
+    command.arg("-C").arg(dir);
+    command
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let mut command = git_command(dir);
+    command.args(args);
     let out = trouve_process::output(&mut command)
         .with_context(|| format!("running git {args:?} in {}", dir.display()))?;
     git_result(dir, args, out.status, out.stdout, out.stderr)
@@ -222,6 +251,10 @@ struct GitOperation<'a> {
     timeout: Duration,
     label: &'static str,
     cancel: Option<&'a tokio_util::sync::CancellationToken>,
+    /// Environment owned by this invocation, applied after inherited Git
+    /// controls are cleared. Used to hand a credential to one command
+    /// without placing it in the argument list or in any config file.
+    environment: Vec<(String, String)>,
 }
 
 impl<'a> GitOperation<'a> {
@@ -231,6 +264,7 @@ impl<'a> GitOperation<'a> {
             timeout: SESSION_DIFF_GIT_TIMEOUT,
             label: "session diff",
             cancel,
+            environment: Vec::new(),
         }
     }
 
@@ -244,6 +278,7 @@ impl<'a> GitOperation<'a> {
             timeout,
             label,
             cancel,
+            environment: Vec::new(),
         }
     }
 
@@ -380,6 +415,9 @@ fn run_git_bounded_with_status(
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_PAGER", "cat")
         .env("GIT_TERMINAL_PROMPT", "0");
+    for (key, value) in &operation.environment {
+        command.env(key, value);
+    }
     if args.first() == Some(&"--glob-pathspecs") {
         // Only fixed, internal aggregate commands opt in to magic pathspecs so
         // they can exclude harness-owned attachment copies. User-supplied
@@ -598,22 +636,36 @@ fn validate_session_diff_numstat(
 fn bounded_session_diff(
     dir: &Path,
     base_ref: &str,
+    path_prefix: Option<&str>,
     index: &TemporaryCheckpointIndex,
     operation: &GitOperation<'_>,
 ) -> Result<String> {
-    let args = [
+    // A prefix names the repository in every path of the patch, so patches
+    // of several repositories can be told apart when they are joined.
+    let prefixes = path_prefix.map(|prefix| {
+        (
+            format!("--src-prefix=a/{prefix}/"),
+            format!("--dst-prefix=b/{prefix}/"),
+        )
+    });
+    let mut args = vec![
         "--glob-pathspecs",
         "diff",
         "--cached",
         "--submodule=short",
         "--no-ext-diff",
         "--no-textconv",
+    ];
+    if let Some((source, destination)) = &prefixes {
+        args.extend([source.as_str(), destination.as_str()]);
+    }
+    args.extend([
         "--end-of-options",
         base_ref,
         "--",
         ".",
         ":(exclude,top).trouve/attachments/**",
-    ];
+    ]);
     let output = run_git_bounded(
         dir,
         Some(index),
@@ -686,12 +738,8 @@ fn bounded_session_diff_path(
 }
 
 fn git_with_index(dir: &Path, index: &Path, args: &[&str]) -> Result<String> {
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .env("GIT_INDEX_FILE", index);
+    let mut command = git_command(dir);
+    command.args(args).env("GIT_INDEX_FILE", index);
     let out = trouve_process::output(&mut command)
         .with_context(|| format!("running git {args:?} in {}", dir.display()))?;
     git_result(dir, args, out.status, out.stdout, out.stderr)
@@ -1594,10 +1642,8 @@ fn with_session_snapshot_index<T>(
 }
 
 fn git_as_checkpoint_identity(dir: &Path, args: &[&str]) -> Result<String> {
-    let mut command = Command::new("git");
+    let mut command = git_command(dir);
     command
-        .arg("-C")
-        .arg(dir)
         .args(args)
         // Checkpoints are trouve bookkeeping commits, and session creation
         // must not depend on the host having a global Git identity.
@@ -1735,6 +1781,13 @@ pub fn default_branch(repo: &Path) -> Option<String> {
     .strip_prefix("refs/remotes/origin/")
     .map(str::to_owned)
     .filter(|branch| !branch.is_empty())
+}
+
+/// Short name of the branch checked out in `repo`; `None` on a detached HEAD.
+pub fn current_branch_name(repo: &Path) -> Option<String> {
+    git(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok()
+        .filter(|branch| !branch.is_empty())
 }
 
 /// The checked-out branch and exact commit in one session worktree. Detached
@@ -2108,11 +2161,8 @@ pub fn finalize_worktree_creation(creation: &WorktreeCreation) -> Result<()> {
 
 fn ref_exists(repo: &Path, reference: &str) -> Result<bool> {
     ensure_safe_ref(reference)?;
-    let mut command = Command::new("git");
-    command
-        .arg("-C")
-        .arg(repo)
-        .args(["show-ref", "--verify", "--quiet", reference]);
+    let mut command = git_command(repo);
+    command.args(["show-ref", "--verify", "--quiet", reference]);
     let status = trouve_process::status(&mut command)
         .with_context(|| format!("checking git ref {reference} in {}", repo.display()))?;
     match status.code() {
@@ -2177,6 +2227,56 @@ pub fn reconcile_checkpoint_refs(
         git(repo, &["update-ref", "-d", reference])?;
     }
     Ok(())
+}
+
+/// Delete the branches trouve generated for a session that hold nothing of
+/// their own: every commit on them is also on one of the user's branches or
+/// on a remote-tracking branch other than their own. Other sessions'
+/// branches do not count, being just as disposable. A chat that only read a
+/// repository, or changed files without committing, would otherwise leave an
+/// empty branch behind for good. A branch with commits found nowhere else is
+/// kept for the user to merge or inspect, and so is one that is checked out.
+/// Returns the branches deleted.
+pub fn delete_unused_session_branches(repo: &Path, session_id: &str) -> Result<Vec<String>> {
+    let id = session_id.strip_prefix("se_").unwrap_or(session_id);
+    let short_id = id.get(..6).unwrap_or(id);
+    let branches = git(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads/trouve/",
+        ],
+    )?;
+    let mut deleted = Vec::new();
+    for branch in branches.lines() {
+        // Generated names are `trouve/<short id>` and, when derived from the
+        // chat's title, `trouve/<slug>-<short id>`.
+        if branch != format!("trouve/{short_id}") && !branch.ends_with(&format!("-{short_id}")) {
+            continue;
+        }
+        let reference = format!("refs/heads/{branch}");
+        let containing = git(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "--contains",
+                &reference,
+                "refs/heads/",
+                "refs/remotes/",
+            ],
+        )?;
+        let held_elsewhere = containing.lines().any(|other| {
+            !other.starts_with("refs/heads/trouve/")
+                && !(other.starts_with("refs/remotes/") && other.ends_with(&format!("/{branch}")))
+        });
+        // git refuses to delete a branch a worktree has checked out.
+        if held_elsewhere && git(repo, &["branch", "-D", "--", branch]).is_ok() {
+            deleted.push(branch.to_string());
+        }
+    }
+    Ok(deleted)
 }
 
 pub fn delete_session_checkpoint_refs(repo: &Path, session_id: &str) -> Result<()> {
@@ -2303,6 +2403,107 @@ pub fn prune_worktrees(repo: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Clone `url` into `destination`, which is absent or an empty directory the
+/// caller reserved. The caller has
+/// validated `url` as a network source. Bounded and cancellable. A clone
+/// that fails or is killed can leave `destination` behind; the caller
+/// removes it.
+///
+/// `authorization` is `(host, token)` for an HTTPS clone from a host the
+/// user is signed in to. The token travels in this one process's
+/// environment as a host-scoped HTTP header: it is never written to the
+/// clone's configuration, its remote URL, or the argument list.
+pub fn clone_repository(
+    url: &str,
+    destination: &Path,
+    authorization: Option<(&str, &str)>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    use base64::Engine as _;
+
+    let parent = destination
+        .parent()
+        .context("clone destination has no parent directory")?;
+    let mut operation =
+        GitOperation::with_timeout(Some(cancel), CLONE_GIT_TIMEOUT, "repository clone");
+    if let Some((host, token)) = authorization {
+        let basic =
+            base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
+        operation.environment = vec![
+            ("GIT_CONFIG_COUNT".into(), "2".into()),
+            (
+                "GIT_CONFIG_KEY_0".into(),
+                format!("http.https://{host}/.extraheader"),
+            ),
+            (
+                "GIT_CONFIG_VALUE_0".into(),
+                format!("AUTHORIZATION: basic {basic}"),
+            ),
+            // The header is the credential; a helper must not also answer.
+            ("GIT_CONFIG_KEY_1".into(), "credential.helper".into()),
+            ("GIT_CONFIG_VALUE_1".into(), String::new()),
+        ];
+    }
+    run_git_bounded(
+        parent,
+        None,
+        &[
+            // A clone the server cannot authenticate must fail, not wait
+            // for a prompt nobody can answer.
+            "-c",
+            "credential.interactive=false",
+            "clone",
+            "--quiet",
+            "--",
+            url,
+            destination.to_str().context("non-utf8 clone destination")?,
+        ],
+        None,
+        64 * 1024,
+        &operation,
+    )?;
+    Ok(())
+}
+
+/// Check an existing branch out into a new linked worktree. A session that
+/// re-attaches a repository it detached reuses its surviving branch instead
+/// of creating one. Git refuses when the branch is checked out elsewhere.
+pub fn add_worktree_for_existing_branch(
+    repo: &Path,
+    worktree_path: &Path,
+    branch: &str,
+) -> Result<()> {
+    ensure_safe_ref(&format!("refs/heads/{branch}"))?;
+    if worktree_path.symlink_metadata().is_ok() {
+        bail!(
+            "refusing to replace pre-existing worktree path {}",
+            worktree_path.display()
+        );
+    }
+    if let Some(parent) = worktree_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            worktree_path.to_str().context("non-utf8 worktree path")?,
+            "--end-of-options",
+            branch,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Rename a branch that no worktree needs to be consulted for.
+pub fn rename_branch(repo: &Path, old_branch: &str, new_branch: &str) -> Result<()> {
+    ensure_safe_ref(&format!("refs/heads/{old_branch}"))?;
+    ensure_safe_ref(&format!("refs/heads/{new_branch}"))?;
+    git(repo, &["branch", "-m", old_branch, new_branch])?;
+    Ok(())
+}
+
 /// Remove the session worktree. The branch is kept (the user may still want
 /// to merge or inspect it).
 pub fn remove_worktree(repo: &Path, worktree_path: &Path) -> Result<()> {
@@ -2380,6 +2581,220 @@ pub fn checkpoint(
     Ok(commit)
 }
 
+/// Fetch the remote a remote-tracking base ref (`origin/main`) belongs to. A
+/// base that is a local branch or a commit has nothing to fetch.
+fn fetch_base_remote(repo: &Path, base_ref: &str) -> Result<()> {
+    let full_ref = git(
+        repo,
+        &["rev-parse", "--symbolic-full-name", "--verify", base_ref],
+    )?;
+    let Some(tracking) = full_ref.trim().strip_prefix("refs/remotes/") else {
+        return Ok(());
+    };
+    // Remote names may contain slashes; the longest one that prefixes the
+    // ref is its remote.
+    let remotes = git(repo, &["remote"])?;
+    let Some(remote) = remotes
+        .lines()
+        .filter(|remote| tracking.starts_with(&format!("{remote}/")))
+        .max_by_key(|remote| remote.len())
+    else {
+        return Ok(());
+    };
+    git_with_timeout(
+        repo,
+        &["fetch", "--quiet", "--", remote],
+        REFRESH_FETCH_TIMEOUT,
+    )?;
+    Ok(())
+}
+
+/// The HEAD of a worktree its session has not changed, or `None` when the
+/// session has. "Not changed" is strict: the worktree is clean, and every
+/// snapshot the session recorded for it (`snapshots`) was taken on the
+/// commit HEAD is at now and holds exactly that commit's files. A worktree
+/// the session edited, committed in, or once held work in is the session's.
+fn untouched_worktree_head(worktree: &Path, snapshots: &[String]) -> Result<Option<String>> {
+    if has_changes(worktree)? {
+        return Ok(None);
+    }
+    let resolve = |revision: &str| {
+        git(worktree, &["rev-parse", "--verify", "--quiet", revision])
+            .ok()
+            .map(|commit| commit.trim().to_string())
+    };
+    let (Some(head), Some(head_tree)) = (resolve("HEAD^{commit}"), resolve("HEAD^{tree}")) else {
+        return Ok(None);
+    };
+    for snapshot in snapshots {
+        let taken_on_head = resolve(&format!("{snapshot}^")).as_deref() == Some(head.as_str());
+        let holds_head = resolve(&format!("{snapshot}^{{tree}}")).as_deref() == Some(&head_tree);
+        if !taken_on_head || !holds_head {
+            return Ok(None);
+        }
+    }
+    Ok(Some(head))
+}
+
+/// Ask the remote of an untouched worktree's base branch for news, so a
+/// following [`refresh_untouched_worktree`] sees it. Changes nothing in the
+/// worktree, and does nothing for one its session has changed.
+pub fn fetch_untouched_worktree_base(
+    worktree: &Path,
+    base_ref: &str,
+    snapshots: &[String],
+) -> Result<()> {
+    ensure_safe_ref(base_ref)?;
+    if untouched_worktree_head(worktree, snapshots)?.is_some() {
+        fetch_base_remote(worktree, base_ref)?;
+    }
+    Ok(())
+}
+
+/// Bring a worktree its session has not changed (see
+/// `untouched_worktree_head`) up to the local tip of its base branch, and
+/// snapshot it there. Returns the new snapshot, anchored under
+/// `checkpoint_id`, when the worktree moved; the caller then makes the
+/// session's history refer to it.
+///
+/// The worktree is left where it is when its base was rewritten, and when
+/// moving would overwrite a file git ignores: such a file is in no snapshot.
+pub fn refresh_untouched_worktree(
+    worktree: &Path,
+    session_id: &str,
+    checkpoint_id: &str,
+    base_ref: &str,
+    snapshots: &[String],
+) -> Result<Option<String>> {
+    ensure_safe_ref(base_ref)?;
+    let Some(head) = untouched_worktree_head(worktree, snapshots)? else {
+        return Ok(None);
+    };
+    let Ok(tip) = git(
+        worktree,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{base_ref}^{{commit}}"),
+        ],
+    ) else {
+        return Ok(None);
+    };
+    let tip = tip.trim().to_string();
+    if tip == head || git(worktree, &["merge-base", "--is-ancestor", &head, &tip]).is_err() {
+        return Ok(None);
+    }
+    // The user's hooks are not this chat's to run, and an ignored file in
+    // the way of a path the base now tracks is not this chat's to replace.
+    if let Err(error) = git(
+        worktree,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "merge",
+            "--ff-only",
+            "--no-overwrite-ignore",
+            "--quiet",
+            &tip,
+        ],
+    ) {
+        tracing::debug!(%error, "an untouched worktree could not follow its base");
+        return Ok(None);
+    }
+    // The worktree is clean, so its snapshot is its HEAD's tree.
+    let tree = git(worktree, &["rev-parse", "--verify", "HEAD^{tree}"])?;
+    let commit = git_as_checkpoint_identity(
+        worktree,
+        &[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            &tip,
+            "-m",
+            "trouve: repository refreshed",
+        ],
+    )?;
+    let commit = commit.trim().to_string();
+    git(
+        worktree,
+        &[
+            "update-ref",
+            &format!("refs/trouve/checkpoints/{session_id}/{checkpoint_id}"),
+            &commit,
+            "",
+        ],
+    )?;
+    Ok(Some(commit))
+}
+
+/// Point a checkpoint's anchor at `commit`, replacing what it anchored.
+pub fn move_checkpoint_ref(
+    repo: &Path,
+    session_id: &str,
+    checkpoint_id: &str,
+    commit: &str,
+) -> Result<()> {
+    let reference = format!("refs/trouve/checkpoints/{session_id}/{checkpoint_id}");
+    ensure_safe_ref(&reference)?;
+    git(repo, &["update-ref", &reference, commit])?;
+    Ok(())
+}
+
+/// Whether a checkpoint snapshot still describes a worktree that has no
+/// uncommitted changes: its tree is the tree of the worktree's HEAD. False
+/// once HEAD has moved to different content, for example after a commit.
+pub fn snapshot_matches_head(worktree: &Path, snapshot: &str) -> bool {
+    let tree = |revision: &str| git(worktree, &["rev-parse", "--verify", revision]).ok();
+    match (tree(&format!("{snapshot}^{{tree}}")), tree("HEAD^{tree}")) {
+        (Some(snapshot), Some(head)) => snapshot.trim() == head.trim(),
+        _ => false,
+    }
+}
+
+/// Untracked paths git ignores in a worktree, with a wholly ignored directory
+/// reported once (`target/`). A checkpoint does not capture them, so they
+/// are lost when the worktree is removed.
+pub fn ignored_paths(worktree: &Path) -> Result<Vec<String>> {
+    // Attachments materialized for a vendor agent are harness state, not the
+    // user's files: exactly that directory and what is in it.
+    fn is_attachment(path: &str) -> bool {
+        path.trim_end_matches('/') == ".trouve/attachments"
+            || path.starts_with(".trouve/attachments/")
+    }
+    let list = |extra: &[&str]| -> Result<Vec<String>> {
+        let mut args = vec![
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--no-empty-directory",
+            "-z",
+        ];
+        args.extend(extra);
+        Ok(git(worktree, &args)?
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect())
+    };
+    let mut ignored = Vec::new();
+    for path in list(&["--directory"])? {
+        if path.trim_end_matches('/') == ".trouve" {
+            // A wholly ignored `.trouve/` hides whether it holds anything
+            // but attachments, so it is listed file by file.
+            ignored.extend(
+                list(&["--", ".trouve"])?
+                    .into_iter()
+                    .filter(|file| !is_attachment(file)),
+            );
+        } else if !is_attachment(&path) {
+            ignored.push(path);
+        }
+    }
+    Ok(ignored)
+}
+
 /// Whether the worktree has any changes (staged, unstaged, or untracked)
 /// relative to HEAD.
 pub fn has_changes(worktree: &Path) -> Result<bool> {
@@ -2409,7 +2824,7 @@ pub fn restore(worktree: &Path, commit: &str) -> Result<()> {
 /// Unified diff of the session's work: base ref vs the worktree's current
 /// state (includes uncommitted changes — checkpoints live on hidden refs).
 pub fn session_diff(worktree: &Path, base_ref: &str) -> Result<String> {
-    session_diff_with_cancel(worktree, base_ref, None)
+    session_diff_with_cancel(worktree, base_ref, None, None)
 }
 
 pub fn session_diff_cancellable(
@@ -2417,19 +2832,39 @@ pub fn session_diff_cancellable(
     base_ref: &str,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<String> {
-    session_diff_with_cancel(worktree, base_ref, Some(cancel))
+    session_diff_with_cancel(worktree, base_ref, None, Some(cancel))
+}
+
+/// [`session_diff_cancellable`] with every path in the patch placed under
+/// `path_prefix` (`a/<prefix>/src/lib.rs`).
+pub fn session_diff_prefixed_cancellable(
+    worktree: &Path,
+    base_ref: &str,
+    path_prefix: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<String> {
+    session_diff_with_cancel(worktree, base_ref, Some(path_prefix), Some(cancel))
+}
+
+/// The commit a session's work is compared against: where its branch left
+/// the base branch. Comparing against the base branch's tip instead would
+/// count every commit the base gained since as if the session had undone
+/// it. Falls back to `base_ref` when the two share no history.
+pub fn session_diff_base(worktree: &Path, base_ref: &str) -> String {
+    merge_base(worktree, base_ref, "HEAD").unwrap_or_else(|_| base_ref.to_string())
 }
 
 fn session_diff_with_cancel(
     worktree: &Path,
     base_ref: &str,
+    path_prefix: Option<&str>,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<String> {
     ensure_safe_ref(base_ref)?;
     let operation = GitOperation::new(cancel);
     with_session_snapshot_index(worktree, &operation, |index| {
         validate_session_diff_numstat(worktree, base_ref, index, &operation)?;
-        bounded_session_diff(worktree, base_ref, index, &operation)
+        bounded_session_diff(worktree, base_ref, path_prefix, index, &operation)
     })
 }
 
@@ -4486,6 +4921,166 @@ line three
         let wt = tmp.path().join("wt");
         create_worktree(&repo, &wt, "trouve/test", &fetched.commit).unwrap();
         assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "two\n");
+    }
+
+    #[test]
+    fn ignored_paths_leave_out_exactly_the_attachment_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        init_repo(repo);
+        std::fs::write(repo.join(".gitignore"), ".trouve/\ntarget/\n").unwrap();
+        std::fs::create_dir_all(repo.join(".trouve/attachments")).unwrap();
+        std::fs::write(repo.join(".trouve/attachments/image.bin"), "x").unwrap();
+        // Only materialized attachments: nothing of the user's is ignored.
+        assert!(ignored_paths(repo).unwrap().is_empty());
+
+        // A neighbour with a similar name, another file under `.trouve`, and
+        // ordinary build output all are.
+        std::fs::create_dir_all(repo.join(".trouve/attachments-backup")).unwrap();
+        std::fs::write(repo.join(".trouve/attachments-backup/keep.bin"), "x").unwrap();
+        std::fs::write(repo.join(".trouve/notes.txt"), "x").unwrap();
+        std::fs::create_dir_all(repo.join("target/debug")).unwrap();
+        std::fs::write(repo.join("target/debug/app"), "x").unwrap();
+        let mut ignored = ignored_paths(repo).unwrap();
+        ignored.sort();
+        assert_eq!(
+            ignored,
+            [
+                ".trouve/attachments-backup/keep.bin",
+                ".trouve/notes.txt",
+                "target/"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_untouched_worktree_follows_its_remote_base() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote = tmp.path().join("remote.git");
+        std::fs::create_dir(&remote).unwrap();
+        run(&remote, &["init", "--bare", "-b", "main"]);
+        let publisher = tmp.path().join("publisher");
+        std::fs::create_dir(&publisher).unwrap();
+        init_repo(&publisher);
+        run(
+            &publisher,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        run(&publisher, &["push", "-u", "origin", "main"]);
+        let repo = tmp.path().join("repo");
+        run(
+            tmp.path(),
+            &[
+                "clone",
+                "--quiet",
+                remote.to_str().unwrap(),
+                repo.to_str().unwrap(),
+            ],
+        );
+        let wt = tmp.path().join("wt");
+        create_worktree(&repo, &wt, "trouve/test", "origin/main").unwrap();
+        let baseline = checkpoint(&wt, "se_refresh", "cp_attach", "start").unwrap();
+        let publish = |content: &str| {
+            std::fs::write(publisher.join("a.txt"), content).unwrap();
+            run(&publisher, &["add", "a.txt"]);
+            run(&publisher, &["commit", "-m", "update"]);
+            run(&publisher, &["push", "origin", "main"]);
+        };
+
+        // Nothing new upstream: nothing to do.
+        let refresh = |checkpoint_id: &str, snapshots: &[String]| {
+            fetch_untouched_worktree_base(&wt, "origin/main", snapshots).unwrap();
+            refresh_untouched_worktree(&wt, "se_refresh", checkpoint_id, "origin/main", snapshots)
+                .unwrap()
+        };
+        assert_eq!(refresh("cp_1", std::slice::from_ref(&baseline)), None);
+
+        // The remote gains a commit; the worktree nobody changed follows it
+        // and is snapshotted there, under the id it was given.
+        publish("two\n");
+        let refreshed = refresh("cp_2", std::slice::from_ref(&baseline)).unwrap();
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "two\n");
+        assert_eq!(
+            run(&wt, &["rev-parse", "HEAD"]),
+            run(&repo, &["rev-parse", "origin/main"])
+        );
+        assert!(checkpoint_ref_exists(&repo, "se_refresh", "cp_2").unwrap());
+        assert!(snapshot_matches_head(&wt, &refreshed));
+
+        // An ignored local file in the way of a path the base now tracks is
+        // in no snapshot: the worktree stays where it is rather than lose it.
+        std::fs::write(wt.join(".git-ignore-me"), "local\n").unwrap();
+        std::fs::write(repo.join(".git/info/exclude"), ".git-ignore-me\n").unwrap();
+        std::fs::write(publisher.join(".git-ignore-me"), "tracked upstream\n").unwrap();
+        run(&publisher, &["add", "-f", ".git-ignore-me"]);
+        run(&publisher, &["commit", "-m", "track it"]);
+        run(&publisher, &["push", "origin", "main"]);
+        assert_eq!(
+            refresh("cp_ignored", std::slice::from_ref(&refreshed)),
+            None
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.join(".git-ignore-me")).unwrap(),
+            "local\n"
+        );
+        std::fs::remove_file(wt.join(".git-ignore-me")).unwrap();
+        let refreshed = refresh("cp_2b", std::slice::from_ref(&refreshed)).unwrap();
+
+        // Work in the worktree makes it the session's: it stays put, with
+        // uncommitted changes and after a commit alike.
+        publish("three\n");
+        std::fs::write(wt.join("mine.txt"), "work\n").unwrap();
+        assert_eq!(refresh("cp_3", std::slice::from_ref(&refreshed)), None);
+        run(&wt, &["add", "mine.txt"]);
+        run(
+            &wt,
+            &[
+                "-c",
+                "user.name=trouve test",
+                "-c",
+                "user.email=trouve@example.invalid",
+                "commit",
+                "-m",
+                "session work",
+            ],
+        );
+        assert_eq!(refresh("cp_4", std::slice::from_ref(&refreshed)), None);
+        assert_eq!(std::fs::read_to_string(wt.join("a.txt")).unwrap(), "two\n");
+
+        // It stays the session's even once the base contains that commit,
+        // as it does after the session's branch is merged: history that
+        // records the session's own work is never rewritten.
+        let after_commit = checkpoint(&wt, "se_refresh", "cp_5", "after commit").unwrap();
+        let merged = run(
+            &wt,
+            &[
+                "-c",
+                "user.name=trouve test",
+                "-c",
+                "user.email=trouve@example.invalid",
+                "commit-tree",
+                "HEAD^{tree}",
+                "-p",
+                "HEAD",
+                "-m",
+                "base after the merge",
+            ],
+        );
+        run(
+            &repo,
+            &["update-ref", "refs/remotes/origin/main", merged.trim()],
+        );
+        assert_eq!(
+            refresh_untouched_worktree(
+                &wt,
+                "se_refresh",
+                "cp_6",
+                "origin/main",
+                &[refreshed.clone(), after_commit],
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]

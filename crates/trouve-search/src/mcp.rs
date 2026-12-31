@@ -95,7 +95,19 @@ pub struct IndexCache {
     default_content: Vec<ContentType>,
     entries: Mutex<HashMap<CacheKey, Arc<RepoEntry>>>,
     shared_indexes: Mutex<HashMap<crate::index::IndexIdentity, Weak<TrouveIndex>>>,
+    max_entries: usize,
     max_heap_bytes: usize,
+}
+
+/// What a cache currently holds for one repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadedIndexStatus {
+    pub indexed_files: usize,
+    pub total_chunks: usize,
+    /// Estimated heap the loaded index retains; memory-mapped data excluded.
+    pub heap_bytes: usize,
+    /// How long the last build or revalidation of this index took.
+    pub refresh: Duration,
 }
 
 fn normalized_content(content: &[ContentType]) -> Vec<ContentType> {
@@ -114,8 +126,67 @@ impl IndexCache {
             default_content: normalized_content(&content),
             entries: Mutex::new(HashMap::new()),
             shared_indexes: Mutex::new(HashMap::new()),
+            max_entries: CACHE_MAX_SIZE,
             max_heap_bytes: CACHE_MAX_HEAP_BYTES,
         }
+    }
+
+    /// A cache that never evicts. For embedders that deliberately keep a
+    /// known, bounded set of repositories loaded (for example every
+    /// repository of one workspace directory) and would rather hold them
+    /// than re-open them on every query.
+    pub fn unbounded(content: Vec<ContentType>) -> IndexCache {
+        IndexCache {
+            max_entries: usize::MAX,
+            max_heap_bytes: usize::MAX,
+            ..IndexCache::new(content)
+        }
+    }
+
+    /// Status of a repository's index when this cache has it loaded. Never
+    /// builds, loads, or revalidates anything.
+    ///
+    /// Waits while the index is being built or revalidated; call it off
+    /// async workers, or use [`Self::loaded_status_if_idle`].
+    pub fn loaded_status(&self, repo: &str) -> Option<LoadedIndexStatus> {
+        let key = self.cache_key(repo, &self.default_content);
+        let entry = lock_unpoisoned(&self.entries).get(&key).cloned()?;
+        let built = read_unpoisoned(&entry.built);
+        Self::status_of(built.as_ref()?)
+    }
+
+    /// [`Self::loaded_status`] that never waits: `None` also while the index
+    /// is being built or revalidated.
+    pub fn loaded_status_if_idle(&self, repo: &str) -> Option<LoadedIndexStatus> {
+        let key = self.cache_key(repo, &self.default_content);
+        let entry = lock_unpoisoned(&self.entries).get(&key).cloned()?;
+        let built = entry.built.try_read().ok()?;
+        Self::status_of(built.as_ref()?)
+    }
+
+    fn status_of(built: &BuiltIndex) -> Option<LoadedIndexStatus> {
+        Some(LoadedIndexStatus {
+            indexed_files: built.index.indexed_file_count(),
+            total_chunks: built.index.chunks.len(),
+            heap_bytes: built.index.estimated_heap_bytes(),
+            refresh: built.build_duration,
+        })
+    }
+
+    /// Drop the loaded indexes of one repository. A call still running on
+    /// one finishes with the index it holds. Returns whether any was loaded.
+    pub fn remove(&self, repo: &str) -> bool {
+        let repo = self.cache_key(repo, &self.default_content).repo;
+        self.retain_repositories(|loaded| loaded != repo) > 0
+    }
+
+    /// Drop the loaded indexes of every repository `keep` rejects; it is
+    /// given the repository's canonical path. Returns how many were dropped.
+    pub fn retain_repositories(&self, mut keep: impl FnMut(&str) -> bool) -> usize {
+        let mut entries = lock_unpoisoned(&self.entries);
+        let before = entries.len();
+        entries.retain(|key, _| keep(&key.repo));
+        before - entries.len()
     }
 
     fn cache_key(&self, repo: &str, content: &[ContentType]) -> CacheKey {
@@ -149,7 +220,7 @@ impl IndexCache {
             *lock_unpoisoned(&entry.last_used) = Instant::now();
             return Ok((key, Arc::clone(entry)));
         }
-        if entries.len() >= CACHE_MAX_SIZE {
+        if entries.len() >= self.max_entries {
             // Evict the least-recently-used entry nobody is using. The map
             // owns one reference; more means an in-flight call, and evicting
             // under it would let the next call for that repo build a
@@ -189,11 +260,16 @@ impl IndexCache {
     /// Enforce both the entry-count guardrail and a process-heap budget.
     /// In-flight entries are never evicted.
     fn trim(&self) -> bool {
+        // Nothing can be evicted from a cache without limits, so do not walk
+        // every loaded index (and take each entry's lock) to measure it.
+        if self.max_entries == usize::MAX && self.max_heap_bytes == usize::MAX {
+            return false;
+        }
         let mut entries = lock_unpoisoned(&self.entries);
         let mut removed = false;
         loop {
             let heap_bytes = retained_heap_bytes(&entries);
-            if entries.len() <= CACHE_MAX_SIZE && heap_bytes <= self.max_heap_bytes {
+            if entries.len() <= self.max_entries && heap_bytes <= self.max_heap_bytes {
                 break;
             }
             let Some(lru) = entries
@@ -386,9 +462,25 @@ pub fn call_tool(cache: &IndexCache, name: &str, args: &Value) -> Result<String,
             let top_k = arg_top_k(args)?;
             let max_snippet_lines = arg_snippet_lines(args);
             let content = arg_content(cache, args)?;
+            // Scores are only comparable within one result list. A caller
+            // that searches several repositories asks for the best raw
+            // semantic similarity, which is comparable across indexes built
+            // with the same model, to order them.
+            let include_relevance = args
+                .get("include_relevance")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             cache.with_index(repo, &content, |index| {
                 let results = index.search(query, top_k, None, None, None, None, max_snippet_lines);
-                if results.is_empty() {
+                if include_relevance {
+                    let mut output = if results.is_empty() {
+                        json!({ "query": query, "results": [] })
+                    } else {
+                        format_results(query, &results, max_snippet_lines)
+                    };
+                    output["relevance"] = json!(index.best_semantic_similarity(query));
+                    output.to_string()
+                } else if results.is_empty() {
                     "No results found.".to_string()
                 } else {
                     format_results(query, &results, max_snippet_lines).to_string()
@@ -684,6 +776,7 @@ mod tests {
     fn concurrent_entries_trim_after_the_last_active_call() {
         const RETAINED_BYTES: usize = 128;
         let cache = Arc::new(IndexCache {
+            max_entries: CACHE_MAX_SIZE,
             default_content: vec![ContentType::Code],
             entries: Mutex::new(HashMap::new()),
             shared_indexes: Mutex::new(HashMap::new()),

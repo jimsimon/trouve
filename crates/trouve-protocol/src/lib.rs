@@ -399,9 +399,33 @@ pub use requests::*;
 // threads and reviewer runs started with them, and automatic model entries
 // keep an option when every route accepts the same values even if vendors
 // word its title or description differently (additive).
-pub const PROTOCOL_VERSION: &str = "9.10";
+// 9.11: workspaces carry a `kind`; a `directory` workspace is the workspace
+// directory whose immediate child repositories are listed by
+// `GET /v1/workspaces/{id}/repositories`, with
+// `workspace.repositories_changed` announcing changes (additive, ADR 0059).
+// 9.12: sessions list their `repositories`; a session in the workspace
+// directory attaches repositories on demand (`POST
+// /v1/sessions/{id}/repositories`, `session.repository_attached`), and diff,
+// file, and pull-request endpoints accept a `repository` selector (additive,
+// ADR 0059).
+// 9.13: repositories can be detached (`DELETE
+// /v1/sessions/{id}/repositories/{name}`, `session.repository_detached`);
+// pull-request endpoints accept a `repository` selector; the workspace
+// directory gains search (`GET /v1/workspaces/{id}/search`), cloning (`POST
+// /v1/workspaces/{id}/repositories`), remote listing, and a per-repository
+// `search_excluded` setting (additive, ADR 0059).
+// 9.14: detaching a repository accepts `discard_ignored` and is refused with
+// error code `discard_required` while its worktree holds git-ignored files
+// (additive, ADR 0059).
+// 9.15: pull requests carry `local_repository`, the workspace-directory
+// repository they belong to and an unambiguous `repository` selector
+// (additive, ADR 0059).
+pub const PROTOCOL_VERSION: &str = "9.15";
 pub const EVENT_CURSOR_HEADER: &str = "x-trouve-event-cursor";
 pub const ERROR_CODE_SESSION_DIFF_TOO_LARGE: &str = "session_diff_too_large";
+/// The request would delete files kept nowhere else and must be repeated with
+/// an explicit instruction to discard them.
+pub const ERROR_CODE_DISCARD_REQUIRED: &str = "discard_required";
 pub const ERROR_CODE_GITHUB_REAUTHENTICATION_REQUIRED: &str = "github_reauthentication_required";
 
 pub type WorkspaceId = String;

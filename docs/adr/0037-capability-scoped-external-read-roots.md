@@ -1,6 +1,6 @@
 # ADR 0037: Capability-scoped external read roots
 
-Status: Accepted (2026-08)
+Status: Amended by 0059 (2026-12)
 
 ## Context
 

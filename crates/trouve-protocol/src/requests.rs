@@ -171,12 +171,31 @@ pub struct GeneratedTitle {
 
 // --- workspaces ----------------------------------------------------------
 
+/// What a workspace's path names (ADR 0059).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceKind {
+    /// The path is one git repository root.
+    #[default]
+    Repository,
+    /// The path is the workspace directory: its immediate child directories
+    /// that are git repositories are the repositories chats work across.
+    Directory,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct RegisterWorkspaceRequest {
-    /// Absolute path to a git repository root.
+    /// Absolute path to a git repository root, or to the workspace directory
+    /// when `kind` is `directory`.
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// When omitted the folder decides: a git repository root registers as
+    /// `repository`, and a folder whose immediate children include git
+    /// repositories registers as `directory`. A server has at most one open
+    /// `directory` workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<WorkspaceKind>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -198,6 +217,156 @@ pub struct WorkspaceListItem {
     pub repository_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_name: Option<String>,
+    #[serde(default)]
+    pub kind: WorkspaceKind,
+}
+
+/// GitHub-style identity parsed from a repository's `origin` remote.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RepositoryRemote {
+    pub host: String,
+    pub owner: String,
+    pub name: String,
+}
+
+/// One git repository that is an immediate child of the workspace directory.
+/// Derived from the directory on every listing; never stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WorkspaceRepository {
+    /// Directory name; unique within the workspace directory and the
+    /// repository's identity in every session and tool.
+    pub name: String,
+    /// Absolute path of the user's checkout.
+    pub path: String,
+    /// `origin` remote URL, when one is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RepositoryRemote>,
+    /// Default branch recorded for `origin`, when known locally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    /// Branch currently checked out in the user's checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_branch: Option<String>,
+    /// First heading or line of the repository's README, used for catalog
+    /// matching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Excluded from workspace-wide indexing and search. The repository can
+    /// still be listed and attached.
+    #[serde(default)]
+    pub search_excluded: bool,
+    /// The repository's workspace search index, once the server has it
+    /// loaded. Absent while it is not indexed yet or is excluded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<RepositoryIndexStatus>,
+}
+
+/// Cost of keeping one repository in workspace search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RepositoryIndexStatus {
+    pub indexed_files: u64,
+    pub chunks: u64,
+    /// Estimated memory the loaded index retains.
+    pub memory_bytes: u64,
+    /// How long the index last took to build or bring up to date.
+    pub refresh_ms: u64,
+}
+
+/// Per-repository settings of the workspace directory. Omitted fields are
+/// unchanged.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct UpdateWorkspaceRepositoryRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_excluded: Option<bool>,
+}
+
+/// Clone a repository into the workspace directory as a new immediate child.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CloneRepositoryRequest {
+    /// `https://`, `ssh://`, or `git@host:path` URL, or a GitHub
+    /// `owner/name` shorthand.
+    pub url: String,
+    /// Directory name in the workspace directory (default: derived from the
+    /// URL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// A repository the signed-in GitHub account can reach, for cloning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RemoteRepository {
+    pub host: String,
+    /// `owner/name`.
+    pub name_with_owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub private: bool,
+    /// HTTPS clone URL.
+    pub clone_url: String,
+    pub ssh_url: String,
+    /// The URL to clone with: SSH when the repositories already in the
+    /// workspace directory use SSH, otherwise HTTPS, which authenticates
+    /// with the signed-in account.
+    pub preferred_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    /// Directory name of the local clone in the workspace directory, when
+    /// the repository is already there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_name: Option<String>,
+}
+
+/// One matching chunk of a workspace-wide search.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct WorkspaceSearchHit {
+    /// Path starting with the repository name, as a session with the
+    /// repository attached addresses it.
+    pub file_path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    /// Rank score, comparable only within one repository's hits.
+    pub score: f64,
+    /// Bounded source snippet.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub content: String,
+}
+
+/// One repository's hits of a workspace-wide search.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct WorkspaceSearchRepository {
+    pub repository: String,
+    /// Best semantic similarity between the query and this repository;
+    /// repositories are ordered by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relevance: Option<f64>,
+    /// Branch checked out in the user's checkout that was searched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub hits: Vec<WorkspaceSearchHit>,
+    /// Set when this repository could not be searched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Result of searching every repository of the workspace directory. Every
+/// repository that is not excluded is searched; `repositories` lists those
+/// with hits, most relevant first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct WorkspaceSearchResults {
+    pub query: String,
+    pub repositories: Vec<WorkspaceSearchRepository>,
+    /// Names of every repository searched.
+    pub searched: Vec<String>,
+    /// Names left out because they are excluded from search.
+    pub excluded: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WorkspaceRepositoryList {
+    pub workspace_id: WorkspaceId,
+    pub repositories: Vec<WorkspaceRepository>,
 }
 
 // --- sessions ------------------------------------------------------------
@@ -215,6 +384,8 @@ pub struct CreateSessionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     /// Base ref the session branch is created from (default: workspace HEAD).
+    /// In a `directory` workspace it applies to the one repository named in
+    /// `repositories` and is rejected otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_ref: Option<String>,
     /// Optional ref used to create the session branch while `base_ref`
@@ -224,6 +395,42 @@ pub struct CreateSessionRequest {
     pub checkout_ref: Option<String>,
     /// Fetch the base branch's configured upstream and start from its latest
     /// remote commit. Refs without an upstream are used as-is.
+    #[serde(default = "default_true")]
+    pub fetch_latest: bool,
+    /// Repositories of the workspace directory to attach before the first
+    /// turn. Only meaningful for a `directory` workspace, where a chat
+    /// otherwise starts with none attached; each is attached from its default
+    /// base with `fetch_latest` applied (ADR 0059).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repositories: Vec<String>,
+}
+
+/// One repository worktree owned by a session (ADR 0059).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SessionRepository {
+    /// Repository name: its directory under both the workspace directory and
+    /// the session root. Empty for a single-repository session, whose root
+    /// is itself the worktree.
+    pub name: String,
+    /// The user's checkout the worktree is linked to.
+    pub repository_path: String,
+    /// Absolute path of this repository's worktree in the session.
+    pub worktree_path: String,
+    pub branch: String,
+    pub base_ref: String,
+}
+
+/// Attach a repository of the workspace directory to a session.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AttachRepositoryRequest {
+    /// Repository directory name in the workspace directory.
+    pub name: String,
+    /// Ref the session branch starts from in this repository (default: the
+    /// repository's checked-out HEAD).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    /// Fetch the base branch's upstream first and start from its latest
+    /// remote commit.
     #[serde(default = "default_true")]
     pub fetch_latest: bool,
 }
@@ -237,9 +444,17 @@ pub struct Session {
     /// `trouve/<short-id>` and may be renamed to `trouve/<slug>-<short-id>`
     /// after asynchronous naming.
     pub branch: String,
-    /// Absolute path of the session worktree.
+    /// Absolute path of the session root: the session worktree for a
+    /// single-repository session, otherwise the directory holding one
+    /// worktree per attached repository.
     pub worktree_path: String,
+    /// Comparison base of a single-repository session. Empty when the
+    /// session's repositories each carry their own (see `repositories`).
     pub base_ref: String,
+    /// Repository worktrees the session owns. A single-repository session
+    /// has exactly one, named `""`.
+    #[serde(default)]
+    pub repositories: Vec<SessionRepository>,
     /// Archived sessions are hidden from default listings but keep their
     /// worktree and history.
     #[serde(default)]
@@ -771,10 +986,16 @@ pub struct SessionDiff {
 /// Bounded metadata for one path changed against a session's base ref.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SessionDiffFileSummary {
+    /// Session-root-relative path. In a session with repositories mounted
+    /// below its root this starts with the repository name.
     pub path: String,
     pub additions: u64,
     pub deletions: u64,
     pub binary: bool,
+    /// Repository the file belongs to in a multi-repository session; absent
+    /// for a single-repository session (ADR 0059).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
 }
 
 /// Lightweight changed-file manifest for a session. File patch content is
@@ -904,6 +1125,13 @@ pub struct PrInfo {
     /// Matching local workspace, when one is registered.
     #[serde(default)]
     pub workspace_id: String,
+    /// Name of the workspace-directory repository this pull request's
+    /// repository is cloned as, when it is one. It ties the pull request to
+    /// one attached repository of a multi-repository session, and is an
+    /// unambiguous `repository` selector for it: two hosts can each have an
+    /// `owner/name#7`, two directories cannot share a name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_repository: Option<String>,
     pub number: u64,
     pub url: String,
     pub title: String,

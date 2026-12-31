@@ -4,7 +4,10 @@
 //! reported exclusively through the event log. Worktree mutations are
 //! serialized per session (threads share the session worktree, ADR 0003).
 
+mod repositories;
 mod routing;
+mod workspace_search;
+pub use workspace_search::WorkspaceSearchRequest;
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -43,7 +46,7 @@ use trouve_protocol::{
     ForkCheckpointResponse, ProviderInfo, ProvidersResponse, RestoreDirection, Scope, Session,
     SessionDiffFileSummary, SessionDiffSummary, SessionFileDiff, Thread, ToolStatus, TurnAccepted,
     TurnPhase, UpdateSessionRequest, UpdateThreadRequest, UpsertProviderRequest, Usage, Workspace,
-    WorkspaceListItem,
+    WorkspaceKind, WorkspaceListItem, WorkspaceRepositoryList,
 };
 use trouve_providers::{InferencePriority, Message, Provider, ProviderEvent, ToolSpec};
 
@@ -58,8 +61,8 @@ use crate::store::{
 use crate::tools::{
     AttachmentMaterialization, AttachmentMaterializationFile, DeletedSessionCleanup,
     LocalToolExecutor, MaterializedAttachment, McpConfigMutation, McpConfigMutationOutcome,
-    McpConfigMutationRequest, SessionBranchRename, SessionMutationPermit, SessionRepositoryDiff,
-    SessionRepositoryPush, ToolCtx, ToolExecutor, ToolResult, edit_strategy_for_model,
+    McpConfigMutationRequest, SessionMutationPermit, SessionRepositoryDiff, SessionRepositoryPush,
+    ToolCtx, ToolExecutor, ToolResult, edit_strategy_for_model,
 };
 use crate::{context, git, new_id, personas};
 
@@ -559,7 +562,9 @@ async fn execute_artifact_cleanup_job(
             if let Err(error) = store.complete_claimed_artifact_cleanup_job(&claim) {
                 tracing::warn!(job_id = %job.id, %error, "failed to retire artifact cleanup job");
             }
-            if index_hooks && let Some(repository) = repository_for_gc {
+            if index_hooks
+                && let Some(repository) = repository_for_gc.filter(|path| !path.is_empty())
+            {
                 crate::tools::gc_index_store_in_background(PathBuf::from(repository));
             }
         }
@@ -1212,6 +1217,38 @@ fn trouve_direct_bridge_call(tool: &str) -> bool {
     crate::mcp::split_tool_name(tool).is_some_and(|(server, _)| server == "trouve")
 }
 
+/// Events for the vendor's own report of a first-party bridge call. A call
+/// the bridge served already has its card from `handle_tool_call`, so the
+/// report adds nothing. An error result means the call was refused before
+/// the bridge ran it, and the vendor's report is then its only record.
+fn unserved_bridge_call_events(
+    turn: u64,
+    call_id: String,
+    tool: String,
+    args: serde_json::Value,
+    ok: bool,
+    result: serde_json::Value,
+) -> Vec<Event> {
+    if ok {
+        return Vec::new();
+    }
+    vec![
+        Event::ToolRequested {
+            turn,
+            call_id: call_id.clone(),
+            tool,
+            args,
+            requires_approval: false,
+        },
+        Event::ToolCompleted {
+            call_id,
+            status: ToolStatus::Error,
+            result,
+            execution_duration_ms: None,
+        },
+    ]
+}
+
 struct BackendApprovalOutcome {
     owner_thread_id: Option<String>,
     call_id: String,
@@ -1653,6 +1690,10 @@ pub enum EngineError {
     BadRequest(String),
     #[error("{0}")]
     Conflict(String),
+    /// The request would delete files that are kept nowhere else; it has to
+    /// be repeated with an explicit instruction to discard them.
+    #[error("{0}")]
+    DiscardRequired(String),
     #[error("{0}")]
     SessionDiffTooLarge(String),
     #[error("{0}")]
@@ -2805,6 +2846,34 @@ struct GlobalDefaults {
     thinking_level: Option<String>,
     permission_mode: trouve_protocol::PermissionMode,
 }
+/// Worktree a repository-scoped operation targets when no repository is
+/// named: the session's only repository. A single-repository session's root
+/// is that worktree; a multi-repository session with exactly one repository
+/// attached resolves to its mount (ADR 0059).
+fn session_checkout_path(session: &Session) -> PathBuf {
+    match session.repositories.as_slice() {
+        [only] => PathBuf::from(&only.worktree_path),
+        _ => PathBuf::from(&session.worktree_path),
+    }
+}
+
+/// Comparison base matching [`session_checkout_path`].
+fn session_checkout_base_ref(session: &Session) -> String {
+    match session.repositories.as_slice() {
+        [only] => only.base_ref.clone(),
+        _ => session.base_ref.clone(),
+    }
+}
+
+/// One repository a session-wide diff is computed over.
+struct SessionDiffTarget {
+    /// Repository name in a multi-repository session; `None` when the
+    /// session worktree is the repository.
+    repository: Option<String>,
+    worktree: PathBuf,
+    base_ref: String,
+}
+
 struct WorkspaceListCacheEntry {
     item: WorkspaceListItem,
     refreshed_at: Instant,
@@ -3698,6 +3767,44 @@ pub struct Engine {
     /// Cache repository identity so frequent workspace-list polls normally
     /// avoid Git while still observing external remote changes within a bound.
     workspace_list_cache: Mutex<HashMap<String, WorkspaceListCacheEntry>>,
+    /// Repository names last observed under each workspace directory. A
+    /// listing that differs appends `workspace.repositories_changed` so other
+    /// clients refetch (ADR 0059).
+    workspace_repository_names: Mutex<HashMap<String, Vec<String>>>,
+    /// One lock per repository for git operations that change its shared
+    /// state on behalf of any session (ADR 0059).
+    repository_git_locks: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    /// GitHub lookups for repositories that are not cloned: listings and
+    /// code searches, cached and budgeted.
+    github_discovery: Mutex<workspace_search::GithubDiscovery>,
+    /// When each repository's base was last fetched to refresh a worktree,
+    /// so consecutive turns do not each wait on the network.
+    repository_refresh_fetches: Mutex<HashMap<String, Instant>>,
+    /// Per session, held while a turn-start refresh moves worktrees. A turn
+    /// that starts meanwhile passes through it before its tools can read.
+    repository_refresh_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per thread, while the calls of one model response run: repositories
+    /// attached for one of them whose instructions the model gets with that
+    /// response's results, and so has not read yet.
+    unread_repository_instructions: Mutex<HashMap<String, HashSet<String>>>,
+    /// Repositories brought up to their base branch at the start of each
+    /// session's current turn, for that turn's prompt.
+    refreshed_repositories: Mutex<HashMap<String, Vec<String>>>,
+    /// Attached repository names per multi-repository session, shared with
+    /// every live tool context of that session so a repository attached
+    /// mid-turn is immediately visible to later tool calls.
+    session_mount_names: Mutex<HashMap<String, Arc<std::sync::RwLock<Vec<String>>>>>,
+    /// Indexes of the workspace directory's repositories. Separate from the
+    /// executor's session-worktree cache and never evicting, so workspace
+    /// searches cannot displace the indexes sessions are using.
+    workspace_index_cache: Arc<trouve_search::mcp::IndexCache>,
+    /// Set while a background pass is building workspace indexes.
+    workspace_index_warming: Arc<std::sync::atomic::AtomicBool>,
+    /// Bounds how many repositories workspace searches read at once, across
+    /// requests. A warm search takes milliseconds, so this only matters when
+    /// indexes still have to be built: that is CPU- and memory-heavy, and a
+    /// first search must not build every repository's at the same moment.
+    workspace_search_permits: Arc<tokio::sync::Semaphore>,
     /// Deduplicate expired repository-identity probes per workspace. Entries
     /// are weak so closed or inactive workspaces do not grow this registry.
     workspace_list_refresh_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
@@ -4343,6 +4450,24 @@ impl Engine {
             data_dir,
             config_dir,
             workspace_list_cache: Mutex::new(HashMap::new()),
+            workspace_repository_names: Mutex::new(HashMap::new()),
+            repository_git_locks: Mutex::new(HashMap::new()),
+            github_discovery: Mutex::new(workspace_search::GithubDiscovery::default()),
+            repository_refresh_fetches: Mutex::new(HashMap::new()),
+            repository_refresh_gates: Mutex::new(HashMap::new()),
+            unread_repository_instructions: Mutex::new(HashMap::new()),
+            refreshed_repositories: Mutex::new(HashMap::new()),
+            session_mount_names: Mutex::new(HashMap::new()),
+            workspace_index_cache: Arc::new(trouve_search::mcp::IndexCache::unbounded(vec![
+                trouve_search::types::ContentType::Code,
+            ])),
+            workspace_index_warming: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            workspace_search_permits: Arc::new(tokio::sync::Semaphore::new(
+                std::thread::available_parallelism()
+                    .map(|cores| cores.get() / 2)
+                    .unwrap_or(2)
+                    .clamp(2, 8),
+            )),
             workspace_list_refresh_locks: Mutex::new(HashMap::new()),
             workspace_registration_lifecycles: Mutex::new(HashMap::new()),
             model_catalog,
@@ -4460,20 +4585,28 @@ impl Engine {
                     continue;
                 }
             };
-            if let Err(error) = self
-                .executor
-                .reconcile_checkpoint_worktree_refs(
-                    Path::new(&session.worktree_path),
-                    &session.id,
-                    &live,
-                )
-                .await
-            {
-                tracing::warn!(
-                    session_id = %session.id,
-                    %error,
-                    "failed to reconcile checkpoint refs at startup"
-                );
+            // One worktree per attached repository; a single-repository
+            // session's root is its one worktree.
+            let worktrees = match self.store.session_mounts(&session.id) {
+                Ok(mounts) if !mounts.is_empty() => mounts
+                    .into_iter()
+                    .map(|mount| PathBuf::from(mount.worktree_path))
+                    .collect(),
+                Ok(_) if self.session_is_multi_repository(&session).unwrap_or(false) => Vec::new(),
+                _ => vec![session_checkout_path(&session)],
+            };
+            for worktree in worktrees {
+                if let Err(error) = self
+                    .executor
+                    .reconcile_checkpoint_worktree_refs(&worktree, &session.id, &live)
+                    .await
+                {
+                    tracing::warn!(
+                        session_id = %session.id,
+                        %error,
+                        "failed to reconcile checkpoint refs at startup"
+                    );
+                }
             }
         }
     }
@@ -4593,30 +4726,39 @@ impl Engine {
     }
 
     fn schedule_artifact_cleanup(&self, job: ArtifactCleanupJob) {
+        self.schedule_artifact_cleanups(vec![job]);
+    }
+
+    /// Run durable cleanup jobs one after another, in order. A deleted
+    /// multi-repository session relies on this: its repository mounts are
+    /// cleaned before the session root that contains them.
+    fn schedule_artifact_cleanups(&self, jobs: Vec<ArtifactCleanupJob>) {
         let store = self.store.clone();
         let executor = self.executor.clone();
         let attachment_root = self.data_dir.join("attachments");
         let managed_worktree_root = self.data_dir.join("worktrees");
         let index_hooks = self.index_hooks;
         let cleanup = async move {
-            match store.claim_artifact_cleanup_job(&job.id) {
-                Ok(Some(job)) => {
-                    execute_artifact_cleanup_job(
-                        store,
-                        executor,
-                        attachment_root,
-                        managed_worktree_root,
-                        job,
-                        index_hooks,
-                    )
-                    .await;
+            for job in jobs {
+                match store.claim_artifact_cleanup_job(&job.id) {
+                    Ok(Some(job)) => {
+                        execute_artifact_cleanup_job(
+                            store.clone(),
+                            executor.clone(),
+                            attachment_root.clone(),
+                            managed_worktree_root.clone(),
+                            job,
+                            index_hooks,
+                        )
+                        .await;
+                    }
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(
+                        job_id = %job.id,
+                        %error,
+                        "failed to claim immediate artifact cleanup"
+                    ),
                 }
-                Ok(None) => {}
-                Err(error) => tracing::warn!(
-                    job_id = %job.id,
-                    %error,
-                    "failed to claim immediate artifact cleanup"
-                ),
             }
         };
         match tokio::runtime::Handle::try_current() {
@@ -6899,6 +7041,7 @@ impl Engine {
         let automation = &snapshot.automation;
         let session = self
             .create_session(trouve_protocol::CreateSessionRequest {
+                repositories: Vec::new(),
                 workspace_id: automation.workspace_id.clone(),
                 idempotency_key: None,
                 title: Some(format!(
@@ -9316,7 +9459,7 @@ impl Engine {
         &self,
         session: &trouve_protocol::Session,
     ) -> Result<(String, String, String), EngineError> {
-        self.github_repository_for_checkout(&PathBuf::from(&session.worktree_path))
+        self.github_repository_for_checkout(&session_checkout_path(session))
     }
 
     /// GitHub repository named by any checkout's origin remote.
@@ -9327,7 +9470,10 @@ impl Engine {
         let url = git::remote_url(checkout, "origin")
             .ok_or_else(|| EngineError::BadRequest("workspace has no 'origin' remote".into()))?;
         let (host, owner, repo) = crate::github::parse_remote(&url).ok_or_else(|| {
-            EngineError::BadRequest(format!("origin is not a GitHub-style remote: {url}"))
+            EngineError::BadRequest(format!(
+                "origin is not a GitHub-style remote: {}",
+                crate::github::remote_url_without_credentials(&url)
+            ))
         })?;
         if !self.github_hosts().iter().any(|(h, _)| *h == host) {
             return Err(EngineError::BadRequest(format!(
@@ -9343,7 +9489,7 @@ impl Engine {
         &self,
         session: &trouve_protocol::Session,
     ) -> Result<crate::github::GitHub, EngineError> {
-        self.github_for_checkout(&PathBuf::from(&session.worktree_path))
+        self.github_for_checkout(&session_checkout_path(session))
     }
 
     /// Authenticated GitHub client for any checkout's origin repository.
@@ -9453,8 +9599,12 @@ impl Engine {
         if session.branch != pr.head {
             return false;
         }
+        // Evidence lives in the attached repository the PR belongs to.
+        let Some(session) = self.session_scoped_to_pr(&session, pr) else {
+            return false;
+        };
         let branch = session.branch.clone();
-        let worktree = PathBuf::from(&session.worktree_path);
+        let worktree = session_checkout_path(&session);
         tokio::task::spawn_blocking(move || {
             crate::git::checked_out_branch_descends_from(&worktree, &branch, &commit, &commit)
         })
@@ -9467,7 +9617,7 @@ impl Engine {
     /// the immutable pair even if another turn later advances the branch.
     async fn capture_session_pr_head(session: &Session) -> Option<(String, String)> {
         for attempt in 0..3 {
-            let worktree = PathBuf::from(&session.worktree_path);
+            let worktree = session_checkout_path(session);
             if let Some(evidence) =
                 tokio::task::spawn_blocking(move || crate::git::checked_out_branch_head(&worktree))
                     .await
@@ -9658,7 +9808,7 @@ impl Engine {
         let Some(head_sha) = fetched.info.head_sha.clone() else {
             return false;
         };
-        let worktree = PathBuf::from(&session.worktree_path);
+        let worktree = session_checkout_path(session);
         let branch = intent.branch.clone();
         let ancestor = intent.head_sha.clone();
         tokio::task::spawn_blocking(move || {
@@ -9694,7 +9844,7 @@ impl Engine {
                     return;
                 }
             };
-            let recorded = match self.recorded_session_pr_numbers(session_id) {
+            let recorded = match self.recorded_session_pr_urls(session_id) {
                 Ok(recorded) => recorded,
                 Err(error) => {
                     tracing::warn!(session_id, %error, "cannot load recorded pull requests");
@@ -9703,8 +9853,19 @@ impl Engine {
             };
             (intents, recorded)
         };
+        // A pull request is one repository's number: two attached
+        // repositories can each have a #7.
+        let intent_url = |intent: &crate::store::SessionPrVerificationIntent| {
+            crate::github::pr_url(
+                &intent.host,
+                &intent.owner,
+                &intent.repository,
+                intent.number,
+            )
+            .to_ascii_lowercase()
+        };
         for mut intent in intents {
-            if recorded.contains(&intent.number) {
+            if recorded.contains(&intent_url(&intent)) {
                 self.discard_session_pr_verification_with_backoff(
                     &intent,
                     "discarding already-recorded pull request verification",
@@ -9729,6 +9890,23 @@ impl Engine {
                 }
                 let Ok(Some(session)) = self.store.session(session_id) else {
                     return;
+                };
+                let Some(session) = self.session_scoped_to_github(
+                    &session,
+                    &intent.host,
+                    &intent.owner,
+                    &intent.repository,
+                ) else {
+                    // Its repository is not attached any more. That holds
+                    // back this one intent, not the chat's other
+                    // repositories.
+                    self.defer_or_expire_session_pr_verification(
+                        &intent,
+                        PR_VERIFICATION_FAILURE_EVIDENCE,
+                        Some(MAX_SESSION_PR_NOT_FOUND_ATTEMPTS),
+                        false,
+                    );
+                    continue;
                 };
                 let Ok(permit) = tokio::time::timeout(
                     SESSION_PR_LEGACY_EVIDENCE_LOCK_TIMEOUT,
@@ -9814,6 +9992,20 @@ impl Engine {
                     let Ok(Some(session)) = self.store.session(session_id) else {
                         return;
                     };
+                    let Some(session) = self.session_scoped_to_github(
+                        &session,
+                        &intent.host,
+                        &intent.owner,
+                        &intent.repository,
+                    ) else {
+                        self.defer_or_expire_session_pr_verification(
+                            &intent,
+                            PR_VERIFICATION_FAILURE_EVIDENCE,
+                            Some(MAX_SESSION_PR_NOT_FOUND_ATTEMPTS),
+                            false,
+                        );
+                        continue;
+                    };
                     if intent.branch != session.branch {
                         self.discard_session_pr_verification_with_backoff(
                             &intent,
@@ -9870,7 +10062,7 @@ impl Engine {
                         .await
                     {
                         Ok(Some(_)) => {
-                            recorded.insert(intent.number);
+                            recorded.insert(intent_url(&intent));
                         }
                         Ok(None) => {}
                         Err(error) => {
@@ -10055,19 +10247,6 @@ impl Engine {
         });
     }
 
-    /// PR numbers already linked through persisted session events.
-    fn recorded_session_pr_numbers(&self, session_id: &str) -> Result<HashSet<u64>, EngineError> {
-        Ok(self
-            .store
-            .events_after(&Scope::Session(session_id.to_string()), 0)?
-            .into_iter()
-            .filter_map(|envelope| match envelope.event {
-                Event::SessionPrOpened { number, .. } => Some(number),
-                _ => None,
-            })
-            .collect())
-    }
-
     /// Browser URLs already linked through persisted session events. Unlike
     /// `session_prs`, this never contacts GitHub and is therefore safe to fold
     /// for every session during client bootstrap.
@@ -10118,16 +10297,28 @@ impl Engine {
             .events_after(&Scope::Session(session_id.to_string()), 0)?
         {
             match envelope.event {
-                Event::SessionPrOpened { number, .. } => {
+                // A session with several repositories records pull requests
+                // from each; numbers are only unique within one repository.
+                Event::SessionPrOpened { number, url }
+                    if url.is_empty() || pr_url_names_repository(&url, host, owner, repo) =>
+                {
                     evidence.numbers.insert(number);
                     evidence.recorded_numbers.insert(number);
                 }
-                Event::CheckpointCreated { commit, .. } => {
+                Event::CheckpointCreated { commit, .. } if !commit.is_empty() => {
                     evidence.commit_ids.insert(commit.to_ascii_lowercase());
                 }
                 _ => {}
             }
         }
+        // Multi-repository checkpoints record one commit per repository
+        // instead of a single commit on the event.
+        evidence.commit_ids.extend(
+            self.store
+                .session_checkpoint_commit_ids(session_id)?
+                .into_iter()
+                .map(|commit| commit.to_ascii_lowercase()),
+        );
 
         for thread in self.store.list_threads(session_id)? {
             let events = self.store.events_after(&Scope::Thread(thread.id), 0)?;
@@ -10141,30 +10332,94 @@ impl Engine {
         Ok(evidence)
     }
 
-    /// The open PR associated with this session, if one exists.
+    /// The open PR associated with this session, if one exists. When
+    /// several attached repositories each have one, the caller has to name
+    /// the repository it means.
     pub async fn session_pr(
         &self,
         session_id: &str,
+        repository: Option<&str>,
     ) -> Result<Option<trouve_protocol::PrInfo>, EngineError> {
-        Ok(self
-            .session_prs(session_id)
+        let open = self
+            .session_prs(session_id, repository)
             .await?
             .into_iter()
-            .find(|pr| pr.state == "open"))
+            .filter(|pr| pr.state == "open")
+            .collect::<Vec<_>>();
+        let mut repositories = open
+            .iter()
+            .map(|pr| format!("{}/{}", pr.host, pr.repository))
+            .collect::<Vec<_>>();
+        repositories.sort();
+        repositories.dedup();
+        if repositories.len() > 1 {
+            return Err(EngineError::BadRequest(format!(
+                "session {session_id} has open pull requests in several repositories ({}); \
+                 name one",
+                repositories.join(", ")
+            )));
+        }
+        Ok(open.into_iter().next())
     }
 
     /// Every PR associated with the session (open first, newest first).
     ///
     /// This includes PRs from the worktree branch, explicitly referenced PRs,
     /// and open PRs whose head branch or commit appears in session activity.
+    ///
+    /// A multi-repository session lists the pull requests of the named
+    /// attached repository, or of every attached repository when none is
+    /// named: open ones first, each repository's in its own order. A
+    /// repository without a GitHub remote has no pull requests and is
+    /// skipped; any other failure fails the listing, so a partial result is
+    /// never returned as a complete one.
     pub async fn session_prs(
         &self,
         session_id: &str,
+        repository: Option<&str>,
     ) -> Result<Vec<trouve_protocol::PrInfo>, EngineError> {
-        let session = self.get_session(session_id)?;
-        let repository = self.github_repository_for_session(&session)?;
+        let mut targets = self.pr_target_sessions(session_id, repository)?;
+        // One repository asked for by name, or a session that is one
+        // repository: its failure is the caller's answer. A chat across
+        // repositories listing all of them skips those without a GitHub
+        // remote, also when it has only one attached.
+        let across_repositories = repository.is_none_or(str::is_empty)
+            && targets
+                .first()
+                .is_some_and(|target| repositories::scoped_repository_name(target).is_some());
+        if targets.len() == 1 && !across_repositories {
+            return self.session_prs_in(&targets.remove(0)).await;
+        }
+        let mut prs = Vec::new();
+        for target in &targets {
+            if let Err(error) = self.github_repository_for_session(target) {
+                tracing::debug!(
+                    session_id,
+                    repository = target
+                        .repositories
+                        .first()
+                        .map(|repository| repository.name.as_str()),
+                    %error,
+                    "skipping attached repository without a GitHub remote"
+                );
+                continue;
+            }
+            prs.extend(self.session_prs_in(target).await?);
+        }
+        // Stable, so each repository keeps its own ordering within a state.
+        prs.sort_by_key(|pr| pr.state != "open");
+        Ok(prs)
+    }
+
+    /// Pull requests of the one repository `session` is scoped to.
+    async fn session_prs_in(
+        &self,
+        session: &Session,
+    ) -> Result<Vec<trouve_protocol::PrInfo>, EngineError> {
+        let session_id = session.id.as_str();
+        let repository = self.github_repository_for_session(session)?;
         let (host, owner, repo) = &repository;
-        let github = self.github_for_session(&session)?;
+        let github = self.github_for_session(session)?;
         let mut evidence = self.session_pr_evidence(session_id, host, owner, repo)?;
         let mut prs = github
             .prs_for_branch(&session.branch)
@@ -10235,19 +10490,56 @@ impl Engine {
                 std::cmp::Reverse(pr.number),
             )
         });
+        // Each pull request says which attached repository it belongs to,
+        // so a client can keep telling them apart after an action.
+        if let Some(name) = repositories::scoped_repository_name(session) {
+            for pr in &mut prs {
+                pr.local_repository.get_or_insert_with(|| name.clone());
+            }
+        }
         Ok(prs)
     }
 
     fn project_session_pr_candidates<'a>(
         candidates: impl IntoIterator<Item = &'a trouve_protocol::PrInfo>,
         session: &Session,
+        workspace_ids: &HashSet<String>,
         linked_urls: &HashSet<String>,
     ) -> Vec<trouve_protocol::PrInfo> {
+        // A session across repositories has the pull requests of the
+        // repositories it has attached and no others. Its workspace id
+        // stands for every repository of the directory, so a pull request
+        // counts only when it names one that is attached: one in a
+        // repository the session never attached, or has detached, could be
+        // listed but not opened.
+        let attached = session
+            .repositories
+            .iter()
+            .all(|repository| !repository.name.is_empty())
+            .then(|| {
+                session
+                    .repositories
+                    .iter()
+                    .map(|repository| repository.name.as_str())
+                    .collect::<HashSet<_>>()
+            });
+        let in_attached_repository = |pr: &trouve_protocol::PrInfo| {
+            attached.as_ref().is_none_or(|attached| {
+                pr.local_repository
+                    .as_deref()
+                    .is_some_and(|name| attached.contains(name))
+            })
+        };
+        let on_session_branch = |pr: &trouve_protocol::PrInfo| {
+            pr.head == session.branch
+                && (attached.is_some() || workspace_ids.contains(&pr.workspace_id))
+        };
         let mut seen = HashSet::new();
         let mut prs = candidates
             .into_iter()
+            .filter(|pr| in_attached_repository(pr))
             .filter(|pr| {
-                (pr.workspace_id == session.workspace_id && pr.head == session.branch)
+                on_session_branch(pr)
                     || linked_urls.contains(&pr.url.trim_end_matches('/').to_ascii_lowercase())
             })
             .filter(|pr| {
@@ -10262,7 +10554,7 @@ impl Engine {
         prs.sort_by_key(|pr| {
             let url = pr.url.trim_end_matches('/').to_ascii_lowercase();
             (
-                if pr.workspace_id == session.workspace_id && pr.head == session.branch {
+                if on_session_branch(pr) {
                     0
                 } else if linked_urls.contains(&url) {
                     1
@@ -10286,6 +10578,8 @@ impl Engine {
     ) -> Result<Vec<trouve_protocol::PrInfo>, EngineError> {
         let session = self.get_session(session_id)?;
         let linked_urls = self.recorded_session_pr_urls(session_id)?;
+        let workspace_ids =
+            Self::session_pr_workspace_ids(&session, &self.repository_workspaces_by_path()?);
         let mut candidates = Vec::new();
         for (host, _) in self.github_hosts() {
             let Some(snapshot) = self.store.latest_github_pr_snapshot(&host)? else {
@@ -10296,26 +10590,65 @@ impl Engine {
         Ok(Self::project_session_pr_candidates(
             &candidates,
             &session,
+            &workspace_ids,
             &linked_urls,
         ))
     }
 
+    /// Open single-repository workspaces by path. A pull request the
+    /// dashboard assigned to one of them still belongs to a
+    /// multi-repository session that has that checkout attached.
+    fn repository_workspaces_by_path(&self) -> Result<HashMap<String, String>, EngineError> {
+        Ok(self
+            .store
+            .list_workspaces_with_kind()?
+            .into_iter()
+            .filter(|(_, kind)| *kind == WorkspaceKind::Repository)
+            .map(|(workspace, _)| (workspace.path, workspace.id))
+            .collect())
+    }
+
+    /// One of the session's pull requests by number, with the session
+    /// narrowed to the attached repository the pull request belongs to.
+    /// Numbers are only unique within a repository, so a multi-repository
+    /// session with the same number in two repositories must name one.
     fn projected_session_pr(
         &self,
         session_id: &str,
         number: u64,
+        repository: Option<&str>,
     ) -> Result<(Session, trouve_protocol::PrInfo), EngineError> {
         let session = self.get_session(session_id)?;
-        let pr = self
+        let named = repository.filter(|name| !name.is_empty());
+        let mut matches = Vec::new();
+        for pr in self
             .projected_session_prs(session_id)?
             .into_iter()
-            .find(|pr| pr.number == number)
-            .ok_or_else(|| {
-                EngineError::NotFound(format!(
-                    "pull request #{number} is not associated with session {session_id}"
-                ))
-            })?;
-        Ok((session, pr))
+            .filter(|pr| pr.number == number)
+        {
+            let Some(scoped) = self.session_scoped_to_pr(&session, &pr) else {
+                continue;
+            };
+            // The selector is the attached repository's name, or the pull
+            // request's own `owner/name`.
+            if named.is_none_or(|name| {
+                pr.repository.eq_ignore_ascii_case(name)
+                    || scoped.repositories.first().is_none_or(|repository| {
+                        repository.name == name || repository.name.is_empty()
+                    })
+            }) {
+                matches.push((scoped, pr));
+            }
+        }
+        match matches.len() {
+            1 => Ok(matches.remove(0)),
+            0 => Err(EngineError::NotFound(format!(
+                "pull request #{number} is not associated with session {session_id}"
+            ))),
+            _ => Err(EngineError::BadRequest(format!(
+                "several attached repositories have a pull request #{number}; name the repository"
+            ))),
+        }
     }
 
     async fn cached_session_pr_detail(
@@ -10352,6 +10685,10 @@ impl Engine {
             .await
             .map_err(github_engine_error)?;
         detail.info.workspace_id = pr.workspace_id.clone();
+        detail.info.local_repository = pr
+            .local_repository
+            .clone()
+            .or_else(|| repositories::scoped_repository_name(session));
         detail.info.trouve_review = pr.trouve_review.clone();
         Ok(self
             .github_pr_detail_cache
@@ -10368,8 +10705,9 @@ impl Engine {
         session_id: &str,
         number: u64,
         section: Option<trouve_protocol::PrDetailSection>,
+        repository: Option<&str>,
     ) -> Result<trouve_protocol::PrDetail, EngineError> {
-        let (session, pr) = self.projected_session_pr(session_id, number)?;
+        let (session, pr) = self.projected_session_pr(session_id, number, repository)?;
         let sections = section.map_or_else(
             || {
                 HashSet::from([
@@ -10393,8 +10731,9 @@ impl Engine {
         session_id: &str,
         number: u64,
         path: &str,
+        repository: Option<&str>,
     ) -> Result<trouve_protocol::PrFileDiff, EngineError> {
-        let (session, pr) = self.projected_session_pr(session_id, number)?;
+        let (session, pr) = self.projected_session_pr(session_id, number, repository)?;
         let detail = self
             .cached_session_pr_detail(
                 &session,
@@ -10436,10 +10775,11 @@ impl Engine {
         session_id: &str,
         number: u64,
         action: &trouve_protocol::PrActionRequest,
+        repository: Option<&str>,
     ) -> Result<trouve_protocol::PrDetail, EngineError> {
         use trouve_protocol::{PrActionRequest as Action, PrDetailSection as Section};
 
-        let (session, pr) = self.projected_session_pr(session_id, number)?;
+        let (session, pr) = self.projected_session_pr(session_id, number, repository)?;
         if !self.session_pr_allows_mutation(session_id, &pr).await? {
             return Err(EngineError::BadRequest(format!(
                 "pull request #{number} is associated for navigation only"
@@ -10590,11 +10930,13 @@ impl Engine {
             .flat_map(|snapshot| snapshot.pull_requests.prs.iter())
             .collect::<Vec<_>>();
         let mut session_pull_requests = Vec::new();
+        let workspaces_by_path = self.repository_workspaces_by_path()?;
         for session in self.list_sessions(None)? {
             let linked_urls = self.recorded_session_pr_urls(&session.id)?;
             let prs = Self::project_session_pr_candidates(
                 account_prs.iter().copied(),
                 &session,
+                &Self::session_pr_workspace_ids(&session, &workspaces_by_path),
                 &linked_urls,
             );
             if !prs.is_empty() {
@@ -11119,13 +11461,11 @@ impl Engine {
         &self,
         session_id: &str,
         req: &trouve_protocol::CreatePrRequest,
+        repository: Option<&str>,
     ) -> Result<trouve_protocol::PrInfo, EngineError> {
         let _lifecycle = self.session_lock(session_id).read_owned().await;
         let _execution = self.tool_mutation_permit(session_id).await;
-        let session = self
-            .store
-            .session(session_id)?
-            .ok_or_else(|| EngineError::NotFound(format!("session {session_id}")))?;
+        let session = self.pr_target_session(session_id, repository)?;
         let github = self.github_for_session(&session)?;
         let cancel = tokio_util::sync::CancellationToken::new();
         let _cancel_guard = cancel.clone().drop_guard();
@@ -11133,8 +11473,8 @@ impl Engine {
             .executor
             .push_session_branch(&SessionRepositoryPush {
                 managed_root: self.data_dir.join("worktrees"),
-                worktree: PathBuf::from(&session.worktree_path),
-                base_ref: session.base_ref.clone(),
+                worktree: session_checkout_path(&session),
+                base_ref: session_checkout_base_ref(&session),
                 requested_base: req.base.clone(),
                 branch: session.branch.clone(),
                 cancel,
@@ -11147,6 +11487,7 @@ impl Engine {
             .await
             .map_err(github_engine_error)?;
         pr.workspace_id = session.workspace_id.clone();
+        pr.local_repository = repositories::scoped_repository_name(&session);
         self.store.append_event(
             Scope::Session(session.id.clone()),
             Event::SessionPrOpened {
@@ -11163,11 +11504,12 @@ impl Engine {
         &self,
         session_id: &str,
         method: Option<&str>,
+        repository: Option<&str>,
     ) -> Result<(), EngineError> {
-        let session = self.get_session(session_id)?;
+        let session = self.pr_target_session(session_id, repository)?;
         let github = self.github_for_session(&session)?;
         let mut pr = None;
-        for candidate in self.session_prs(session_id).await? {
+        for candidate in self.session_prs_in(&session).await? {
             if candidate.state == "open"
                 && self
                     .session_pr_allows_mutation(session_id, &candidate)
@@ -11195,17 +11537,31 @@ impl Engine {
             .ok_or_else(|| EngineError::NotFound(format!("session {session_id}")))?;
         let cancel = tokio_util::sync::CancellationToken::new();
         let _cancel_guard = cancel.clone().drop_guard();
-        let request = SessionRepositoryDiff {
-            managed_root: self.data_dir.join("worktrees"),
-            worktree: PathBuf::from(&session.worktree_path),
-            base_ref: session.base_ref,
-            path: None,
-            cancel,
-        };
-        self.executor
-            .session_diff(&request)
-            .await
-            .map_err(session_diff_executor_error)
+        // A multi-repository session has one diff per attached repository;
+        // they are returned one after another.
+        let mut combined = String::new();
+        for target in self.session_diff_targets(&session)? {
+            let request = SessionRepositoryDiff {
+                managed_root: self.data_dir.join("worktrees"),
+                worktree: target.worktree,
+                base_ref: target.base_ref,
+                path: None,
+                // Paths start with the repository's name, as they do in the
+                // summary, so two repositories' files cannot be confused.
+                path_prefix: target.repository,
+                cancel: cancel.clone(),
+            };
+            let diff = self
+                .executor
+                .session_diff(&request)
+                .await
+                .map_err(session_diff_executor_error)?;
+            if !combined.is_empty() && !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str(&diff);
+        }
+        Ok(combined)
     }
 
     /// Return only bounded changed-path metadata. Patch text is loaded through
@@ -11222,33 +11578,62 @@ impl Engine {
             .ok_or_else(|| EngineError::NotFound(format!("session {session_id}")))?;
         let cancel = tokio_util::sync::CancellationToken::new();
         let _cancel_guard = cancel.clone().drop_guard();
-        let request = SessionRepositoryDiff {
-            managed_root: self.data_dir.join("worktrees"),
-            worktree: PathBuf::from(&session.worktree_path),
-            base_ref: session.base_ref,
-            path: None,
-            cancel,
-        };
-        let stats = self
-            .executor
-            .session_diff_summary(&request)
-            .await
-            .map_err(session_diff_executor_error)?;
-        let additions = stats.iter().map(|file| file.additions).sum();
-        let deletions = stats.iter().map(|file| file.deletions).sum();
+        let mut files = Vec::new();
+        for target in self.session_diff_targets(&session)? {
+            let request = SessionRepositoryDiff {
+                managed_root: self.data_dir.join("worktrees"),
+                worktree: target.worktree,
+                base_ref: target.base_ref,
+                path: None,
+                path_prefix: None,
+                cancel: cancel.clone(),
+            };
+            let stats = self
+                .executor
+                .session_diff_summary(&request)
+                .await
+                .map_err(session_diff_executor_error)?;
+            files.extend(stats.into_iter().map(|file| SessionDiffFileSummary {
+                path: match &target.repository {
+                    Some(repository) => format!("{repository}/{}", file.path),
+                    None => file.path,
+                },
+                additions: file.additions,
+                deletions: file.deletions,
+                binary: file.binary,
+                repository: target.repository.clone(),
+            }));
+        }
         Ok(SessionDiffSummary {
-            additions,
-            deletions,
-            files: stats
-                .into_iter()
-                .map(|file| SessionDiffFileSummary {
-                    path: file.path,
-                    additions: file.additions,
-                    deletions: file.deletions,
-                    binary: file.binary,
-                })
-                .collect(),
+            additions: files.iter().map(|file| file.additions).sum(),
+            deletions: files.iter().map(|file| file.deletions).sum(),
+            files,
         })
+    }
+
+    /// Repositories a session-wide diff covers: the session worktree itself,
+    /// or every repository mounted below a multi-repository session root.
+    fn session_diff_targets(
+        &self,
+        session: &Session,
+    ) -> Result<Vec<SessionDiffTarget>, EngineError> {
+        if !self.session_is_multi_repository(session)? {
+            return Ok(vec![SessionDiffTarget {
+                repository: None,
+                worktree: PathBuf::from(&session.worktree_path),
+                base_ref: session.base_ref.clone(),
+            }]);
+        }
+        Ok(self
+            .store
+            .session_mounts(&session.id)?
+            .into_iter()
+            .map(|mount| SessionDiffTarget {
+                repository: Some(mount.mount_path),
+                worktree: PathBuf::from(mount.worktree_path),
+                base_ref: mount.base_ref,
+            })
+            .collect())
     }
 
     /// Return a bounded unified patch for one worktree-relative changed path.
@@ -11283,11 +11668,30 @@ impl Engine {
         let selected_path = path.to_string();
         let cancel = tokio_util::sync::CancellationToken::new();
         let _cancel_guard = cancel.clone().drop_guard();
+        // In a multi-repository session the path names its repository first.
+        let (worktree, base_ref, repository_path) = if self.session_is_multi_repository(&session)? {
+            let (repository, rest) = path.split_once('/').ok_or_else(|| {
+                EngineError::BadRequest("diff path must start with an attached repository".into())
+            })?;
+            let mount = self.session_mount(&session, Some(repository))?;
+            (
+                PathBuf::from(mount.worktree_path),
+                mount.base_ref,
+                rest.to_string(),
+            )
+        } else {
+            (
+                PathBuf::from(&session.worktree_path),
+                session.base_ref.clone(),
+                selected_path.clone(),
+            )
+        };
         let request = SessionRepositoryDiff {
             managed_root: self.data_dir.join("worktrees"),
-            worktree: PathBuf::from(&session.worktree_path),
-            base_ref: session.base_ref,
-            path: Some(selected_path.clone()),
+            worktree,
+            base_ref,
+            path: Some(repository_path),
+            path_prefix: None,
             cancel,
         };
         match self.executor.session_diff(&request).await {
@@ -11655,6 +12059,20 @@ impl Engine {
             path: workspace.path,
             repository_key: Some(repository_key),
             repository_name: Some(repository_name),
+            kind: WorkspaceKind::Repository,
+        }
+    }
+
+    /// Presentation of the workspace directory. It names no single
+    /// repository, so it never probes Git.
+    fn directory_workspace_list_item(workspace: Workspace) -> WorkspaceListItem {
+        WorkspaceListItem {
+            repository_key: Some(format!("directory:{}", workspace.id)),
+            repository_name: Some(workspace.name.clone()),
+            id: workspace.id,
+            name: workspace.name,
+            path: workspace.path,
+            kind: WorkspaceKind::Directory,
         }
     }
 
@@ -11665,6 +12083,7 @@ impl Engine {
             id: workspace.id,
             name: workspace.name,
             path: workspace.path,
+            kind: WorkspaceKind::Repository,
         }
     }
 
@@ -11800,6 +12219,12 @@ impl Engine {
         }
         let path_str = canonical.to_string_lossy().to_string();
         if let Some(existing) = self.store.workspace_by_path(&path_str)? {
+            if self.store.workspace_kind(&existing.id)? == Some(WorkspaceKind::Directory) {
+                return Err(EngineError::Conflict(format!(
+                    "{} is registered as the workspace directory",
+                    canonical.display()
+                )));
+            }
             return Ok((existing, true));
         }
         let workspace = Workspace {
@@ -11840,7 +12265,7 @@ impl Engine {
                 false
             }
         } else {
-            self.store.insert_workspace(&workspace)?;
+            self.store.insert_workspace_of_kind(&workspace, item.kind)?;
             self.store.append_event(
                 Scope::Server,
                 Event::WorkspaceRegistered {
@@ -11885,6 +12310,227 @@ impl Engine {
         self.store.stabilize_workspace_registration(&item.id)?;
         lifecycle.lock().unwrap().stabilize();
         Ok(item)
+    }
+
+    /// Register a workspace of the requested kind. When the kind is omitted
+    /// it follows from the folder: a git repository root registers as one
+    /// repository, and a folder that holds repositories registers as the
+    /// workspace directory, so a client only has to let the user pick a
+    /// folder.
+    pub fn register_workspace_of_kind(
+        &self,
+        path: &str,
+        name: Option<String>,
+        kind: Option<WorkspaceKind>,
+    ) -> Result<WorkspaceListItem, EngineError> {
+        let kind = match kind {
+            Some(kind) => kind,
+            None => {
+                let canonical = Self::canonical_workspace_registration_path(path)?;
+                // A folder already registered keeps its kind: a workspace
+                // directory with no repository left in it is still one.
+                let registered = match self.store.workspace_by_path(&canonical.to_string_lossy())? {
+                    Some(existing) => self.store.workspace_kind(&existing.id)?,
+                    None => None,
+                };
+                let holds_repositories = canonical.join(".git").symlink_metadata().is_err()
+                    && crate::workspace::repository_names(&canonical)
+                        .is_ok_and(|names| !names.is_empty());
+                match registered {
+                    Some(kind) => kind,
+                    None if holds_repositories => WorkspaceKind::Directory,
+                    None => WorkspaceKind::Repository,
+                }
+            }
+        };
+        match kind {
+            WorkspaceKind::Repository => self.register_workspace(path, name),
+            WorkspaceKind::Directory => self.register_workspace_directory(path, name),
+        }
+    }
+
+    /// Register the workspace directory: the one directory whose immediate
+    /// child repositories chats work across (ADR 0059). Registering the same
+    /// directory again reopens it; a second directory is refused while the
+    /// first is open.
+    pub fn register_workspace_directory(
+        &self,
+        path: &str,
+        name: Option<String>,
+    ) -> Result<WorkspaceListItem, EngineError> {
+        let canonical = Self::canonical_workspace_registration_path(path)?;
+        if !canonical.is_dir() {
+            return Err(EngineError::BadRequest(format!(
+                "{} is not a directory",
+                canonical.display()
+            )));
+        }
+        if canonical.join(".git").symlink_metadata().is_ok() {
+            return Err(EngineError::BadRequest(format!(
+                "{} is itself a git repository; choose the directory that contains your \
+                 repositories",
+                canonical.display()
+            )));
+        }
+        // One lock for every directory registration, whatever its path: the
+        // check for an open directory and the insert below must not
+        // interleave with another directory's.
+        let directory_lock = self.workspace_list_refresh_lock("registration:workspace-directory");
+        let _directory = directory_lock.lock().unwrap();
+        let registration_lock = self.workspace_registration_lock(&canonical);
+        let _registration = Self::acquire_workspace_registration_lock(&registration_lock, |_| {});
+        let path_str = canonical.to_string_lossy().to_string();
+        if let Some(open) = self.store.open_directory_workspace()?
+            && open.path != path_str
+        {
+            return Err(EngineError::Conflict(format!(
+                "{} is already the workspace directory; close it before registering another",
+                open.path
+            )));
+        }
+        let (workspace, existing) = match self.store.workspace_by_path(&path_str)? {
+            Some(existing) => {
+                if self.store.workspace_kind(&existing.id)? != Some(WorkspaceKind::Directory) {
+                    return Err(EngineError::Conflict(format!(
+                        "{} is already registered as a repository",
+                        canonical.display()
+                    )));
+                }
+                (existing, true)
+            }
+            None => (
+                Workspace {
+                    id: new_id("ws"),
+                    name: name.unwrap_or_else(|| {
+                        canonical
+                            .file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "workspace".into())
+                    }),
+                    path: path_str,
+                },
+                false,
+            ),
+        };
+        let item = Self::directory_workspace_list_item(workspace.clone());
+        let (item, _mutated) = self.commit_workspace_registration(workspace, item, existing)?;
+        // Seed the observed set so the first listing does not announce every
+        // repository as a change. A directory registered again keeps what
+        // was observed, so a change since then is still announced.
+        if let Ok(names) = crate::workspace::repository_names(&canonical) {
+            self.workspace_repository_names
+                .lock()
+                .unwrap()
+                .entry(item.id.clone())
+                .or_insert(names);
+        }
+        if let Some(workspace) = self.store.workspace(&item.id)? {
+            self.warm_workspace_indexes(&workspace);
+        }
+        Ok(item)
+    }
+
+    /// The open workspace directory of this server, when one is registered.
+    pub fn workspace_directory(&self) -> Result<Option<Workspace>, EngineError> {
+        Ok(self.store.open_directory_workspace()?)
+    }
+
+    fn directory_workspace(&self, id: &str) -> Result<Workspace, EngineError> {
+        let workspace = self
+            .store
+            .open_workspace(id)?
+            .ok_or_else(|| EngineError::NotFound(format!("workspace {id}")))?;
+        if self.store.workspace_kind(id)? != Some(WorkspaceKind::Directory) {
+            return Err(EngineError::BadRequest(format!(
+                "workspace {id} is a single repository, not the workspace directory"
+            )));
+        }
+        Ok(workspace)
+    }
+
+    /// Repositories that are immediate children of the workspace directory,
+    /// optionally narrowed by a catalog query over name, remote, and README.
+    /// Derived from the directory on every call.
+    pub async fn workspace_repositories(
+        &self,
+        id: &str,
+        query: Option<&str>,
+    ) -> Result<WorkspaceRepositoryList, EngineError> {
+        let workspace = self.directory_workspace(id)?;
+        let directory = PathBuf::from(&workspace.path);
+        // The status of an index that is being built is left out rather
+        // than waited for: the listing must not take as long as a build.
+        let index_cache = self.workspace_index_cache.clone();
+        let repositories = tokio::task::spawn_blocking(move || {
+            crate::workspace::discover(&directory).map(|mut repositories| {
+                for repository in &mut repositories {
+                    repository.index =
+                        workspace_search::repository_index_status(&index_cache, &repository.path);
+                }
+                repositories
+            })
+        })
+        .await
+        .map_err(|error| EngineError::Internal(anyhow!(error)))?
+        .map_err(|error| {
+            EngineError::Internal(anyhow!(
+                "listing workspace directory {}: {error}",
+                workspace.path
+            ))
+        })?;
+        let mut repositories = repositories;
+        let excluded = self.store.search_excluded_repositories(&workspace.id)?;
+        for repository in &mut repositories {
+            repository.search_excluded = excluded.contains(&repository.name);
+        }
+        if self.note_workspace_repository_names(
+            &workspace.id,
+            repositories
+                .iter()
+                .map(|repository| repository.name.clone())
+                .collect(),
+        )? {
+            // New in this process, or its repositories changed: drop the
+            // indexes of repositories that are gone and index the rest.
+            self.workspace_index_cache
+                .retain_repositories(|repository| Path::new(repository).is_dir());
+            self.warm_workspace_indexes(&workspace);
+        }
+        let query = query.unwrap_or_default();
+        Ok(WorkspaceRepositoryList {
+            workspace_id: workspace.id,
+            repositories: repositories
+                .into_iter()
+                .filter(|repository| crate::workspace::matches_query(repository, query))
+                .collect(),
+        })
+    }
+
+    /// Record the repository names just observed; announce a change when
+    /// they differ from the previous observation. Returns whether the set is
+    /// new to this process or changed, so the caller can index it.
+    fn note_workspace_repository_names(
+        &self,
+        workspace_id: &str,
+        names: Vec<String>,
+    ) -> Result<bool, EngineError> {
+        // The observation is recorded only once its change is announced, so
+        // a failed append is announced again by the next listing.
+        let mut observed = self.workspace_repository_names.lock().unwrap();
+        let (changed, first) = match observed.get(workspace_id) {
+            Some(previous) => (*previous != names, false),
+            None => (false, true),
+        };
+        if changed {
+            self.store.append_event(
+                Scope::Server,
+                Event::WorkspaceRepositoriesChanged {
+                    workspace_id: workspace_id.to_string(),
+                },
+            )?;
+        }
+        observed.insert(workspace_id.to_string(), names);
+        Ok(changed || first)
     }
 
     pub(crate) fn register_review_workspace(
@@ -12184,9 +12830,14 @@ impl Engine {
         let request_deadline = Instant::now() + WORKSPACE_REPOSITORY_IDENTITY_TIMEOUT;
         Ok(self
             .store
-            .list_workspaces()?
+            .list_workspaces_with_kind()?
             .into_iter()
-            .map(|workspace| self.cached_workspace_list_item(workspace, request_deadline))
+            .map(|(workspace, kind)| match kind {
+                WorkspaceKind::Directory => Self::directory_workspace_list_item(workspace),
+                WorkspaceKind::Repository => {
+                    self.cached_workspace_list_item(workspace, request_deadline)
+                }
+            })
             .collect())
     }
 
@@ -12239,19 +12890,45 @@ impl Engine {
     pub async fn refresh_github_prs(&self, force: bool) -> Result<(), EngineError> {
         let request_started = Instant::now();
         let terminal_since = chrono::Utc::now() - chrono::Duration::hours(24);
-        let workspaces = self.store.list_workspaces()?;
+        let workspaces = self.store.list_workspaces_with_kind()?;
         let workspace_repositories = tokio::task::spawn_blocking(move || {
-            workspaces
-                .into_iter()
-                .filter_map(|workspace| {
-                    let remote = git::remote_url(Path::new(&workspace.path), "origin")?;
-                    let (host, owner, repo) = crate::github::parse_remote(&remote)?;
-                    Some((host, format!("{owner}/{repo}"), workspace.id))
-                })
-                .collect::<Vec<_>>()
+            let identity = |path: &Path| {
+                let remote = git::remote_url(path, "origin")?;
+                let (host, owner, repo) = crate::github::parse_remote(&remote)?;
+                Some((host, format!("{owner}/{repo}")))
+            };
+            // A registered single-repository workspace owns its pull
+            // requests; repositories that only live in the workspace
+            // directory belong to that directory's workspace (ADR 0059).
+            let mut repositories = Vec::new();
+            let mut directories = Vec::new();
+            for (workspace, kind) in workspaces {
+                match kind {
+                    WorkspaceKind::Repository => {
+                        if let Some((host, repository)) = identity(Path::new(&workspace.path)) {
+                            repositories.push((host, repository, workspace.id));
+                        }
+                    }
+                    WorkspaceKind::Directory => directories.push(workspace),
+                }
+            }
+            // Every repository of the workspace directory, by GitHub
+            // identity, so a pull request can name the one it belongs to.
+            let mut local_names = HashMap::new();
+            for workspace in directories {
+                let directory = Path::new(&workspace.path);
+                for name in crate::workspace::repository_names(directory).unwrap_or_default() {
+                    if let Some((host, repository)) = identity(&directory.join(&name)) {
+                        repositories.push((host.clone(), repository.clone(), workspace.id.clone()));
+                        local_names.entry((host, repository)).or_insert(name);
+                    }
+                }
+            }
+            (repositories, local_names)
         })
         .await
         .map_err(|error| EngineError::Internal(anyhow!(error)))?;
+        let (workspace_repositories, local_repository_names) = workspace_repositories;
         let mut failures = Vec::new();
         let refreshes = self.prepare_github_dashboard_refreshes();
         for (host, token, cache_handle) in refreshes {
@@ -12303,6 +12980,9 @@ impl Engine {
                             .then(|| workspace_id.clone())
                     })
                     .unwrap_or_default();
+                pr.local_repository = local_repository_names
+                    .get(&(pr.host.clone(), pr.repository.clone()))
+                    .cloned();
                 pr.trouve_review = self.store.latest_code_review_for_pull(
                     &pr.repository,
                     pr.number,
@@ -12405,6 +13085,11 @@ impl Engine {
             )?;
         }
         self.workspace_list_cache.lock().unwrap().remove(id);
+        if self.store.workspace_kind(id)? == Some(WorkspaceKind::Directory) {
+            // The search indexes belong to the open workspace directory.
+            self.workspace_index_cache.retain_repositories(|_| false);
+            self.workspace_repository_names.lock().unwrap().remove(id);
+        }
         Ok(())
     }
 
@@ -12414,6 +13099,13 @@ impl Engine {
             .store
             .workspace(id)?
             .ok_or_else(|| EngineError::NotFound(format!("workspace {id}")))?;
+        if self.store.workspace_kind(id)? == Some(WorkspaceKind::Directory) {
+            return Err(EngineError::BadRequest(
+                "the workspace directory has no branches of its own; list a repository's \
+                 branches instead"
+                    .into(),
+            ));
+        }
         let repo = PathBuf::from(&ws.path);
         tokio::task::spawn_blocking(move || -> Result<BranchList> {
             let branches = git::list_branches(&repo)?;
@@ -12446,12 +13138,26 @@ impl Engine {
     fn session_create_request_fingerprint(
         req: &CreateSessionRequest,
     ) -> Result<String, EngineError> {
+        // Requests without pre-attached repositories keep the fingerprint
+        // shape persisted before ADR 0059, so retries across an upgrade still
+        // match their original request.
+        if req.repositories.is_empty() {
+            return serde_json::to_string(&(
+                &req.workspace_id,
+                &req.title,
+                &req.base_ref,
+                &req.checkout_ref,
+                req.fetch_latest,
+            ))
+            .map_err(|error| EngineError::Internal(error.into()));
+        }
         serde_json::to_string(&(
             &req.workspace_id,
             &req.title,
             &req.base_ref,
             &req.checkout_ref,
             req.fetch_latest,
+            &req.repositories,
         ))
         .map_err(|error| EngineError::Internal(error.into()))
     }
@@ -12616,10 +13322,30 @@ impl Engine {
                     "stale: review job cannot adopt the idempotent session".into(),
                 ));
             }
+            if !req.repositories.is_empty() && self.session_is_multi_repository(&existing)? {
+                self.attach_requested_repositories(&existing.id, &req)
+                    .await?;
+            }
             return self.get_session(&existing.id);
         }
         let ws =
             self.workspace_for_session_creation(&req.workspace_id, adopt_workspace_registration)?;
+        if self.store.workspace_kind(&ws.id)? == Some(WorkspaceKind::Directory) {
+            if review_job_id.is_some() {
+                return Err(EngineError::BadRequest(
+                    "review sessions require a single-repository workspace".into(),
+                ));
+            }
+            // The idempotency guard stays held for the whole creation.
+            let _create_guard = create_guard;
+            return self
+                .create_directory_session(
+                    ws,
+                    req,
+                    idempotency_key.map(|key| (key, request_fingerprint)),
+                )
+                .await;
+        }
         let repo = PathBuf::from(&ws.path);
         let title = req.title.unwrap_or_else(|| "New Session".into());
         let session_id = new_id("se");
@@ -12633,6 +13359,7 @@ impl Engine {
             )));
         }
         let creation_request = crate::tools::SessionWorktreeCreate {
+            reuse_branch: None,
             repository: repo,
             worktree: worktree_path.clone(),
             session_id: session_id.clone(),
@@ -12671,6 +13398,7 @@ impl Engine {
         let base_ref = creation.base_ref.clone();
 
         let session = Session {
+            repositories: Vec::new(),
             id: session_id.clone(),
             workspace_id: ws.id.clone(),
             title,
@@ -12693,6 +13421,7 @@ impl Engine {
             turn: 0,
             seq: 0,
             commit_hash: commit.clone(),
+            commits: Vec::new(),
         };
 
         let inserted = self.store.insert_session_with_lifecycle(
@@ -12945,7 +13674,6 @@ impl Engine {
         {
             return self.update_session(session_id, req);
         }
-
         // Branch changes mutate the session worktree. Hold both the lifecycle
         // lease and the same exclusive execution lane used by agent tools so
         // deletion, restore, and active turns cannot race the rename.
@@ -12954,16 +13682,13 @@ impl Engine {
         let mut session = self.get_session(session_id)?;
         if let Some(pending) = self.store.session_branch_rename_intent(session_id)? {
             if should_replay_session_branch_rename(&pending, &session.title, title) {
-                let rename = SessionBranchRename {
-                    managed_root: git::worktree_dir(&self.data_dir, ""),
-                    worktree: PathBuf::from(&session.worktree_path),
-                    old_branch: pending.old_branch.clone(),
-                    new_branch: pending.new_branch.clone(),
-                };
-                self.executor
-                    .rename_session_branch(&rename)
-                    .await
-                    .map_err(|error| EngineError::Internal(anyhow!(error)))?;
+                self.rename_session_branch_everywhere(
+                    &session,
+                    &pending.old_branch,
+                    &pending.new_branch,
+                )
+                .await
+                .map_err(|error| EngineError::Internal(anyhow!(error)))?;
                 self.store.complete_session_branch_rename_with_event(
                     pending,
                     session.workspace_id.clone(),
@@ -12994,13 +13719,10 @@ impl Engine {
                 return Err(error);
             }
         };
-        let rename = SessionBranchRename {
-            managed_root: git::worktree_dir(&self.data_dir, ""),
-            worktree: PathBuf::from(&session.worktree_path),
-            old_branch: intent.old_branch.clone(),
-            new_branch: intent.new_branch.clone(),
-        };
-        if let Err(error) = self.executor.rename_session_branch(&rename).await {
+        if let Err(error) = self
+            .rename_session_branch_everywhere(&session, &intent.old_branch, &intent.new_branch)
+            .await
+        {
             // The title update is already durable. Keep the intent so startup
             // reconciliation can retry, and return the committed session
             // instead of reporting that the whole PATCH failed.
@@ -13034,13 +13756,10 @@ impl Engine {
                 let _ = self.store.clear_session_branch_rename_intent(&session_id);
                 continue;
             }
-            let rename = SessionBranchRename {
-                managed_root: git::worktree_dir(&self.data_dir, ""),
-                worktree: PathBuf::from(&session.worktree_path),
-                old_branch: intent.old_branch.clone(),
-                new_branch: intent.new_branch.clone(),
-            };
-            if let Err(error) = self.executor.rename_session_branch(&rename).await {
+            if let Err(error) = self
+                .rename_session_branch_everywhere(&session, &intent.old_branch, &intent.new_branch)
+                .await
+            {
                 tracing::warn!(session_id, %error, "session branch rename reconciliation deferred");
                 continue;
             }
@@ -13110,15 +13829,41 @@ impl Engine {
             // filesystem work. A database error must leave the session and
             // its worktree consistently intact.
             let attachment_paths = self.store.session_attachment_paths(id)?;
+            // A multi-repository session root is a plain directory: it has
+            // no repository of its own, and every mounted repository gets
+            // its own cleanup job (ADR 0059).
+            let multi_repository = self.session_is_multi_repository(&session)?;
+            let mount_cleanups = if multi_repository {
+                self.store
+                    .session_mounts(id)?
+                    .into_iter()
+                    .chain(self.store.detached_session_mounts(id)?)
+                    .map(|mount| {
+                        ArtifactCleanupJob::deleted_session(
+                            id.to_string(),
+                            mount.worktree_path,
+                            mount.repository_path,
+                            Vec::new(),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let cleanup_job = ArtifactCleanupJob::deleted_session(
                 id.to_string(),
                 session.worktree_path.clone(),
-                ws.path.clone(),
+                if multi_repository {
+                    String::new()
+                } else {
+                    ws.path.clone()
+                },
                 attachment_paths,
             );
             self.store.delete_session_with_event(
                 id,
                 cleanup_job.clone(),
+                mount_cleanups.clone(),
                 Event::SessionDeleted {
                     session_id: id.to_string(),
                     workspace_id: session.workspace_id.clone(),
@@ -13131,10 +13876,13 @@ impl Engine {
                 self.revoke_bridge_tickets(&thread_id);
                 self.bridged_tool_owners.clear_root(&thread_id);
             }
-            // The cleanup job was committed with the tombstone. Scheduling is
-            // best effort here; startup retries any intent left behind by an
-            // aborted request or process crash.
-            self.schedule_artifact_cleanup(cleanup_job);
+            // The cleanup jobs were committed with the tombstone. Scheduling
+            // is best effort here; startup retries any intent left behind by
+            // an aborted request or process crash. Mounts go first: the root
+            // job waits until none is left below it.
+            let mut cleanups = mount_cleanups;
+            cleanups.push(cleanup_job);
+            self.schedule_artifact_cleanups(cleanups);
             Ok(())
         }
         .await
@@ -13818,19 +14566,28 @@ impl Engine {
             )));
         }
 
-        let session = self
-            .create_session(CreateSessionRequest {
+        let title = format!(
+            "{} (fork after turn {})",
+            source_session.title, checkpoint.turn
+        );
+        let session = if self.session_is_multi_repository(&source_session)? {
+            // Fork every repository the checkpoint captured at its commit,
+            // including one the source has detached since.
+            let commits = self.store.checkpoint_commits(&checkpoint.id)?;
+            self.create_directory_session_at(&source_session, title, commits)
+                .await?
+        } else {
+            self.create_session(CreateSessionRequest {
+                repositories: Vec::new(),
                 workspace_id: source_session.workspace_id,
                 idempotency_key: None,
-                title: Some(format!(
-                    "{} (fork after turn {})",
-                    source_session.title, checkpoint.turn
-                )),
+                title: Some(title),
                 base_ref: Some(source_session.base_ref),
                 checkout_ref: Some(checkpoint.commit_hash),
                 fetch_latest: false,
             })
-            .await?;
+            .await?
+        };
         let thread = match self.create_thread(CreateThreadRequest {
             session_id: session.id.clone(),
             title: Some(session.title.clone()),
@@ -13908,12 +14665,43 @@ impl Engine {
         latest: i64,
         direction: RestoreDirection,
     ) -> Result<(), EngineError> {
-        let wt = PathBuf::from(&session.worktree_path);
-        let commit = checkpoint.commit_hash.clone();
-        tokio::task::spawn_blocking(move || git::restore(&wt, &commit))
-            .await
-            .map_err(|e| EngineError::Internal(anyhow!(e)))?
-            .map_err(EngineError::Internal)?;
+        // Restore every mount to its commit in this checkpoint. A mount
+        // attached after the checkpoint was taken returns to its attach
+        // baseline (ADR 0059).
+        let recorded = self
+            .store
+            .checkpoint_commits(&checkpoint.id)?
+            .into_iter()
+            .collect::<HashMap<_, _>>();
+        let mut targets: Vec<(PathBuf, String)> = Vec::new();
+        for mount in self.store.session_mounts(&session.id)? {
+            let commit = match recorded.get(&mount.mount_path) {
+                Some(commit) => commit.clone(),
+                None if mount.is_session_root() && !checkpoint.commit_hash.is_empty() => {
+                    checkpoint.commit_hash.clone()
+                }
+                None => self
+                    .store
+                    .mount_baseline_commit(&session.id, &mount.mount_path)?
+                    .ok_or_else(|| {
+                        EngineError::Internal(anyhow!(
+                            "repository {} of session {} has no attach baseline",
+                            mount.mount_path,
+                            session.id
+                        ))
+                    })?,
+            };
+            targets.push((PathBuf::from(&mount.worktree_path), commit));
+        }
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            for (worktree, commit) in &targets {
+                git::restore(worktree, commit)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| EngineError::Internal(anyhow!(e)))?
+        .map_err(EngineError::Internal)?;
         self.store.set_undo_pos(
             &session.id,
             if checkpoint.seq == latest {
@@ -15728,6 +16516,7 @@ impl Engine {
             config_dir: self.config_dir.clone(),
             workspace_root: Some(PathBuf::from(&ws.path)),
             edit_strategy: edit_strategy_for_model(&thread.model),
+            repository_mounts: self.tool_repository_mounts(&session)?,
         };
 
         let all_modes = self.resolve_personas(Some(Path::new(&ws.path)))?;
@@ -15749,6 +16538,8 @@ impl Engine {
             _ = cancel.cancelled() => bail!("turn cancelled"),
             guard = session_lifecycle.read() => guard,
         };
+        self.refresh_untouched_repositories(&session, &thread.id, &cancel)
+            .await;
         let admission = self.turn_scheduler.admit(&thread.model, &cancel).await?;
         let ConcreteExecutorSnapshot {
             provider_id,
@@ -15859,6 +16650,9 @@ impl Engine {
         if tools_enabled && personas::tool_allowed(&mode, "search_transcript") {
             specs.push(search_transcript_spec());
         }
+        if tools_enabled {
+            specs.extend(self.repository_tool_specs(&session, &mode)?);
+        }
         // Recursive spawn tools remain bounded by the durable tree depth and
         // also respect the mode policy, so restrictive/read-only personas that
         // do not list them cannot create child agents.
@@ -15876,6 +16670,10 @@ impl Engine {
 
         let mut system =
             context::system_prompt(&mode, self.config_dir.as_deref(), Path::new(&ws.path));
+        if let Some(section) = self.repository_prompt_section(&session, false)? {
+            system.push_str("\n\n");
+            system.push_str(&section);
+        }
         if background {
             // Context assembly intentionally layers trusted workspace
             // instructions after the persona. Repeat the immutable review
@@ -16550,7 +17348,7 @@ impl Engine {
         thread_id: &str,
         bridge_tools: bool,
     ) -> Result<Vec<ToolSpec>, EngineError> {
-        let (_, _, mode, ctx) = self.bridged_context(thread_id)?;
+        let (session, _, mode, ctx) = self.bridged_context(thread_id)?;
         let discovered = if bridge_tools {
             self.executor.specs(&ctx).await
         } else {
@@ -16575,6 +17373,7 @@ impl Engine {
         if personas::tool_allowed(&mode, "search_transcript") {
             specs.push(search_transcript_spec());
         }
+        specs.extend(self.repository_tool_specs(&session, &mode)?);
         // Recursive spawn tools use the same mode and depth policy as native
         // provider turns.
         if self.thread_can_spawn_subagents(thread_id)? {
@@ -17130,6 +17929,7 @@ impl Engine {
             config_dir: self.config_dir.clone(),
             workspace_root: Some(PathBuf::from(&ws.path)),
             edit_strategy: edit_strategy_for_model(&thread.model),
+            repository_mounts: self.tool_repository_mounts(&session)?,
         };
         Ok((session, thread, mode, ctx))
     }
@@ -18072,6 +18872,12 @@ impl Engine {
         // (MCP instructions alone are too weak a signal). Automated review
         // instead keeps its evidence-first instruction floor.
         let mut instructions = mode.system_prompt.trim().to_string();
+        if let Some(section) = self.repository_prompt_section(session, true)? {
+            if !instructions.is_empty() {
+                instructions.push_str("\n\n");
+            }
+            instructions.push_str(&section);
+        }
         append_vendor_rendering_guidance(&mut instructions, automated_review);
         append_vendor_search_guidance(&mut instructions, mcp_bridge.is_some(), automated_review);
         let full_tool_bridge = mcp_bridge
@@ -18228,6 +19034,11 @@ impl Engine {
         // can plausibly create a pull request so ordinary turns do not pay
         // that process-startup cost.
         let mut github_repository: Option<(String, String, String)> = None;
+        // Repository each pull-request creator targets. Two creators in one
+        // turn can target two attached repositories, so the turn-wide value
+        // above is only the single-repository fast path.
+        let mut creator_repositories = HashMap::<String, (String, String, String)>::new();
+        let multi_repository = self.session_is_multi_repository(session)?;
         let mut vendor_threads = HashMap::<String, String>::new();
         if let Some(vendor_session_id) = active_vendor_session.as_ref() {
             vendor_threads.insert(vendor_session_id.clone(), thread.id.clone());
@@ -18238,6 +19049,7 @@ impl Engine {
         let mut persist_deadline = None;
         let mut seen_tool_cards = HashSet::new();
         let mut suppressed_bridge_calls = HashSet::new();
+        let mut mirrored_bridge_calls = HashMap::<String, (String, serde_json::Value)>::new();
         let mut pending_backend_approvals = futures::stream::FuturesUnordered::new();
         let mut backend_approval_cancels =
             HashMap::<String, tokio_util::sync::CancellationToken>::new();
@@ -18563,11 +19375,22 @@ impl Engine {
                         flush_backend_event_batch(&self.store, &scope, &mut persisted).await?;
                         bail!("backend requested tool {tool} during a tool-free turn");
                     }
+                    if trouve_direct_bridge_call(&tool) {
+                        // The bridge call that follows writes the card, so
+                        // the text before it has to be durable first.
+                        if !segment.is_empty() {
+                            persisted.push(Event::AssistantMessage {
+                                turn,
+                                content: std::mem::take(&mut segment),
+                            });
+                        }
+                        flush_backend_event_batch(&self.store, &scope, &mut persisted).await?;
+                        mirrored_bridge_calls.entry(call_id).or_insert((tool, args));
+                        continue;
+                    }
                     let first_start = seen_tool_cards.insert(call_id.clone());
-                    // First-party MCP calls reserve inside handle_tool_call;
-                    // Claude mirrors them here under mcp__trouve__*. Native
-                    // reads on a backend without a true tool-free mode are
-                    // confined but intentionally outside the zero-call cap.
+                    // Native reads on a backend without a true tool-free mode
+                    // are confined but intentionally outside the zero-call cap.
                     if vendor_tool_uses_automated_review_budget(tools_enabled, &tool, first_start) {
                         self.automated_review_tool_budgets.reserve(&thread.id)?;
                     }
@@ -18575,19 +19398,19 @@ impl Engine {
                     let could_create = could_request_pull_request_creation(&tool, &args);
                     let mut creation_request = PullRequestCreationRequest::Rejected;
                     if could_create {
-                        if let Some((_, owner, repo)) = &github_repository {
+                        // A multi-repository session resolves the repository
+                        // for every creator: two calls can target two of them.
+                        if let Some((_, owner, repo)) =
+                            github_repository.as_ref().filter(|_| !multi_repository)
+                        {
                             creation_request =
                                 classify_pull_request_creation(&tool, &args, owner, repo);
-                        } else {
-                            let repository = self
-                                .github_repository_for_session(session)
-                                .context("discovering repository for pull request creator")?;
-                            let (_, owner, repo) = &repository;
-                            creation_request =
-                                classify_pull_request_creation(&tool, &args, owner, repo);
-                            if !matches!(creation_request, PullRequestCreationRequest::Rejected) {
-                                github_repository = Some(repository);
-                            }
+                        } else if let Some(target) =
+                            self.pull_request_creation_target(session, &tool, &args)?
+                        {
+                            creation_request = target.request;
+                            creator_repositories.insert(call_id.clone(), target.repository.clone());
+                            github_repository = Some(target.repository);
                         }
                     }
                     tool_calls.insert(
@@ -18616,7 +19439,9 @@ impl Engine {
                     persisted.push(Event::ToolStarted { call_id });
                 }
                 BackendEvent::ToolOutput { call_id, chunk } => {
-                    if suppressed_bridge_calls.contains(&call_id) {
+                    if suppressed_bridge_calls.contains(&call_id)
+                        || mirrored_bridge_calls.contains_key(&call_id)
+                    {
                         continue;
                     }
                     if github_repository.is_some()
@@ -18842,6 +19667,12 @@ impl Engine {
                         backend_mutation_permits.remove(&call_id);
                         continue;
                     }
+                    if let Some((tool, args)) = mirrored_bridge_calls.remove(&call_id) {
+                        persisted.extend(unserved_bridge_call_events(
+                            turn, call_id, tool, args, ok, result,
+                        ));
+                        continue;
+                    }
                     let status = if ok {
                         ToolStatus::Ok
                     } else {
@@ -18860,8 +19691,11 @@ impl Engine {
                         None => None,
                     };
                     let mut verification = None;
+                    let creator_repository = creator_repositories
+                        .remove(&call_id)
+                        .or_else(|| github_repository.clone());
                     if ok
-                        && let Some(repository @ (host, owner, repo)) = &github_repository
+                        && let Some(repository @ (host, owner, repo)) = &creator_repository
                         && let Some((_, _, request)) = tool_calls.get(&call_id)
                     {
                         if !matches!(request, PullRequestCreationRequest::Rejected) {
@@ -18894,7 +19728,11 @@ impl Engine {
                     // serialize execution that has already begun.
                     let evidence = if verification.is_some() {
                         let evidence = if backend_mutation_permits.contains_key(&call_id) {
-                            Self::capture_session_pr_head(session).await
+                            self.capture_session_pr_head_for(
+                                session,
+                                verification.as_ref().map(|(repository, ..)| repository),
+                            )
+                            .await
                         } else {
                             None
                         };
@@ -19573,6 +20411,21 @@ impl Engine {
         calls: Vec<trouve_providers::ToolCallRequest>,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Vec<(String, NativeToolCallResult)> {
+        // The results of these calls reach the model together. Until then
+        // it has not read the instructions of a repository one of them
+        // attaches, so the others must not change that repository either.
+        struct UnreadInstructions<'a>(&'a Engine, &'a str);
+        impl Drop for UnreadInstructions<'_> {
+            fn drop(&mut self) {
+                let mut unread = self.0.unread_repository_instructions.lock().unwrap();
+                unread.remove(self.1);
+            }
+        }
+        self.unread_repository_instructions
+            .lock()
+            .unwrap()
+            .insert(thread.id.clone(), HashSet::new());
+        let _unread_instructions = UnreadInstructions(self, &thread.id);
         let mut results = Vec::with_capacity(calls.len());
         let mut read_batch = Vec::new();
         for (index, call) in calls.into_iter().enumerate() {
@@ -19649,8 +20502,9 @@ impl Engine {
         .await
     }
 
-    /// Gate, (maybe) get approval for, and execute one tool call. Returns the
-    /// content fed back to the model.
+    /// Run one tool call. In a chat across repositories, a repository the
+    /// call refers to by path is attached once the call itself is permitted,
+    /// and the model is told so with the call's result.
     #[allow(clippy::too_many_arguments)]
     async fn handle_tool_call(
         self: &Arc<Self>,
@@ -19661,6 +20515,42 @@ impl Engine {
         ctx: &ToolCtx,
         call: &trouve_providers::ToolCallRequest,
         cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<(String, Vec<trouve_providers::ToolImage>)> {
+        let mut repositories = repositories::CallAttachments::default();
+        let (mut content, images) = self
+            .run_tool_call(
+                session,
+                thread,
+                turn,
+                mode,
+                ctx,
+                call,
+                cancel,
+                &mut repositories,
+            )
+            .await?;
+        for repository in &repositories.attached {
+            content.push_str(&repositories::attached_repository_note(repository));
+        }
+        for name in &repositories.left_detached {
+            content.push_str(&repositories::detached_repository_note(name));
+        }
+        Ok((content, images))
+    }
+
+    /// Gate, (maybe) get approval for, and execute one tool call. Returns the
+    /// content fed back to the model.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_tool_call(
+        self: &Arc<Self>,
+        session: &Session,
+        thread: &Thread,
+        turn: u64,
+        mode: &AgentPersona,
+        ctx: &ToolCtx,
+        call: &trouve_providers::ToolCallRequest,
+        cancel: &tokio_util::sync::CancellationToken,
+        attachments: &mut repositories::CallAttachments,
     ) -> Result<(String, Vec<trouve_providers::ToolImage>)> {
         // The disposable review task arms this authority before dispatching
         // its prompt. Reserve synchronously before any engine-served wait,
@@ -19680,6 +20570,9 @@ impl Engine {
                 | "spawn_session"
                 | "spawn_output"
                 | "search_transcript"
+                | "list_repositories"
+                | "attach_repository"
+                | "search_workspace"
         );
         if engine_served && !personas::tool_allowed(mode, &call.name) {
             return Ok((
@@ -19718,7 +20611,13 @@ impl Engine {
         // tool results, never turn failures.
         if matches!(
             call.name.as_str(),
-            "spawn_thread" | "spawn_session" | "spawn_output" | "search_transcript"
+            "spawn_thread"
+                | "spawn_session"
+                | "spawn_output"
+                | "search_transcript"
+                | "list_repositories"
+                | "attach_repository"
+                | "search_workspace"
         ) {
             self.store
                 .append_events_async(
@@ -19740,6 +20639,28 @@ impl Engine {
             let execution_started = std::time::Instant::now();
             let outcome = if call.name == "search_transcript" {
                 self.handle_search_transcript(session, thread, &call.arguments)
+            } else if matches!(
+                call.name.as_str(),
+                "list_repositories" | "attach_repository" | "search_workspace"
+            ) {
+                // A repository the model attaches itself has instructions
+                // it has not read either, until this call's result is back.
+                let attaching = (call.name == "attach_repository")
+                    .then(|| call.arguments.get("name")?.as_str().map(str::trim))
+                    .flatten()
+                    .filter(|name| {
+                        ctx.mounted_repositories()
+                            .is_some_and(|mounted| !mounted.iter().any(|known| known == name))
+                    });
+                let outcome = self
+                    .handle_repository_tool(session, &call.name, &call.arguments)
+                    .await;
+                if let (Some(name), Ok(result)) = (attaching, &outcome)
+                    && result["instructions"].is_string()
+                {
+                    self.mark_repository_instructions_unread(&thread.id, name);
+                }
+                outcome
             } else {
                 self.handle_spawn_tool(session, thread, mode, &call.name, &call.arguments, cancel)
                     .await
@@ -19942,17 +20863,44 @@ impl Engine {
             return Ok(("Tool call denied by the user.".into(), Vec::new()));
         }
 
+        // The call is permitted. Only now are the repositories it refers to
+        // attached: a call that was denied must leave nothing behind.
+        if ctx.repository_mounts.is_some() && !cancel.is_cancelled() {
+            *attachments = self
+                .attach_repositories_for_call(session, mode, ctx, call)
+                .await;
+            // A repository's instructions say how it may be changed, and the
+            // model has not seen those of one attached just now, by this
+            // call or by another of the same response. A call that changes
+            // things waits for them: it is answered with the instructions
+            // instead of being run, and the model sends it again. A call
+            // that only reads runs, and brings them along.
+            let unread = self.note_unread_repository_instructions(&thread.id, attachments);
+            if mutates
+                && (attachments.bring_instructions()
+                    || repositories::call_refers_to(&ctx.worktree, call, &unread))
+            {
+                let message = repositories::INSTRUCTIONS_FIRST;
+                self.store
+                    .append_event_async(
+                        scope.clone(),
+                        Event::ToolCompleted {
+                            call_id: call_id.clone(),
+                            status: ToolStatus::Error,
+                            result: serde_json::json!({ "error": message }),
+                            execution_duration_ms: None,
+                        },
+                    )
+                    .await?;
+                return Ok((message.into(), Vec::new()));
+            }
+        }
+
         // Repository discovery and classification do not depend on the tool
         // result. Resolve them before taking the mutation lane so completion
         // only needs to extract returned PR numbers and snapshot HEAD.
         let pr_creation = if could_request_pull_request_creation(&call.name, &call.arguments) {
-            let repository = self
-                .github_repository_for_session(session)
-                .context("discovering repository for pull request creator")?;
-            let (_, owner, repo) = &repository;
-            let request = classify_pull_request_creation(&call.name, &call.arguments, owner, repo);
-            (!matches!(request, PullRequestCreationRequest::Rejected))
-                .then_some((repository, request))
+            self.pull_request_creation_target(session, &call.name, &call.arguments)?
         } else {
             None
         };
@@ -20004,7 +20952,39 @@ impl Engine {
             let tool_name = call.name.clone();
             let tool_arguments = call.arguments.clone();
             let execution_started = std::time::Instant::now();
+            // Cloning is gated and audited like any other tool, but only the
+            // engine knows the signed-in GitHub accounts, so it supplies
+            // them to the executor instead of letting the tool run without.
+            let clone_request = (tool_name == "clone_repository"
+                && tool_ctx.repository_mounts.is_some())
+            .then(|| {
+                let text = |key: &str| {
+                    tool_arguments
+                        .get(key)
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                };
+                Some(crate::tools::WorkspaceRepositoryClone {
+                    workspace_dir: tool_ctx.workspace_root.clone()?,
+                    url: text("url")?,
+                    name: text("name"),
+                    github_tokens: self.github_account_tokens(),
+                    cancel: tool_ctx.cancel.clone(),
+                })
+            })
+            .flatten();
             let mut execute = Box::pin(async move {
+                if let Some(request) = clone_request {
+                    return match executor.clone_workspace_repository(&request).await {
+                        Ok(name) => crate::tools::ToolResult::ok(serde_json::json!({
+                            "name": name,
+                            "next": format!(
+                                "call attach_repository with name {name:?} to work on it"
+                            ),
+                        })),
+                        Err(error) => crate::tools::ToolResult::error(error),
+                    };
+                }
                 executor
                     .execute(&tool_ctx, &tool_name, &tool_arguments)
                     .await
@@ -20051,7 +21031,11 @@ impl Engine {
                 Some(ExecutionPermit::Write { guard: Some(_) })
             );
             let verification = if matches!(outcome.status, ToolStatus::Ok)
-                && let Some((repository, request)) = pr_creation.as_ref()
+                && let Some(repositories::PullRequestCreationTarget {
+                    repository,
+                    request,
+                    session,
+                }) = pr_creation.as_ref()
             {
                 let (host, owner, repo) = repository;
                 let result_numbers = pr_numbers_in_value(&outcome.result, host, owner, repo);
@@ -20330,31 +21314,56 @@ impl Engine {
             // never move the session branch, so basing on the branch would
             // show the child none of the parent's work. Fall back to the
             // branch when there is no checkpoint yet.
-            let base_ref = match self.store.latest_checkpoint_seq(&session.id)? {
-                Some(seq) => self
-                    .store
-                    .checkpoint_at(&session.id, seq)?
-                    .map(|c| c.commit_hash)
-                    .unwrap_or_else(|| session.branch.clone()),
-                None => session.branch.clone(),
-            };
-            let child_session = self
-                .create_session(CreateSessionRequest {
-                    workspace_id: session.workspace_id.clone(),
-                    idempotency_key: None,
-                    title: Some(title),
-                    base_ref: Some(base_ref.clone()),
-                    checkout_ref: None,
-                    fetch_latest: true,
-                })
-                .await
-                .map_err(|e| anyhow!(e.to_string()))?;
-            let extra = serde_json::json!({
-                "branch": child_session.branch,
-                "based_on": base_ref,
-                "worktree": child_session.worktree_path,
-            });
-            (child_session.id, Some(extra))
+            if self.session_is_multi_repository(session)? {
+                // A chat across repositories has one checkpoint commit per
+                // repository: the child gets each attached repository at
+                // its commit.
+                // A repository attached after the checkpoint an undo returned
+                // to has no entry there; it is at its attach baseline, as a
+                // restore leaves it.
+                let commits = self.attached_mount_commits(&session.id)?;
+                let child_session = self
+                    .create_directory_session_at(session, title, commits)
+                    .await
+                    .map_err(|e| anyhow!(e.to_string()))?;
+                let extra = serde_json::json!({
+                    "branch": child_session.branch,
+                    "repositories": child_session
+                        .repositories
+                        .iter()
+                        .map(|repository| repository.name.as_str())
+                        .collect::<Vec<_>>(),
+                    "worktree": child_session.worktree_path,
+                });
+                (child_session.id, Some(extra))
+            } else {
+                let base_ref = match self.store.latest_checkpoint_seq(&session.id)? {
+                    Some(seq) => self
+                        .store
+                        .checkpoint_at(&session.id, seq)?
+                        .map(|c| c.commit_hash)
+                        .unwrap_or_else(|| session.branch.clone()),
+                    None => session.branch.clone(),
+                };
+                let child_session = self
+                    .create_session(CreateSessionRequest {
+                        repositories: Vec::new(),
+                        workspace_id: session.workspace_id.clone(),
+                        idempotency_key: None,
+                        title: Some(title),
+                        base_ref: Some(base_ref.clone()),
+                        checkout_ref: None,
+                        fetch_latest: true,
+                    })
+                    .await
+                    .map_err(|e| anyhow!(e.to_string()))?;
+                let extra = serde_json::json!({
+                    "branch": child_session.branch,
+                    "based_on": base_ref,
+                    "worktree": child_session.worktree_path,
+                });
+                (child_session.id, Some(extra))
+            }
         } else {
             (session.id.clone(), None)
         };
@@ -20950,12 +21959,45 @@ impl Engine {
             _ = cancel.cancelled() => return Ok(None),
             guard = self.tool_mutation_permit(&session.id) => guard,
         };
-        let worktree = PathBuf::from(&session.worktree_path);
-        let dirty = {
-            let wt = worktree.clone();
-            tokio::task::spawn_blocking(move || git::has_changes(&wt)).await??
+        // A checkpoint is a set of per-mount commits (ADR 0059). A mount is
+        // snapshotted when its worktree is dirty or its HEAD has moved off
+        // the content of its previous snapshot (the agent committed or
+        // switched commits); an unchanged one carries its commit forward.
+        // Either way every checkpoint describes all attached repositories.
+        let mounts = self.store.session_mounts(&session.id)?;
+        let single_root = mounts.len() == 1 && mounts[0].is_session_root();
+        let previous = if single_root {
+            HashMap::new()
+        } else {
+            self.store
+                .current_checkpoint_commits(&session.id)?
+                .into_iter()
+                .collect::<HashMap<_, _>>()
         };
-        if !dirty {
+        let changed = {
+            let worktrees = mounts
+                .iter()
+                .map(|mount| {
+                    (
+                        PathBuf::from(&mount.worktree_path),
+                        previous.get(&mount.mount_path).cloned(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            tokio::task::spawn_blocking(move || -> Result<Vec<bool>> {
+                worktrees
+                    .iter()
+                    .map(|(worktree, previous)| {
+                        Ok(git::has_changes(worktree)?
+                            || previous.as_ref().is_some_and(|snapshot| {
+                                !git::snapshot_matches_head(worktree, snapshot)
+                            }))
+                    })
+                    .collect()
+            })
+            .await??
+        };
+        if !changed.iter().any(|changed| *changed) {
             return Ok(None);
         }
         let seq = match retry_checkpoint_sqlite(
@@ -20982,11 +22024,41 @@ impl Engine {
         };
         let message = format!("trouve: turn {turn} of {}", thread.id);
         let checkpoint_id = new_id("cp");
-        let commit = self
-            .executor
-            .checkpoint_worktree(&worktree, &session.id, &checkpoint_id, &message)
-            .await
-            .map_err(anyhow::Error::msg)?;
+        // Snapshots taken by this attempt, for rollback if it cannot be
+        // recorded.
+        let mut created: Vec<(PathBuf, String)> = Vec::new();
+        let mut commits: Vec<(String, String)> = Vec::new();
+        for (mount, changed) in mounts.iter().zip(&changed) {
+            // A mount the selected checkpoint does not describe (it was
+            // attached after the checkpoint an undo returned to) is
+            // snapshotted too, so the new history covers it.
+            if *changed || !previous.contains_key(&mount.mount_path) {
+                let worktree = PathBuf::from(&mount.worktree_path);
+                match self
+                    .executor
+                    .checkpoint_worktree(&worktree, &session.id, &checkpoint_id, &message)
+                    .await
+                {
+                    Ok(commit) => {
+                        commits.push((mount.mount_path.clone(), commit.clone()));
+                        created.push((worktree, commit));
+                    }
+                    Err(error) => {
+                        self.rollback_checkpoint_snapshots(&session.id, &checkpoint_id, &created)
+                            .await
+                            .map_err(anyhow::Error::msg)?;
+                        return Err(anyhow::Error::msg(error));
+                    }
+                }
+            } else if let Some(commit) = previous.get(&mount.mount_path) {
+                commits.push((mount.mount_path.clone(), commit.clone()));
+            }
+        }
+        let commit = if single_root {
+            commits[0].1.clone()
+        } else {
+            String::new()
+        };
         let row = CheckpointRow {
             id: checkpoint_id.clone(),
             session_id: session.id.clone(),
@@ -20994,6 +22066,7 @@ impl Engine {
             turn,
             seq,
             commit_hash: commit.clone(),
+            commits: if single_root { Vec::new() } else { commits },
         };
         let checkpoint_event = Event::CheckpointCreated {
             checkpoint_id: checkpoint_id.clone(),
@@ -21017,25 +22090,13 @@ impl Engine {
         {
             Ok(Some(_)) => {}
             Ok(None) => {
-                self.executor
-                    .rollback_checkpoint_worktree_ref(
-                        &worktree,
-                        &session.id,
-                        &checkpoint_id,
-                        &row.commit_hash,
-                    )
+                self.rollback_checkpoint_snapshots(&session.id, &checkpoint_id, &created)
                     .await
                     .map_err(anyhow::Error::msg)?;
                 return Ok(None);
             }
             Err(error) if is_transient_sqlite_contention(&error) => {
-                self.executor
-                    .rollback_checkpoint_worktree_ref(
-                        &worktree,
-                        &session.id,
-                        &checkpoint_id,
-                        &row.commit_hash,
-                    )
+                self.rollback_checkpoint_snapshots(&session.id, &checkpoint_id, &created)
                     .await
                     .map_err(anyhow::Error::msg)?;
                 tracing::warn!(
@@ -21049,13 +22110,7 @@ impl Engine {
             }
             Err(error) => {
                 if let Err(rollback) = self
-                    .executor
-                    .rollback_checkpoint_worktree_ref(
-                        &worktree,
-                        &session.id,
-                        &checkpoint_id,
-                        &row.commit_hash,
-                    )
+                    .rollback_checkpoint_snapshots(&session.id, &checkpoint_id, &created)
                     .await
                 {
                     return Err(error.context(format!(
@@ -21066,18 +22121,49 @@ impl Engine {
             }
         }
         let live_checkpoint_ids = self.store.checkpoint_ids(&session.id)?;
-        if let Err(error) = self
-            .executor
-            .reconcile_checkpoint_worktree_refs(&worktree, &session.id, &live_checkpoint_ids)
-            .await
-        {
-            tracing::warn!(
-                session_id = %session.id,
-                %error,
-                "failed to reconcile checkpoint refs after persistence"
-            );
+        for mount in &mounts {
+            if let Err(error) = self
+                .executor
+                .reconcile_checkpoint_worktree_refs(
+                    Path::new(&mount.worktree_path),
+                    &session.id,
+                    &live_checkpoint_ids,
+                )
+                .await
+            {
+                tracing::warn!(
+                    session_id = %session.id,
+                    %error,
+                    "failed to reconcile checkpoint refs after persistence"
+                );
+            }
         }
         Ok(Some(checkpoint_id))
+    }
+
+    /// Drop the Git anchors of snapshots taken by a checkpoint attempt that
+    /// could not be recorded. Every snapshot is attempted; the first failure
+    /// is reported.
+    async fn rollback_checkpoint_snapshots(
+        &self,
+        session_id: &str,
+        checkpoint_id: &str,
+        created: &[(PathBuf, String)],
+    ) -> Result<(), String> {
+        let mut first_error = None;
+        for (worktree, commit) in created {
+            if let Err(error) = self
+                .executor
+                .rollback_checkpoint_worktree_ref(worktree, session_id, checkpoint_id, commit)
+                .await
+            {
+                first_error.get_or_insert(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
@@ -22748,6 +23834,12 @@ pub fn ask_question_spec() -> ToolSpec {
 /// Spec for the engine-served `spawn_thread` tool (child agent, same
 /// session/worktree). Offered while the caller remains below the bounded
 /// recursive delegation depth.
+/// Whether a pull request URL belongs to `host/owner/repo`.
+fn pr_url_names_repository(url: &str, host: &str, owner: &str, repo: &str) -> bool {
+    url.to_ascii_lowercase()
+        .contains(&format!("{host}/{owner}/{repo}/pull/").to_ascii_lowercase())
+}
+
 pub fn spawn_thread_spec() -> ToolSpec {
     ToolSpec {
         name: "spawn_thread".into(),
@@ -23806,6 +24898,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_persona_options".into(),
             workspace_id: workspace.id.clone(),
             title: "Persona options".into(),
@@ -24842,6 +25935,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_minimal_bridge".into(),
             workspace_id: workspace.id,
             title: "Minimal bridge".into(),
@@ -25820,6 +26914,2031 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn directory_sessions_attach_checkpoint_restore_fork_and_delete_repositories() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        init_engine_test_repo(&directory.join("alpha"));
+        init_engine_test_repo(&directory.join("beta"));
+        let data_dir = temp.path().join("data");
+        let store = Store::open_in_memory().unwrap();
+        let config = Config {
+            local_enabled: Some(false),
+            ..Default::default()
+        };
+        let engine =
+            Arc::new(Engine::new(store.clone(), data_dir.clone(), &config).with_config_dir(None));
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+
+        // A chat starts in the workspace directory with one repository
+        // pre-attached; its root is a plain directory, not a worktree.
+        let session = engine
+            .create_session(CreateSessionRequest {
+                repositories: vec!["alpha".into()],
+                workspace_id: workspace.id.clone(),
+                idempotency_key: None,
+                title: Some("Cross repository".into()),
+                base_ref: None,
+                checkout_ref: None,
+                fetch_latest: false,
+            })
+            .await
+            .unwrap();
+        let root = PathBuf::from(&session.worktree_path);
+        assert_eq!(session.repositories.len(), 1);
+        assert_eq!(session.repositories[0].name, "alpha");
+        assert!(root.join("alpha").join(".git").exists());
+        assert!(!root.join(".git").exists());
+
+        // A base ref is the base of the one repository a chat starts with;
+        // without exactly one it has nothing to apply to.
+        let request = |repositories: &[&str], base_ref: Option<&str>| CreateSessionRequest {
+            repositories: repositories.iter().map(|name| name.to_string()).collect(),
+            workspace_id: workspace.id.clone(),
+            idempotency_key: None,
+            title: None,
+            base_ref: base_ref.map(str::to_owned),
+            checkout_ref: None,
+            fetch_latest: false,
+        };
+        let based = engine
+            .create_session(request(&["beta"], Some("main")))
+            .await
+            .unwrap();
+        assert_eq!(based.repositories[0].base_ref, "main");
+        for (repositories, base_ref) in [(&[][..], "main"), (&["alpha", "beta"][..], "main")] {
+            assert!(matches!(
+                engine
+                    .create_session(request(repositories, Some(base_ref)))
+                    .await,
+                Err(EngineError::BadRequest(_))
+            ));
+        }
+
+        let attach = |name: &str| trouve_protocol::AttachRepositoryRequest {
+            name: name.into(),
+            base_ref: None,
+            fetch_latest: false,
+        };
+        let beta = engine
+            .attach_session_repository(&session.id, attach("beta"))
+            .await
+            .unwrap();
+        assert_eq!(
+            beta.branch, session.branch,
+            "one branch name in every repository"
+        );
+        assert_eq!(beta.base_ref, "main");
+        assert!(
+            git::list_branches(&directory.join("beta"))
+                .unwrap()
+                .contains(&session.branch)
+        );
+        // Attaching again returns the existing mount; unknown and escaping
+        // names are refused.
+        let again = engine
+            .attach_session_repository(&session.id, attach("beta"))
+            .await
+            .unwrap();
+        assert_eq!(again, beta);
+        for name in ["gamma", "../alpha", ""] {
+            assert!(
+                matches!(
+                    engine
+                        .attach_session_repository(&session.id, attach(name))
+                        .await,
+                    Err(EngineError::NotFound(_))
+                ),
+                "{name:?}"
+            );
+        }
+        assert_eq!(
+            engine.get_session(&session.id).unwrap().repositories.len(),
+            2
+        );
+
+        let thread = engine
+            .create_thread(CreateThreadRequest {
+                session_id: session.id.clone(),
+                title: None,
+                mode: Some("code".into()),
+                model: Some("codex/gpt-5.6-sol".into()),
+                model_options: serde_json::Map::new(),
+                permission_mode: Some(trouve_protocol::PermissionMode::Yolo),
+            })
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let commits = |checkpoint: &str| {
+            store
+                .checkpoint_commits(checkpoint)
+                .unwrap()
+                .into_iter()
+                .collect::<HashMap<_, _>>()
+        };
+
+        // Nothing changed: no checkpoint.
+        assert!(
+            engine
+                .maybe_checkpoint(&session, &thread, 1, &cancel)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(root.join("alpha").join("a.txt"), "one").unwrap();
+        let first = engine
+            .maybe_checkpoint(&session, &thread, 1, &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::write(root.join("beta").join("b.txt"), "two").unwrap();
+        let second = engine
+            .maybe_checkpoint(&session, &thread, 2, &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        let (first_commits, second_commits) = (commits(&first), commits(&second));
+        // A clean mount carries its previous commit forward, so every
+        // checkpoint describes all attached repositories.
+        assert_eq!(first_commits.len(), 2);
+        assert_eq!(
+            Some(&first_commits["beta"]),
+            store
+                .mount_baseline_commit(&session.id, "beta")
+                .unwrap()
+                .as_ref()
+        );
+        assert_ne!(first_commits["beta"], second_commits["beta"]);
+        assert_eq!(second_commits.len(), 2);
+
+        // The session diff covers every repository, with paths that name
+        // their repository; one file's patch is addressed the same way.
+        let summary = engine.session_diff_summary(&session.id).await.unwrap();
+        let mut changed = summary
+            .files
+            .iter()
+            .map(|file| (file.path.as_str(), file.repository.as_deref()))
+            .collect::<Vec<_>>();
+        changed.sort();
+        assert_eq!(
+            changed,
+            [("alpha/a.txt", Some("alpha")), ("beta/b.txt", Some("beta"))]
+        );
+        // Neither repository has a GitHub remote, so the chat has no pull
+        // requests; that is an empty list, not an error.
+        assert!(
+            engine
+                .session_prs(&session.id, None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // The whole-session patch names the repository in every path too.
+        let combined = engine.session_diff(&session.id).await.unwrap();
+        assert!(
+            combined.contains("diff --git a/alpha/a.txt b/alpha/a.txt"),
+            "{combined}"
+        );
+        assert!(
+            combined.contains("diff --git a/beta/b.txt b/beta/b.txt"),
+            "{combined}"
+        );
+        // The diff is against the commit the chat started from. A commit
+        // the base branch gains afterwards is not the chat's change.
+        std::fs::write(directory.join("alpha").join("upstream.txt"), "later\n").unwrap();
+        for args in [
+            &["add", "upstream.txt"][..],
+            &[
+                "-c",
+                "user.name=trouve test",
+                "-c",
+                "user.email=trouve@example.invalid",
+                "commit",
+                "-q",
+                "-m",
+                "base moves on",
+            ],
+        ] {
+            let mut command = std::process::Command::new("git");
+            command.arg("-C").arg(directory.join("alpha")).args(args);
+            assert!(
+                trouve_process::output(&mut command)
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        let summary = engine.session_diff_summary(&session.id).await.unwrap();
+        let mut still_changed = summary
+            .files
+            .iter()
+            .map(|file| file.path.as_str())
+            .collect::<Vec<_>>();
+        still_changed.sort();
+        assert_eq!(still_changed, ["alpha/a.txt", "beta/b.txt"]);
+        let patch = engine
+            .session_file_diff(&session.id, "beta/b.txt")
+            .await
+            .unwrap();
+        assert_eq!(patch.path, "beta/b.txt");
+        assert!(patch.diff.contains("+two"), "{}", patch.diff);
+        assert!(
+            engine
+                .session_file_diff(&session.id, "gamma/b.txt")
+                .await
+                .is_err()
+        );
+
+        // Tool contexts know the attached repositories, and the prompt
+        // explains the layout and carries each repository's instructions.
+        let live = engine.get_session(&session.id).unwrap();
+        let mounts = engine.tool_repository_mounts(&live).unwrap().unwrap();
+        assert_eq!(*mounts.read().unwrap(), ["alpha", "beta"]);
+        std::fs::write(root.join("beta").join("AGENTS.md"), "BETA RULES").unwrap();
+        let section = engine
+            .repository_prompt_section(&live, false)
+            .unwrap()
+            .unwrap();
+        assert!(section.contains("Attached repositories: `alpha`, `beta`"));
+        assert!(section.contains("attach_repository"));
+        assert!(section.contains("BETA RULES"));
+        std::fs::remove_file(root.join("beta").join("AGENTS.md")).unwrap();
+        // A repository's instruction file that is a symlink out of the
+        // repository is not followed into the prompt.
+        #[cfg(unix)]
+        {
+            let outside = temp.path().join("outside.txt");
+            std::fs::write(&outside, "OUTSIDE SECRET").unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("beta").join("AGENTS.md")).unwrap();
+            let section = engine
+                .repository_prompt_section(&live, false)
+                .unwrap()
+                .unwrap();
+            assert!(!section.contains("OUTSIDE SECRET"));
+            std::fs::remove_file(root.join("beta").join("AGENTS.md")).unwrap();
+        }
+        let mode = personas::builtin_personas().remove(0);
+        let tools = engine
+            .repository_tool_specs(&live, &mode)
+            .unwrap()
+            .into_iter()
+            .map(|spec| spec.name)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            tools,
+            ["list_repositories", "search_workspace", "attach_repository"]
+        );
+        // Detaching is the user's action in the app; no persona has a tool
+        // for it.
+        assert!(!tools.iter().any(|tool| tool.contains("detach")));
+        let listed = engine
+            .handle_repository_tool(&live, "list_repositories", &serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(listed["repositories"][0]["name"], "alpha");
+        assert_eq!(listed["repositories"][0]["attached"], true);
+
+        // Restoring moves every repository together.
+        engine.restore_checkpoint_by_id(&first).await.unwrap();
+        assert!(root.join("alpha").join("a.txt").exists());
+        assert!(!root.join("beta").join("b.txt").exists());
+        // The session-start checkpoint predates both attachments, so each
+        // repository returns to its attach baseline.
+        let start = store.checkpoint_at(&session.id, 0).unwrap().unwrap();
+        engine.restore_checkpoint_by_id(&start.id).await.unwrap();
+        assert!(!root.join("alpha").join("a.txt").exists());
+        assert!(root.join("alpha").join("README.md").exists());
+        engine.restore_checkpoint_by_id(&second).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("alpha").join("a.txt")).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("beta").join("b.txt")).unwrap(),
+            "two"
+        );
+
+        // A fork carries every repository at its checkpoint commit.
+        let fork = engine.fork_checkpoint(&second).await.unwrap();
+        let fork_root = PathBuf::from(&fork.session.worktree_path);
+        assert_eq!(fork.session.repositories.len(), 2);
+        assert_ne!(fork.session.branch, session.branch);
+        assert_eq!(
+            std::fs::read_to_string(fork_root.join("alpha").join("a.txt")).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            std::fs::read_to_string(fork_root.join("beta").join("b.txt")).unwrap(),
+            "two"
+        );
+
+        // The user's checkouts are never touched.
+        assert!(!directory.join("alpha").join("a.txt").exists());
+        assert!(!directory.join("beta").join("b.txt").exists());
+
+        // Deleting removes every worktree and then the session root. The
+        // chat changed files but never committed, so its branch holds
+        // nothing of its own and is removed too.
+        engine.delete_session(&session.id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while root.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("deleted multi-repository session root was not removed");
+        for name in ["alpha", "beta"] {
+            let repository = directory.join(name);
+            let mut command = std::process::Command::new("git");
+            command
+                .arg("-C")
+                .arg(&repository)
+                .args(["worktree", "list", "--porcelain"]);
+            let listed =
+                String::from_utf8(trouve_process::output(&mut command).unwrap().stdout).unwrap();
+            assert!(
+                !listed.contains(&session.id),
+                "{name} still registers the deleted session worktree: {listed}"
+            );
+            assert!(
+                !git::list_branches(&repository)
+                    .unwrap()
+                    .contains(&session.branch)
+            );
+        }
+        assert!(fork_root.join("alpha").exists(), "the fork is independent");
+    }
+
+    fn add_engine_test_origin(repository: &Path, remote: &str) {
+        let mut command = std::process::Command::new("git");
+        command
+            .arg("-C")
+            .arg(repository)
+            .args(["remote", "add", "origin", remote]);
+        assert!(
+            trouve_process::output(&mut command)
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+
+    #[tokio::test]
+    async fn pull_requests_target_the_attached_repository_a_command_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        for name in ["alpha", "beta"] {
+            init_engine_test_repo(&directory.join(name));
+            add_engine_test_origin(
+                &directory.join(name),
+                &format!("git@github.com:acme/{name}.git"),
+            );
+        }
+        let store = Store::open_in_memory().unwrap();
+        let config = Config {
+            local_enabled: Some(false),
+            ..Default::default()
+        };
+        let engine = Arc::new(
+            Engine::new(store.clone(), temp.path().join("data"), &config).with_config_dir(None),
+        );
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        let create = |repositories: &[&str]| CreateSessionRequest {
+            repositories: repositories.iter().map(|name| name.to_string()).collect(),
+            workspace_id: workspace.id.clone(),
+            idempotency_key: None,
+            title: None,
+            base_ref: None,
+            checkout_ref: None,
+            fetch_latest: false,
+        };
+        let session = engine
+            .create_session(create(&["alpha", "beta"]))
+            .await
+            .unwrap();
+        let shell = |command: &str| serde_json::json!({ "command": command });
+
+        // A creator that names no repository still runs; it is simply not
+        // tracked as this session's pull request.
+        assert!(
+            engine
+                .pull_request_creation_target(&session, "shell", &shell("gh pr create --fill"))
+                .unwrap()
+                .is_none()
+        );
+        let target = engine
+            .pull_request_creation_target(
+                &session,
+                "shell",
+                &shell("cd beta && git push -u origin HEAD && gh pr create --fill"),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            target.repository,
+            ("github.com".into(), "acme".into(), "beta".into())
+        );
+        assert_eq!(target.session.repositories.len(), 1);
+        assert_eq!(target.session.repositories[0].name, "beta");
+        // Ownership evidence is captured from that repository's worktree.
+        let (branch, head) = Engine::capture_session_pr_head(&target.session)
+            .await
+            .unwrap();
+        assert_eq!(branch, session.branch);
+        assert_eq!(
+            head,
+            git::checked_out_branch_head(&directory.join("beta"))
+                .unwrap()
+                .1
+        );
+
+        // Pull requests and verification intents resolve their repository
+        // by GitHub identity, case-insensitively.
+        let alpha = engine
+            .session_scoped_to_github(&session, "GitHub.com", "ACME", "Alpha")
+            .unwrap();
+        assert_eq!(alpha.repositories[0].name, "alpha");
+        assert!(
+            engine
+                .session_scoped_to_github(&session, "github.com", "acme", "gamma")
+                .is_none()
+        );
+
+        // Mutations need one repository: named when several are attached.
+        assert!(matches!(
+            engine.pr_target_session(&session.id, None),
+            Err(EngineError::BadRequest(_))
+        ));
+        assert_eq!(
+            engine
+                .pr_target_session(&session.id, Some("alpha"))
+                .unwrap()
+                .repositories[0]
+                .name,
+            "alpha"
+        );
+        assert!(matches!(
+            engine.pr_target_session(&session.id, Some("gamma")),
+            Err(EngineError::NotFound(_))
+        ));
+        assert_eq!(
+            engine.pr_target_sessions(&session.id, None).unwrap().len(),
+            2
+        );
+
+        // With exactly one attached, nothing needs naming and an unnamed
+        // creator is unambiguous.
+        let single = engine.create_session(create(&["alpha"])).await.unwrap();
+        assert_eq!(
+            engine
+                .pr_target_session(&single.id, None)
+                .unwrap()
+                .repositories[0]
+                .name,
+            "alpha"
+        );
+        let target = engine
+            .pull_request_creation_target(&single, "shell", &shell("gh pr create --fill"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(target.repository.2, "alpha");
+
+        // Recorded pull requests count only for the repository they name.
+        assert!(pr_url_names_repository(
+            "https://github.com/Acme/Beta/pull/7",
+            "github.com",
+            "acme",
+            "beta"
+        ));
+        assert!(!pr_url_names_repository(
+            "https://github.com/acme/alpha/pull/7",
+            "github.com",
+            "acme",
+            "beta"
+        ));
+    }
+
+    #[tokio::test]
+    async fn repository_history_survives_undo_commits_and_detach() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        init_engine_test_repo(&directory.join("alpha"));
+        init_engine_test_repo(&directory.join("beta"));
+        let store = Store::open_in_memory().unwrap();
+        let config = Config {
+            local_enabled: Some(false),
+            ..Default::default()
+        };
+        let engine = Arc::new(
+            Engine::new(store.clone(), temp.path().join("data"), &config).with_config_dir(None),
+        );
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        let session = engine
+            .create_session(CreateSessionRequest {
+                repositories: vec!["alpha".into()],
+                workspace_id: workspace.id.clone(),
+                idempotency_key: None,
+                title: None,
+                base_ref: None,
+                checkout_ref: None,
+                fetch_latest: false,
+            })
+            .await
+            .unwrap();
+        let root = PathBuf::from(&session.worktree_path);
+        let thread = engine
+            .create_thread(CreateThreadRequest {
+                session_id: session.id.clone(),
+                title: None,
+                mode: Some("code".into()),
+                model: None,
+                model_options: serde_json::Map::new(),
+                permission_mode: Some(trouve_protocol::PermissionMode::Yolo),
+            })
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut turn = 0;
+        let mut checkpoint = || {
+            turn += 1;
+            let (engine, session, thread, cancel) = (
+                engine.clone(),
+                session.clone(),
+                thread.clone(),
+                cancel.clone(),
+            );
+            async move {
+                engine
+                    .maybe_checkpoint(&session, &thread, turn, &cancel)
+                    .await
+                    .unwrap()
+            }
+        };
+        let commits = |checkpoint: &str| {
+            store
+                .checkpoint_commits(checkpoint)
+                .unwrap()
+                .into_iter()
+                .collect::<HashMap<_, _>>()
+        };
+        let attach = |name: &'static str| {
+            let (engine, session_id) = (engine.clone(), session.id.clone());
+            async move {
+                engine
+                    .attach_session_repository(
+                        &session_id,
+                        trouve_protocol::AttachRepositoryRequest {
+                            name: name.into(),
+                            base_ref: None,
+                            fetch_latest: false,
+                        },
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+
+        // A repository the agent committed in is clean, but its checkpoint
+        // must still describe the committed content.
+        std::fs::write(root.join("alpha").join("a.txt"), "one").unwrap();
+        let first = checkpoint().await.unwrap();
+        std::fs::write(root.join("alpha").join("c.txt"), "committed").unwrap();
+        for args in [
+            &["add", "-A"][..],
+            &[
+                "-c",
+                "user.name=trouve test",
+                "-c",
+                "user.email=trouve@example.invalid",
+                "commit",
+                "-m",
+                "agent commit",
+            ],
+        ] {
+            let mut command = std::process::Command::new("git");
+            command.arg("-C").arg(root.join("alpha")).args(args);
+            assert!(
+                trouve_process::output(&mut command)
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        let second = checkpoint().await.expect("a moved HEAD is a change");
+        assert_ne!(commits(&first)["alpha"], commits(&second)["alpha"]);
+        // Nothing moved since: no checkpoint.
+        assert!(checkpoint().await.is_none());
+        engine.restore_checkpoint_by_id(&first).await.unwrap();
+        assert!(!root.join("alpha").join("c.txt").exists());
+        engine.restore_checkpoint_by_id(&second).await.unwrap();
+        assert!(root.join("alpha").join("c.txt").exists());
+
+        // Attach a second repository, work in it, then undo past the attach.
+        attach("beta").await;
+        let attach_checkpoint = store.checkpoint_ids(&session.id).unwrap().pop().unwrap();
+        std::fs::write(root.join("beta").join("b.txt"), "two").unwrap();
+        checkpoint().await.unwrap();
+        engine.restore_checkpoint_by_id(&second).await.unwrap();
+        assert!(!root.join("beta").join("b.txt").exists());
+        // The repository is still attached, at its baseline, though the
+        // checkpoint the undo returned to does not mention it. Whatever
+        // starts from the chat's current state includes it: a later attach
+        // or detach checkpoint, and a session spawned now.
+        assert_eq!(
+            engine
+                .attached_mount_commits(&session.id)
+                .unwrap()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
+            ["alpha", "beta"]
+        );
+        let spawned = engine
+            .handle_spawn_tool(
+                &session,
+                &thread,
+                personas::find_persona(&personas::builtin_personas(), "code").unwrap(),
+                "spawn_session",
+                &serde_json::json!({ "prompt": "look at both", "title": "After undo" }),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            spawned["repositories"],
+            serde_json::json!(["alpha", "beta"]),
+            "{spawned}"
+        );
+
+        // New work replaces the undone history, including the checkpoint
+        // that recorded the attach. The baseline has to outlive it.
+        std::fs::write(root.join("beta").join("n.txt"), "after undo").unwrap();
+        let third = checkpoint().await.unwrap();
+        assert!(
+            git::checkpoint_ref_exists(&directory.join("beta"), &session.id, &attach_checkpoint)
+                .unwrap(),
+            "the attach baseline keeps its git anchor"
+        );
+        engine.restore_checkpoint_by_id(&second).await.unwrap();
+        assert!(
+            !root.join("beta").join("n.txt").exists(),
+            "undo past the attach returns the repository to its attach baseline"
+        );
+
+        // A turn that leaves the repository alone still records it, so
+        // later undo and fork cover it.
+        std::fs::write(root.join("alpha").join("x.txt"), "alpha only").unwrap();
+        let fourth = checkpoint().await.unwrap();
+        assert!(
+            commits(&fourth).contains_key("beta"),
+            "{:?}",
+            commits(&fourth)
+        );
+        engine.restore_checkpoint_by_id(&second).await.unwrap();
+        engine.restore_checkpoint_by_id(&fourth).await.unwrap();
+        let _ = third;
+
+        // A session the agent spawns gets every attached repository at its
+        // checkpoint commit.
+        let spawned = engine
+            .handle_spawn_tool(
+                &session,
+                &thread,
+                personas::find_persona(&personas::builtin_personas(), "code").unwrap(),
+                "spawn_session",
+                &serde_json::json!({ "prompt": "check the work", "title": "Child" }),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            spawned["repositories"],
+            serde_json::json!(["alpha", "beta"]),
+            "{spawned}"
+        );
+        let child_root = PathBuf::from(spawned["worktree"].as_str().unwrap());
+        assert!(child_root.join("alpha").join("x.txt").exists());
+        assert!(child_root.join("beta").join("README.md").exists());
+
+        // Work saved at detach comes back even when the checkpoint that
+        // held it was undone and replaced.
+        std::fs::write(root.join("beta").join("wip.txt"), "unsaved").unwrap();
+        engine
+            .detach_session_repository(&session.id, "beta", false)
+            .await
+            .unwrap();
+        engine.restore_checkpoint_by_id(&fourth).await.unwrap();
+        std::fs::write(root.join("alpha").join("y.txt"), "more").unwrap();
+        checkpoint().await.unwrap();
+
+        // A fork of a checkpoint that captured the now detached repository
+        // still gets it.
+        let fork = engine.fork_checkpoint(&fourth).await.unwrap();
+        assert_eq!(
+            fork.session
+                .repositories
+                .iter()
+                .map(|repository| repository.name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "beta"]
+        );
+
+        attach("beta").await;
+        assert_eq!(
+            std::fs::read_to_string(root.join("beta").join("wip.txt")).unwrap(),
+            "unsaved"
+        );
+
+        // Deleting the chat keeps the branch that holds its commit and
+        // removes the one that never got any.
+        let branch = session.branch.clone();
+        engine.delete_session(&session.id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while root.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("deleted session root was not removed");
+        assert!(
+            git::list_branches(&directory.join("alpha"))
+                .unwrap()
+                .contains(&branch)
+        );
+        assert!(
+            !git::list_branches(&directory.join("beta"))
+                .unwrap()
+                .contains(&branch)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_path_under_an_unattached_repository_attaches_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        for name in ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"] {
+            init_engine_test_repo(&directory.join(name));
+        }
+        // These carry their own instructions.
+        for (name, rules) in [
+            ("beta", "BETA RULES\n"),
+            ("delta", "DELTA RULES\n"),
+            ("epsilon", "EPSILON RULES\n"),
+            ("zeta", "ZETA RULES\n"),
+        ] {
+            std::fs::write(directory.join(name).join("AGENTS.md"), rules).unwrap();
+            for args in [
+                &["add", "AGENTS.md"][..],
+                &[
+                    "-c",
+                    "user.name=trouve test",
+                    "-c",
+                    "user.email=trouve@example.invalid",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "instructions",
+                ],
+            ] {
+                let mut command = std::process::Command::new("git");
+                command.arg("-C").arg(directory.join(name)).args(args);
+                assert!(
+                    trouve_process::output(&mut command)
+                        .unwrap()
+                        .status
+                        .success()
+                );
+            }
+        }
+        let engine = Arc::new(
+            Engine::new(
+                Store::open_in_memory().unwrap(),
+                temp.path().join("data"),
+                &Config {
+                    local_enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .with_config_dir(None),
+        );
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        let session = engine
+            .create_session(CreateSessionRequest {
+                repositories: vec!["alpha".into()],
+                workspace_id: workspace.id.clone(),
+                idempotency_key: None,
+                title: None,
+                base_ref: None,
+                checkout_ref: None,
+                fetch_latest: false,
+            })
+            .await
+            .unwrap();
+        let thread = engine
+            .create_thread(CreateThreadRequest {
+                session_id: session.id.clone(),
+                title: None,
+                mode: Some("code".into()),
+                model: None,
+                model_options: serde_json::Map::new(),
+                permission_mode: Some(trouve_protocol::PermissionMode::Yolo),
+            })
+            .unwrap();
+        let (live, thread, mode, ctx) = engine
+            .bridged_context_with_cancel(&thread.id, tokio_util::sync::CancellationToken::new())
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let attached = || {
+            engine
+                .get_session(&session.id)
+                .unwrap()
+                .repositories
+                .into_iter()
+                .map(|repository| repository.name)
+                .collect::<Vec<_>>()
+        };
+        let read = |id: &str, path: &str, mode: &AgentPersona| {
+            let call = trouve_providers::ToolCallRequest {
+                id: id.into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({ "path": path }),
+            };
+            let (engine, live, thread, ctx, cancel, mode) = (
+                engine.clone(),
+                live.clone(),
+                thread.clone(),
+                ctx.clone(),
+                cancel.clone(),
+                mode.clone(),
+            );
+            async move {
+                engine
+                    .handle_tool_call(&live, &thread, 1, &mode, &ctx, &call, &cancel)
+                    .await
+                    .unwrap()
+                    .0
+            }
+        };
+
+        // Reading a file of a repository in the workspace directory brings
+        // the repository into the chat; the model is told, with the
+        // repository's instructions, alongside what it asked for.
+        let first = read("call-1", "beta/README.md", &mode).await;
+        assert!(first.contains("test"), "{first}");
+        assert!(first.contains("Repository `beta` was attached"), "{first}");
+        assert!(first.contains("BETA RULES"), "{first}");
+        assert_eq!(attached(), ["alpha", "beta"]);
+        let again = read("call-2", "beta/README.md", &mode).await;
+        assert!(!again.contains("was attached"), "{again}");
+
+        // A persona that may not attach repositories does not get one this
+        // way either.
+        let mut restricted = mode.clone();
+        restricted.allowed_tools = vec!["read_file".into()];
+        read("call-3", "gamma/README.md", &restricted).await;
+        assert_eq!(attached(), ["alpha", "beta"]);
+
+        // A call the user denies attaches nothing: the repository only
+        // comes in once the call that needs it is allowed to run.
+        let ask_thread = engine
+            .create_thread(CreateThreadRequest {
+                session_id: session.id.clone(),
+                title: None,
+                mode: Some("code".into()),
+                model: None,
+                model_options: serde_json::Map::new(),
+                permission_mode: Some(trouve_protocol::PermissionMode::Ask),
+            })
+            .unwrap();
+        let (ask_live, ask_thread, ask_mode, ask_ctx) = engine
+            .bridged_context_with_cancel(&ask_thread.id, tokio_util::sync::CancellationToken::new())
+            .unwrap();
+        let write = |id: &'static str, decision: ApprovalDecision| {
+            let (engine, live, thread, mode, ctx, cancel) = (
+                engine.clone(),
+                ask_live.clone(),
+                ask_thread.clone(),
+                ask_mode.clone(),
+                ask_ctx.clone(),
+                cancel.clone(),
+            );
+            async move {
+                let call = trouve_providers::ToolCallRequest {
+                    id: id.into(),
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({ "path": "gamma/note.txt", "content": "x" }),
+                };
+                let thread_id = thread.id.clone();
+                let running = tokio::spawn({
+                    let engine = engine.clone();
+                    async move {
+                        engine
+                            .handle_tool_call(&live, &thread, 1, &mode, &ctx, &call, &cancel)
+                            .await
+                            .unwrap()
+                            .0
+                    }
+                });
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while engine.resolve_approval(&thread_id, id, decision).is_err() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the write asks for approval");
+                running.await.unwrap()
+            }
+        };
+        let denied = write("call-denied", ApprovalDecision::Deny).await;
+        assert!(denied.contains("denied"), "{denied}");
+        assert_eq!(attached(), ["alpha", "beta"]);
+        let allowed = write("call-allowed", ApprovalDecision::Approve).await;
+        assert!(
+            allowed.contains("Repository `gamma` was attached"),
+            "{allowed}"
+        );
+        assert_eq!(attached(), ["alpha", "beta", "gamma"]);
+        // gamma has no instructions, so the write that attached it ran.
+        let root = PathBuf::from(&session.worktree_path);
+        assert!(root.join("gamma").join("note.txt").exists());
+
+        // Detaching is the user's decision; a later read does not undo it.
+        engine
+            .detach_session_repository(&session.id, "beta", false)
+            .await
+            .unwrap();
+        let refused = read("call-4", "beta/README.md", &mode).await;
+        assert_eq!(attached(), ["alpha", "gamma"]);
+        // The model is told why the files are not there.
+        assert!(refused.contains("the user detached it"), "{refused}");
+
+        // A call that changes a repository attached just now, which has
+        // instructions, is answered with them instead of being run: the
+        // model has to see them before it changes anything there.
+        let change = |id: &str| {
+            let call = trouve_providers::ToolCallRequest {
+                id: id.into(),
+                name: "write_file".into(),
+                arguments: serde_json::json!({ "path": "delta/note.txt", "content": "x" }),
+            };
+            let (engine, live, thread, ctx, cancel, mode) = (
+                engine.clone(),
+                live.clone(),
+                thread.clone(),
+                ctx.clone(),
+                cancel.clone(),
+                mode.clone(),
+            );
+            async move {
+                engine
+                    .handle_tool_call(&live, &thread, 1, &mode, &ctx, &call, &cancel)
+                    .await
+                    .unwrap()
+                    .0
+            }
+        };
+        let held_back = change("call-5").await;
+        assert!(held_back.contains("was not run"), "{held_back}");
+        assert!(held_back.contains("DELTA RULES"), "{held_back}");
+        assert_eq!(attached(), ["alpha", "delta", "gamma"]);
+        assert!(!root.join("delta").join("note.txt").exists());
+        let sent_again = change("call-6").await;
+        assert!(!sent_again.contains("was not run"), "{sent_again}");
+        assert!(root.join("delta").join("note.txt").exists());
+
+        // The calls of one model response get their results together, so
+        // none of them may change a repository another of them attached:
+        // not the write beside the read, and not the second write.
+        let response = |ids: [&str; 3]| {
+            let call = |id: &str, name: &str, arguments: serde_json::Value| {
+                trouve_providers::ToolCallRequest {
+                    id: id.into(),
+                    name: name.into(),
+                    arguments,
+                }
+            };
+            let calls = vec![
+                call(
+                    ids[0],
+                    "read_file",
+                    serde_json::json!({ "path": "epsilon/README.md" }),
+                ),
+                call(
+                    ids[1],
+                    "write_file",
+                    serde_json::json!({ "path": "epsilon/a.txt", "content": "a" }),
+                ),
+                call(
+                    ids[2],
+                    "write_file",
+                    serde_json::json!({ "path": "epsilon/b.txt", "content": "b" }),
+                ),
+            ];
+            let (engine, live, thread, ctx, cancel, mode) = (
+                engine.clone(),
+                live.clone(),
+                thread.clone(),
+                ctx.clone(),
+                cancel.clone(),
+                mode.clone(),
+            );
+            async move {
+                engine
+                    .handle_tool_calls_parallel(&live, &thread, 1, &mode, &ctx, calls, &cancel)
+                    .await
+                    .into_iter()
+                    .map(|(_, result)| result.unwrap().0)
+                    .collect::<Vec<_>>()
+            }
+        };
+        let first = response(["call-7", "call-8", "call-9"]).await;
+        assert!(first[0].contains("EPSILON RULES"), "{}", first[0]);
+        assert!(first[1].contains("was not run"), "{}", first[1]);
+        assert!(first[2].contains("was not run"), "{}", first[2]);
+        assert!(!root.join("epsilon").join("a.txt").exists());
+        assert!(!root.join("epsilon").join("b.txt").exists());
+        // The model has the instructions now; the next response's run.
+        let second = response(["call-10", "call-11", "call-12"]).await;
+        assert!(!second[1].contains("was not run"), "{}", second[1]);
+        assert!(root.join("epsilon").join("a.txt").exists());
+        assert!(root.join("epsilon").join("b.txt").exists());
+
+        // The same holds for a repository the model attaches itself, and
+        // for a command that writes there through a redirection.
+        let calls = vec![
+            trouve_providers::ToolCallRequest {
+                id: "call-13".into(),
+                name: "attach_repository".into(),
+                arguments: serde_json::json!({ "name": "zeta", "fetch_latest": false }),
+            },
+            trouve_providers::ToolCallRequest {
+                id: "call-14".into(),
+                name: "shell".into(),
+                arguments: serde_json::json!({ "command": "echo x >zeta/out.txt" }),
+            },
+        ];
+        let explicit = engine
+            .handle_tool_calls_parallel(&live, &thread, 1, &mode, &ctx, calls, &cancel)
+            .await
+            .into_iter()
+            .map(|(_, result)| result.unwrap().0)
+            .collect::<Vec<_>>();
+        assert!(explicit[0].contains("ZETA RULES"), "{}", explicit[0]);
+        assert!(explicit[1].contains("was not run"), "{}", explicit[1]);
+        assert!(!root.join("zeta").join("out.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn pull_requests_of_same_named_repositories_on_two_hosts_stay_apart() {
+        const ENTERPRISE: &str = "github.example.com";
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        let origin = |name: &str, url: &str| {
+            init_engine_test_repo(&directory.join(name));
+            let mut command = std::process::Command::new("git");
+            command
+                .arg("-C")
+                .arg(directory.join(name))
+                .args(["remote", "add", "origin", url]);
+            assert!(
+                trouve_process::output(&mut command)
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        // The same `owner/name` on two hosts; one origin embeds a credential.
+        origin(
+            "widgets",
+            "https://octocat:ghp_synthetic@github.com/acme/widgets.git",
+        );
+        origin(
+            "widgets-ghe",
+            &format!("https://{ENTERPRISE}/acme/widgets.git"),
+        );
+        init_engine_test_repo(&directory.join("notes"));
+        let store = Store::open_in_memory().unwrap();
+        let mut engine = Engine::new(
+            store.clone(),
+            temp.path().join("data"),
+            &Config {
+                local_enabled: Some(false),
+                github_enterprise: vec![crate::config::GithubEnterpriseConfig {
+                    host: ENTERPRISE.into(),
+                    client_id: Some("client-id".into()),
+                }],
+                ..Default::default()
+            },
+        )
+        .with_config_dir(None);
+        // No GitHub account is signed in, whatever this machine's keyring holds.
+        engine.secrets = Arc::new(trouve_providers::secrets::FileStore::new(
+            temp.path().join("secrets.json"),
+        ));
+        let engine = Arc::new(engine);
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+
+        // The credential in an origin URL reaches no client: not with the
+        // catalog and not with a repository's settings.
+        let catalog = engine
+            .workspace_repositories(&workspace.id, None)
+            .await
+            .unwrap();
+        let catalog = serde_json::to_string(&catalog).unwrap();
+        assert!(catalog.contains("github.com/acme/widgets.git"), "{catalog}");
+        assert!(!catalog.contains("ghp_synthetic"), "{catalog}");
+        let settings = engine
+            .update_workspace_repository(
+                &workspace.id,
+                "widgets",
+                &trouve_protocol::UpdateWorkspaceRepositoryRequest {
+                    search_excluded: Some(true),
+                },
+            )
+            .unwrap();
+        let settings = serde_json::to_string(&settings).unwrap();
+        assert!(!settings.contains("ghp_synthetic"), "{settings}");
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                repositories: vec!["notes".into(), "widgets".into(), "widgets-ghe".into()],
+                workspace_id: workspace.id.clone(),
+                idempotency_key: None,
+                title: None,
+                base_ref: None,
+                checkout_ref: None,
+                fetch_latest: false,
+            })
+            .await
+            .unwrap();
+
+        // Both hosts report a pull request #7 from the chat's branch.
+        for (host, local) in [("github.com", "widgets"), (ENTERPRISE, "widgets-ghe")] {
+            let mut pr = projection_pr(7, &workspace.id, &session.branch);
+            pr.host = host.into();
+            pr.url = format!("https://{host}/acme/widgets/pull/7");
+            pr.local_repository = Some(local.into());
+            store
+                .append_event(
+                    Scope::Server,
+                    Event::GithubPullRequestsUpdated {
+                        pull_requests: trouve_protocol::GithubPrList {
+                            viewer: "octocat".into(),
+                            host: host.into(),
+                            prs: vec![pr],
+                        },
+                    },
+                )
+                .unwrap();
+        }
+        // Named by its local repository, each is found on its own host and
+        // in its own worktree.
+        for (local, host) in [("widgets", "github.com"), ("widgets-ghe", ENTERPRISE)] {
+            let (scoped, pr) = engine
+                .projected_session_pr(&session.id, 7, Some(local))
+                .unwrap();
+            assert_eq!(pr.host, host);
+            assert_eq!(scoped.repositories[0].name, local);
+        }
+        // The number alone, or `owner/name`, fits both.
+        for selector in [None, Some("acme/widgets")] {
+            assert!(matches!(
+                engine.projected_session_pr(&session.id, 7, selector),
+                Err(EngineError::BadRequest(_))
+            ));
+        }
+
+        // Listing all of the chat's pull requests leaves out the repository
+        // without a GitHub remote, but a lookup that fails is the answer:
+        // an account that is not signed in must not read as "no pull
+        // requests".
+        assert!(engine.session_prs(&session.id, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn untouched_repositories_follow_their_base_branch() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        init_engine_test_repo(&directory.join("alpha"));
+        init_engine_test_repo(&directory.join("beta"));
+        let store = Store::open_in_memory().unwrap();
+        let engine = Arc::new(
+            Engine::new(
+                store.clone(),
+                temp.path().join("data"),
+                &Config {
+                    local_enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .with_config_dir(None),
+        );
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        let session = engine
+            .create_session(CreateSessionRequest {
+                repositories: vec!["alpha".into(), "beta".into()],
+                workspace_id: workspace.id.clone(),
+                idempotency_key: None,
+                title: None,
+                base_ref: None,
+                checkout_ref: None,
+                fetch_latest: false,
+            })
+            .await
+            .unwrap();
+        let root = PathBuf::from(&session.worktree_path);
+        let thread = engine
+            .create_thread(CreateThreadRequest {
+                session_id: session.id.clone(),
+                title: None,
+                mode: Some("code".into()),
+                model: None,
+                model_options: serde_json::Map::new(),
+                permission_mode: Some(trouve_protocol::PermissionMode::Yolo),
+            })
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        // The base branch of a repository gains a commit in the user's own
+        // checkout, as a pull would bring.
+        let base_gains = |repository: &str, file: &str| {
+            std::fs::write(directory.join(repository).join(file), "upstream\n").unwrap();
+            for args in [
+                &["add", file][..],
+                &[
+                    "-c",
+                    "user.name=trouve test",
+                    "-c",
+                    "user.email=trouve@example.invalid",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "base moves on",
+                ],
+            ] {
+                let mut command = std::process::Command::new("git");
+                command.arg("-C").arg(directory.join(repository)).args(args);
+                assert!(
+                    trouve_process::output(&mut command)
+                        .unwrap()
+                        .status
+                        .success()
+                );
+            }
+        };
+        let refresh = || {
+            let (engine, session, thread_id, cancel) = (
+                engine.clone(),
+                engine.get_session(&session.id).unwrap(),
+                thread.id.clone(),
+                cancel.clone(),
+            );
+            async move {
+                engine
+                    .refresh_untouched_repositories(&session, &thread_id, &cancel)
+                    .await;
+            }
+        };
+
+        // The chat changes alpha and only looks at beta.
+        std::fs::write(root.join("alpha").join("a.txt"), "mine").unwrap();
+        let first = engine
+            .maybe_checkpoint(&session, &thread, 1, &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        base_gains("alpha", "up.txt");
+        base_gains("beta", "new.txt");
+        refresh().await;
+
+        // beta follows its base; alpha, which holds the chat's work, stays.
+        assert!(root.join("beta").join("new.txt").exists());
+        assert!(!root.join("alpha").join("up.txt").exists());
+        let live = engine.get_session(&session.id).unwrap();
+        let section = engine
+            .repository_prompt_section(&live, false)
+            .unwrap()
+            .unwrap();
+        assert!(section.contains("Updated to the latest"), "{section}");
+        assert!(
+            section.contains("`beta`")
+                && !section.contains("because this chat has not changed them: `alpha`")
+        );
+
+        // Following the base is not a change of the chat's: nothing new to
+        // show, nothing to checkpoint.
+        let summary = engine.session_diff_summary(&session.id).await.unwrap();
+        assert_eq!(
+            summary
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha/a.txt"]
+        );
+        let anchored = |checkpoint: &str| {
+            store
+                .checkpoint_commits(checkpoint)
+                .unwrap()
+                .into_iter()
+                .collect::<HashMap<_, _>>()
+        };
+        // alpha's uncommitted work is checkpointed again; beta's entry is
+        // carried forward, because its refreshed snapshot describes it.
+        let second = engine
+            .maybe_checkpoint(&session, &thread, 2, &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(anchored(&second)["beta"], anchored(&first)["beta"]);
+
+        // History moved with it, so undo does not bring the old base back:
+        // beta stays current and clean at every point.
+        let start = store.checkpoint_at(&session.id, 0).unwrap().unwrap();
+        for checkpoint in [start.id.as_str(), first.as_str()] {
+            engine.restore_checkpoint_by_id(checkpoint).await.unwrap();
+            assert!(root.join("beta").join("new.txt").exists(), "{checkpoint}");
+            assert!(
+                !git::has_changes(&root.join("beta")).unwrap(),
+                "{checkpoint}"
+            );
+        }
+        assert!(root.join("alpha").join("a.txt").exists());
+        // The snapshot the history now refers to is anchored in git.
+        let snapshot = anchored(&first)["beta"].clone();
+        let mut command = std::process::Command::new("git");
+        command
+            .arg("-C")
+            .arg(directory.join("beta"))
+            .args(["cat-file", "-e", &snapshot]);
+        assert!(
+            trouve_process::output(&mut command)
+                .unwrap()
+                .status
+                .success()
+        );
+
+        // A repository that is busy elsewhere does not hold the turn up:
+        // the refresh gives up when its time is spent, and the next turn
+        // brings the repository up to date.
+        base_gains("beta", "later.txt");
+        let busy = engine.repository_git_lock(&directory.join("beta"));
+        let held = busy.lock().await;
+        let live = engine.get_session(&session.id).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            engine.refresh_untouched_repositories_within(
+                &live,
+                &thread.id,
+                &cancel,
+                Duration::from_millis(200),
+            ),
+        )
+        .await
+        .expect("the refresh gives up instead of waiting for the repository");
+        assert!(!root.join("beta").join("later.txt").exists());
+        drop(held);
+        refresh().await;
+        assert!(root.join("beta").join("later.txt").exists());
+
+        // While another turn of the chat runs, nothing moves under it. And
+        // a turn that starts while that one is still moving worktrees waits
+        // for it to finish before its own tools can read them.
+        base_gains("beta", "last.txt");
+        engine
+            .active_threads
+            .lock()
+            .unwrap()
+            .insert("th_other".into(), session.id.clone());
+        let gate = engine.repository_refresh_gate(&session.id);
+        let moving = gate.lock().await;
+        let mut starting = Box::pin(refresh());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut starting)
+                .await
+                .is_err(),
+            "the turn started while worktrees were being moved"
+        );
+        drop(moving);
+        starting.await;
+        assert!(!root.join("beta").join("last.txt").exists());
+        engine.active_threads.lock().unwrap().remove("th_other");
+        refresh().await;
+        assert!(root.join("beta").join("last.txt").exists());
+
+        // Once the chat has work in beta, beta is the chat's and no longer
+        // follows its base.
+        std::fs::write(root.join("beta").join("b.txt"), "mine too").unwrap();
+        engine
+            .maybe_checkpoint(&session, &thread, 3, &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        base_gains("beta", "newer.txt");
+        refresh().await;
+        assert!(!root.join("beta").join("newer.txt").exists());
+        let live = engine.get_session(&session.id).unwrap();
+        let section = engine
+            .repository_prompt_section(&live, false)
+            .unwrap()
+            .unwrap();
+        assert!(!section.contains("Updated to the latest"), "{section}");
+    }
+
+    #[tokio::test]
+    async fn replayed_directory_session_creation_completes_its_attachments() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        init_engine_test_repo(&directory.join("alpha"));
+        // A repository with no commit yet cannot be attached.
+        std::fs::create_dir_all(directory.join("beta")).unwrap();
+        let beta_git = |args: &[&str]| {
+            let mut command = std::process::Command::new("git");
+            command.arg("-C").arg(directory.join("beta")).args(args);
+            assert!(
+                trouve_process::output(&mut command)
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        beta_git(&["init", "-q", "-b", "main"]);
+        let engine = Arc::new(
+            Engine::new(
+                Store::open_in_memory().unwrap(),
+                temp.path().join("data"),
+                &Config {
+                    local_enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .with_config_dir(None),
+        );
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        let create = || {
+            engine.create_session(CreateSessionRequest {
+                repositories: vec!["alpha".into(), "beta".into()],
+                workspace_id: workspace.id.clone(),
+                idempotency_key: Some("create-both".into()),
+                title: None,
+                base_ref: None,
+                checkout_ref: None,
+                fetch_latest: false,
+            })
+        };
+        let failed = create().await.unwrap_err().to_string();
+        assert!(failed.contains("attaching beta failed"), "{failed}");
+
+        // The same request again must not report the half-made chat as done.
+        std::fs::write(directory.join("beta").join("README.md"), "beta\n").unwrap();
+        beta_git(&["add", "README.md"]);
+        beta_git(&[
+            "-c",
+            "user.name=trouve test",
+            "-c",
+            "user.email=trouve@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "initial",
+        ]);
+        let session = create().await.unwrap();
+        assert_eq!(
+            session
+                .repositories
+                .iter()
+                .map(|repository| repository.name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "beta"]
+        );
+    }
+
+    #[tokio::test]
+    async fn detached_repositories_keep_their_work_and_follow_branch_renames() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        init_engine_test_repo(&directory.join("alpha"));
+        init_engine_test_repo(&directory.join("beta"));
+        let store = Store::open_in_memory().unwrap();
+        let config = Config {
+            local_enabled: Some(false),
+            derive_branch_name_from_session_title: Some(true),
+            ..Default::default()
+        };
+        let engine = Arc::new(
+            Engine::new(store.clone(), temp.path().join("data"), &config).with_config_dir(None),
+        );
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        let session = engine
+            .create_session(CreateSessionRequest {
+                repositories: vec!["alpha".into(), "beta".into()],
+                workspace_id: workspace.id.clone(),
+                idempotency_key: None,
+                title: None,
+                base_ref: None,
+                checkout_ref: None,
+                fetch_latest: false,
+            })
+            .await
+            .unwrap();
+        let root = PathBuf::from(&session.worktree_path);
+        let short_branch = session.branch.clone();
+        let names = |session: &Session| {
+            session
+                .repositories
+                .iter()
+                .map(|repository| repository.name.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // Work that was never committed or checkpointed survives a detach.
+        std::fs::write(root.join("alpha").join("wip.txt"), "wip").unwrap();
+        // Files git ignores are in no snapshot, so a detach that would
+        // delete them is refused until it is told to discard them.
+        std::fs::write(root.join("alpha").join(".gitignore"), "local.env\n").unwrap();
+        std::fs::write(root.join("alpha").join("local.env"), "secret").unwrap();
+        let refused = engine
+            .detach_session_repository(&session.id, "alpha", false)
+            .await;
+        assert!(
+            matches!(&refused, Err(EngineError::DiscardRequired(message)) if message.contains("local.env")),
+            "{refused:?}"
+        );
+        assert!(root.join("alpha").join("local.env").exists());
+        engine
+            .detach_session_repository(&session.id, "alpha", true)
+            .await
+            .unwrap();
+        assert!(!root.join("alpha").exists());
+        assert_eq!(names(&engine.get_session(&session.id).unwrap()), ["beta"]);
+        assert!(
+            git::list_branches(&directory.join("alpha"))
+                .unwrap()
+                .contains(&short_branch),
+            "the branch stays in the repository"
+        );
+        assert!(!directory.join("alpha").join("wip.txt").exists());
+        assert!(matches!(
+            engine
+                .detach_session_repository(&session.id, "alpha", false)
+                .await,
+            Err(EngineError::NotFound(_))
+        ));
+
+        // A title-derived rename applies to every attached repository; the
+        // detached one catches up when it is attached again.
+        let renamed = engine
+            .update_session_and_rename_branch(
+                &session.id,
+                &UpdateSessionRequest {
+                    title: Some("Change the font".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(renamed.branch.starts_with("trouve/change-the-font-"));
+        assert_eq!(renamed.repositories[0].branch, renamed.branch);
+        let beta_branches = git::list_branches(&directory.join("beta")).unwrap();
+        assert!(beta_branches.contains(&renamed.branch));
+        assert!(!beta_branches.contains(&short_branch));
+
+        let attach_alpha = || {
+            engine.attach_session_repository(
+                &session.id,
+                trouve_protocol::AttachRepositoryRequest {
+                    name: "alpha".into(),
+                    base_ref: None,
+                    fetch_latest: false,
+                },
+            )
+        };
+        let alpha_git = |args: &[&str]| {
+            let mut command = std::process::Command::new("git");
+            command.arg("-C").arg(directory.join("alpha")).args(args);
+            let output = trouve_process::output(&mut command).unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        // A re-attach that fails after renaming the detached branch puts the
+        // name back, so the next attempt still finds the branch and its work.
+        alpha_git(&["checkout", "-q", &short_branch]);
+        assert!(
+            attach_alpha().await.is_err(),
+            "a branch checked out in the user's checkout cannot get a second worktree"
+        );
+        let alpha_branches = git::list_branches(&directory.join("alpha")).unwrap();
+        assert!(alpha_branches.contains(&short_branch), "{alpha_branches:?}");
+        assert!(
+            !alpha_branches.contains(&renamed.branch),
+            "{alpha_branches:?}"
+        );
+        alpha_git(&["checkout", "-q", "main"]);
+        // A detach interrupted after it was recorded leaves the worktree on
+        // disk; attaching finishes that removal first.
+        alpha_git(&[
+            "worktree",
+            "add",
+            "-q",
+            root.join("alpha").to_str().unwrap(),
+            &short_branch,
+        ]);
+        let again = attach_alpha().await.unwrap();
+        assert_eq!(again.branch, renamed.branch);
+        assert_eq!(
+            std::fs::read_to_string(root.join("alpha").join("wip.txt")).unwrap(),
+            "wip",
+            "the detach snapshot is restored"
+        );
+        let alpha_branches = git::list_branches(&directory.join("alpha")).unwrap();
+        assert!(alpha_branches.contains(&renamed.branch));
+        assert!(!alpha_branches.contains(&short_branch));
+        assert_eq!(
+            names(&engine.get_session(&session.id).unwrap()),
+            ["alpha", "beta"]
+        );
+
+        engine
+            .detach_session_repository(&session.id, "beta", false)
+            .await
+            .unwrap();
+        assert!(!root.join("beta").exists());
+        // Deleting the session also cleans a repository it had detached.
+        engine.delete_session(&session.id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while root.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("deleted session root was not removed");
+        for name in ["alpha", "beta"] {
+            let mut command = std::process::Command::new("git");
+            command.arg("-C").arg(directory.join(name)).args([
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/trouve/checkpoints/",
+            ]);
+            let refs =
+                String::from_utf8(trouve_process::output(&mut command).unwrap().stdout).unwrap();
+            assert!(
+                refs.trim().is_empty(),
+                "{name} kept checkpoint refs: {refs}"
+            );
+            // The chat never committed in either repository, so its branch
+            // goes with it instead of staying behind empty.
+            let branches = git::list_branches(&directory.join(name)).unwrap();
+            assert!(
+                !branches.iter().any(|branch| branch.starts_with("trouve/")),
+                "{name} kept {branches:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn workspace_repositories_can_be_excluded_from_search_and_cloning_is_confined() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        init_engine_test_repo(&directory.join("alpha"));
+        init_engine_test_repo(&directory.join("beta"));
+        let store = Store::open_in_memory().unwrap();
+        let engine = Arc::new(Engine::new(
+            store.clone(),
+            temp.path().join("data"),
+            &Config::default(),
+        ));
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+
+        let excluded = engine
+            .update_workspace_repository(
+                &workspace.id,
+                "beta",
+                &trouve_protocol::UpdateWorkspaceRepositoryRequest {
+                    search_excluded: Some(true),
+                },
+            )
+            .unwrap();
+        assert!(excluded.search_excluded);
+        let listed = engine
+            .workspace_repositories(&workspace.id, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            listed
+                .repositories
+                .iter()
+                .map(|repository| (repository.name.as_str(), repository.search_excluded))
+                .collect::<Vec<_>>(),
+            [("alpha", false), ("beta", true)]
+        );
+        assert!(
+            store
+                .events_after(&Scope::Server, 0)
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event.event, Event::WorkspaceRepositoriesChanged { .. }))
+        );
+        assert!(matches!(
+            engine.update_workspace_repository(
+                &workspace.id,
+                "gamma",
+                &trouve_protocol::UpdateWorkspaceRepositoryRequest::default(),
+            ),
+            Err(EngineError::NotFound(_))
+        ));
+
+        // Search validates its request before touching any index.
+        let search = |query: &str, repositories: &[&str]| WorkspaceSearchRequest {
+            query: query.into(),
+            repositories: repositories.iter().map(|name| name.to_string()).collect(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            engine
+                .search_workspace(&workspace.id, search("  ", &[]))
+                .await,
+            Err(EngineError::BadRequest(_))
+        ));
+        assert!(matches!(
+            engine
+                .search_workspace(&workspace.id, search("font", &["gamma"]))
+                .await,
+            Err(EngineError::NotFound(_))
+        ));
+        // An excluded repository is reported, never read, even when named.
+        let results = engine
+            .search_workspace(&workspace.id, search("font", &["beta"]))
+            .await
+            .unwrap();
+        assert!(results.searched.is_empty());
+        assert_eq!(results.excluded, ["beta"]);
+        assert!(results.repositories.is_empty());
+
+        // Cloning only accepts network sources and only creates a new
+        // immediate child of the workspace directory.
+        let clone = |url: &str, name: Option<&str>| trouve_protocol::CloneRepositoryRequest {
+            url: url.into(),
+            name: name.map(str::to_owned),
+        };
+        for (url, name) in [
+            (directory.join("alpha").to_str().unwrap().to_string(), None),
+            ("file:///etc".to_string(), None),
+            ("acme/alpha".to_string(), None),
+            ("acme/widgets".to_string(), Some("../escape")),
+            ("acme/widgets".to_string(), Some("beta")),
+        ] {
+            assert!(
+                matches!(
+                    engine
+                        .clone_workspace_repository(&workspace.id, clone(&url, name))
+                        .await,
+                    Err(EngineError::BadRequest(_))
+                ),
+                "{url} as {name:?}"
+            );
+        }
+        assert!(!temp.path().join("escape").exists());
+        // A clone that fails leaves nothing behind in the workspace
+        // directory: no half-made repository, and the name stays free.
+        let before = crate::workspace::repository_names(&directory).unwrap();
+        assert!(
+            engine
+                .clone_workspace_repository(
+                    &workspace.id,
+                    clone("https://127.0.0.1:1/acme/unreachable.git", None)
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            crate::workspace::repository_names(&directory).unwrap(),
+            before
+        );
+        let leftovers = std::fs::read_dir(&directory)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".trouve-clone-") || name == "unreachable")
+            .collect::<Vec<_>>();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        // A workspace directory with no repository left in it is still one
+        // when the app opens the folder again without saying what it is.
+        let emptied = temp.path().join("emptied");
+        std::fs::create_dir_all(&emptied).unwrap();
+        engine.close_workspace(&workspace.id).unwrap();
+        let registered = engine
+            .register_workspace_directory(emptied.to_str().unwrap(), None)
+            .unwrap();
+        engine.close_workspace(&registered.id).unwrap();
+        let reopened = engine
+            .register_workspace_of_kind(emptied.to_str().unwrap(), None, None)
+            .unwrap();
+        assert_eq!(reopened.id, registered.id);
+        assert_eq!(reopened.kind, WorkspaceKind::Directory);
+    }
+
+    /// Needs the embedding model, which the first search downloads.
+    #[tokio::test]
+    #[ignore = "loads the embedding model; run with TROUVE_E2E=1 -- --ignored"]
+    async fn workspace_search_ranks_the_repository_that_contains_the_code() {
+        if std::env::var("TROUVE_E2E").is_err() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        let commit_file = |repository: &str, path: &str, content: &str| {
+            let root = directory.join(repository);
+            if !root.exists() {
+                init_engine_test_repo(&root);
+            }
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, content).unwrap();
+            for args in [
+                vec!["add", "-A"],
+                vec![
+                    "-c",
+                    "user.name=trouve test",
+                    "-c",
+                    "user.email=trouve@example.invalid",
+                    "commit",
+                    "--quiet",
+                    "-m",
+                    "add",
+                ],
+            ] {
+                let mut command = std::process::Command::new("git");
+                command.arg("-C").arg(&root).args(args);
+                assert!(
+                    trouve_process::output(&mut command)
+                        .unwrap()
+                        .status
+                        .success()
+                );
+            }
+        };
+        commit_file(
+            "hooks",
+            "src/webhook.rs",
+            "/// Verify the HMAC signature GitHub sends with a webhook delivery.\npub fn verify_webhook_signature(secret: &[u8], body: &[u8], header: &str) -> bool {\n    let expected = hmac_sha256(secret, body);\n    constant_time_eq(&expected, header.as_bytes())\n}\n",
+        );
+        commit_file(
+            "site",
+            "src/theme.rs",
+            "/// Typography used by every page of the family site.\npub fn body_font_family() -> &'static str {\n    \"Times New Roman, serif\"\n}\n",
+        );
+        commit_file(
+            "secret",
+            "src/webhook.rs",
+            "pub fn verify_webhook_signature_internal() -> bool {\n    true\n}\n",
+        );
+        let cache = tempfile::tempdir().unwrap();
+        // SAFETY: this ignored test runs alone when requested explicitly.
+        unsafe { std::env::set_var("TROUVE_CACHE_LOCATION", cache.path()) };
+        let engine = Arc::new(Engine::new(
+            Store::open_in_memory().unwrap(),
+            temp.path().join("data"),
+            &Config::default(),
+        ));
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        engine
+            .update_workspace_repository(
+                &workspace.id,
+                "secret",
+                &trouve_protocol::UpdateWorkspaceRepositoryRequest {
+                    search_excluded: Some(true),
+                },
+            )
+            .unwrap();
+
+        let search = |query: &str| WorkspaceSearchRequest {
+            query: query.into(),
+            ..Default::default()
+        };
+        let results = engine
+            .search_workspace(&workspace.id, search("verify webhook signature"))
+            .await
+            .unwrap();
+        assert_eq!(results.searched, ["hooks", "site"]);
+        assert_eq!(results.excluded, ["secret"]);
+        assert_eq!(results.repositories[0].repository, "hooks", "{results:#?}");
+        assert_eq!(
+            results.repositories[0].hits[0].file_path,
+            "hooks/src/webhook.rs"
+        );
+        assert!(results.repositories[0].relevance.is_some());
+        assert_eq!(results.repositories[0].branch.as_deref(), Some("main"));
+        assert!(
+            results
+                .repositories
+                .iter()
+                .all(|repository| repository.repository != "secret")
+        );
+
+        let results = engine
+            .search_workspace(&workspace.id, search("page font family typography"))
+            .await
+            .unwrap();
+        assert_eq!(results.repositories[0].repository, "site", "{results:#?}");
+
+        // Searched repositories report what keeping them indexed costs; an
+        // excluded one was never loaded.
+        let listed = engine
+            .workspace_repositories(&workspace.id, None)
+            .await
+            .unwrap();
+        for repository in &listed.repositories {
+            match repository.name.as_str() {
+                "secret" => assert!(repository.index.is_none()),
+                _ => {
+                    let index = repository.index.expect("searched repository is indexed");
+                    assert_eq!(index.indexed_files, 1);
+                    assert!(index.chunks >= 1 && index.memory_bytes > 0);
+                }
+            }
+        }
+    }
+
+    /// Clones a small public repository from GitHub.
+    #[tokio::test]
+    #[ignore = "needs network; run with TROUVE_E2E=1 -- --ignored"]
+    async fn cloning_adds_a_repository_to_the_workspace_directory() {
+        if std::env::var("TROUVE_E2E").is_err() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        init_engine_test_repo(&directory.join("alpha"));
+        let store = Store::open_in_memory().unwrap();
+        let engine = Arc::new(Engine::new(
+            store.clone(),
+            temp.path().join("data"),
+            &Config::default(),
+        ));
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        let cloned = engine
+            .clone_workspace_repository(
+                &workspace.id,
+                trouve_protocol::CloneRepositoryRequest {
+                    url: "https://github.com/octocat/Hello-World.git".into(),
+                    name: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(cloned.name, "Hello-World");
+        assert!(directory.join("Hello-World").join(".git").exists());
+        assert_eq!(
+            cloned
+                .remote
+                .map(|remote| format!("{}/{}", remote.owner, remote.name)),
+            Some("octocat/Hello-World".into())
+        );
+        // The clone is announced, and a second clone of it is refused.
+        assert!(
+            store
+                .events_after(&Scope::Server, 0)
+                .unwrap()
+                .iter()
+                .any(|event| matches!(event.event, Event::WorkspaceRepositoriesChanged { .. }))
+        );
+        assert!(matches!(
+            engine
+                .clone_workspace_repository(
+                    &workspace.id,
+                    trouve_protocol::CloneRepositoryRequest {
+                        url: "octocat/Hello-World".into(),
+                        name: None,
+                    },
+                )
+                .await,
+            Err(EngineError::BadRequest(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn failed_session_creation_rolls_back_worktree_branch_and_database_rows() {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
@@ -25839,6 +28958,7 @@ mod tests {
 
         let error = engine
             .create_session(CreateSessionRequest {
+                repositories: Vec::new(),
                 workspace_id: workspace.id.clone(),
                 idempotency_key: None,
                 title: Some("Must roll back".into()),
@@ -25893,6 +29013,7 @@ mod tests {
 
     fn session_probe_request(workspace: &Workspace) -> CreateSessionRequest {
         CreateSessionRequest {
+            repositories: Vec::new(),
             workspace_id: workspace.id.clone(),
             idempotency_key: None,
             title: Some("Executor boundary".into()),
@@ -25976,6 +29097,7 @@ mod tests {
             .register_workspace(repository.to_str().unwrap(), None)
             .unwrap();
         let request = CreateSessionRequest {
+            repositories: Vec::new(),
             workspace_id: workspace.id.clone(),
             idempotency_key: Some("closed-workspace-replay".into()),
             title: Some("closed workspace replay".into()),
@@ -26247,6 +29369,7 @@ mod tests {
             path: temp.path().to_string_lossy().into_owned(),
         };
         let session = Session {
+            repositories: Vec::new(),
             id: "se_spawn_cancel".into(),
             workspace_id: workspace.id.clone(),
             title: "spawn cancel".into(),
@@ -26329,6 +29452,7 @@ mod tests {
             path: temp.path().to_string_lossy().into_owned(),
         };
         let session = Session {
+            repositories: Vec::new(),
             id: "se_cancel_cascade".into(),
             workspace_id: workspace.id.clone(),
             title: "cancel cascade".into(),
@@ -26431,6 +29555,7 @@ mod tests {
             path: temp.path().to_string_lossy().into_owned(),
         };
         let session = Session {
+            repositories: Vec::new(),
             id: format!("se_await_{tag}"),
             workspace_id: workspace.id.clone(),
             title: "await subagents".into(),
@@ -26956,6 +30081,7 @@ mod tests {
             path: temp.path().to_string_lossy().into_owned(),
         };
         let session = Session {
+            repositories: Vec::new(),
             id: "se_attachment_cleanup".into(),
             workspace_id: workspace.id.clone(),
             title: "attachments".into(),
@@ -27124,6 +30250,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_flaky_title".into(),
             workspace_id: workspace.id,
             title: "New Session".into(),
@@ -27213,6 +30340,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_routed_title".into(),
             workspace_id: workspace.id,
             title: "New Session".into(),
@@ -27273,6 +30401,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_title".into(),
             workspace_id: workspace.id,
             title: "New Session".into(),
@@ -27456,6 +30585,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_fast_accept".into(),
             workspace_id: workspace.id.clone(),
             title: "Fast acceptance".into(),
@@ -27529,6 +30659,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_fast_queue".into(),
             workspace_id: workspace.id.clone(),
             title: "Fast queue".into(),
@@ -27607,6 +30738,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_cancel_question".into(),
             workspace_id: workspace.id.clone(),
             title: "Cancel question".into(),
@@ -27706,6 +30838,7 @@ mod tests {
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_collaborator".into(),
             workspace_id: workspace.id.clone(),
             title: "Native collaborators".into(),
@@ -28776,6 +31909,7 @@ default_permission_mode = "ask"
             host: "github.com".into(),
             repository: "acme/widgets".into(),
             workspace_id: workspace_id.into(),
+            local_repository: None,
             number,
             url: format!("https://github.com/acme/widgets/pull/{number}"),
             title: format!("Pull request {number}"),
@@ -28795,6 +31929,59 @@ default_permission_mode = "ask"
             merge_state_status: None,
             merged_at: None,
         }
+    }
+
+    #[test]
+    fn a_session_across_repositories_lists_only_its_attached_repositories_pull_requests() {
+        let branch = "trouve/abc123";
+        let session = Session {
+            repositories: vec![trouve_protocol::SessionRepository {
+                name: "alpha".into(),
+                repository_path: "/git/alpha".into(),
+                worktree_path: "/sessions/se_1/alpha".into(),
+                branch: branch.into(),
+                base_ref: "main".into(),
+            }],
+            id: "se_1".into(),
+            workspace_id: "ws_directory".into(),
+            title: "Across".into(),
+            branch: branch.into(),
+            worktree_path: "/sessions/se_1".into(),
+            base_ref: String::new(),
+            archived: false,
+            active: false,
+            created_at: chrono::Utc::now(),
+        };
+        let pull = |number: u64, workspace_id: &str, local: Option<&str>| {
+            let mut pr = projection_pr(number, workspace_id, branch);
+            pr.local_repository = local.map(str::to_owned);
+            pr
+        };
+        let candidates = [
+            pull(1, "ws_directory", Some("alpha")),
+            // Same branch name in a repository this chat never attached, or
+            // has detached: it could be listed but not opened.
+            pull(2, "ws_directory", Some("beta")),
+            // Same branch, but it does not say which repository of the
+            // directory it is in: the workspace id alone does not make it
+            // this chat's.
+            pull(3, "ws_directory", None),
+            // The attached checkout is also registered as its own workspace.
+            pull(4, "ws_alpha_alone", Some("alpha")),
+            // Recorded as this chat's, but its repository is detached now.
+            pull(5, "ws_directory", Some("beta")),
+        ];
+        let linked = HashSet::from([candidates[4].url.to_ascii_lowercase()]);
+        let listed = Engine::project_session_pr_candidates(
+            &candidates,
+            &session,
+            &HashSet::from(["ws_directory".to_string()]),
+            &linked,
+        );
+        assert_eq!(
+            listed.iter().map(|pr| pr.number).collect::<Vec<_>>(),
+            [4, 1]
+        );
     }
 
     #[test]
@@ -28923,6 +32110,7 @@ default_permission_mode = "ask"
     #[test]
     fn pr_verification_nominations_are_bounded_per_creator_call() {
         let session = Session {
+            repositories: Vec::new(),
             id: "se_bounded_prs".into(),
             workspace_id: "ws".into(),
             title: "Bounded PRs".into(),
@@ -29483,6 +32671,7 @@ default_permission_mode = "ask"
             })
             .unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_projection".into(),
             workspace_id: "ws_projection".into(),
             title: "Projection".into(),
@@ -30501,6 +33690,142 @@ default_permission_mode = "ask"
         assert_eq!(evidence.successful_tool_args.len(), 3);
     }
 
+    fn init_workspace_repository(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+        let mut init = std::process::Command::new("git");
+        init.args(["init", "--quiet", "-b", "main"]).arg(path);
+        assert!(trouve_process::output(&mut init).unwrap().status.success());
+    }
+
+    #[tokio::test]
+    async fn workspace_directory_lists_child_repositories_and_announces_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("git");
+        init_workspace_repository(&directory.join("alpha"));
+        init_workspace_repository(&directory.join("beta"));
+        std::fs::create_dir_all(directory.join("notes")).unwrap();
+
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let engine = Engine::new(store.clone(), data.path().to_path_buf(), &Config::default());
+
+        // A repository is not a workspace directory, and vice versa.
+        assert!(matches!(
+            engine.register_workspace_directory(directory.join("alpha").to_str().unwrap(), None),
+            Err(EngineError::BadRequest(_))
+        ));
+        assert!(matches!(
+            engine.register_workspace(directory.to_str().unwrap(), None),
+            Err(EngineError::BadRequest(_))
+        ));
+
+        let workspace = engine
+            .register_workspace_of_kind(
+                directory.to_str().unwrap(),
+                None,
+                Some(WorkspaceKind::Directory),
+            )
+            .unwrap();
+        assert_eq!(workspace.kind, WorkspaceKind::Directory);
+        assert_eq!(workspace.name, "git");
+        let listed = engine.list_workspaces().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].kind, WorkspaceKind::Directory);
+
+        // Without an explicit kind the folder decides: one that holds
+        // repositories is the workspace directory, a repository is itself.
+        let detected = engine
+            .register_workspace_of_kind(directory.to_str().unwrap(), None, None)
+            .unwrap();
+        assert_eq!(
+            (detected.id.as_str(), detected.kind),
+            (workspace.id.as_str(), WorkspaceKind::Directory)
+        );
+        let nested = engine
+            .register_workspace_of_kind(directory.join("alpha").to_str().unwrap(), None, None)
+            .unwrap();
+        assert_eq!(nested.kind, WorkspaceKind::Repository);
+        engine.close_workspace(&nested.id).unwrap();
+        assert!(matches!(
+            engine.register_workspace_of_kind(
+                directory.join("notes").to_str().unwrap(),
+                None,
+                None
+            ),
+            Err(EngineError::BadRequest(_))
+        ));
+
+        // Registering it again is idempotent; a second directory is refused.
+        let again = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        assert_eq!(again.id, workspace.id);
+        let other = root.path().join("other-git");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(matches!(
+            engine.register_workspace_directory(other.to_str().unwrap(), None),
+            Err(EngineError::Conflict(_))
+        ));
+
+        let names = |list: &WorkspaceRepositoryList| {
+            list.repositories
+                .iter()
+                .map(|repository| repository.name.clone())
+                .collect::<Vec<_>>()
+        };
+        let repositories = engine
+            .workspace_repositories(&workspace.id, None)
+            .await
+            .unwrap();
+        assert_eq!(names(&repositories), ["alpha", "beta"]);
+        let matched = engine
+            .workspace_repositories(&workspace.id, Some("BET"))
+            .await
+            .unwrap();
+        assert_eq!(names(&matched), ["beta"]);
+
+        let changes = |store: &Store| {
+            store
+                .events_after(&Scope::Server, 0)
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event.event, Event::WorkspaceRepositoriesChanged { .. }))
+                .count()
+        };
+        assert_eq!(changes(&store), 0, "an unchanged directory is not a change");
+
+        init_workspace_repository(&directory.join("gamma"));
+        let repositories = engine
+            .workspace_repositories(&workspace.id, None)
+            .await
+            .unwrap();
+        assert_eq!(names(&repositories), ["alpha", "beta", "gamma"]);
+        assert_eq!(changes(&store), 1);
+        engine
+            .workspace_repositories(&workspace.id, None)
+            .await
+            .unwrap();
+        assert_eq!(changes(&store), 1, "the change is announced once");
+
+        // Registering the open directory again does not swallow a change
+        // made since the last listing.
+        init_workspace_repository(&directory.join("delta"));
+        engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        engine
+            .workspace_repositories(&workspace.id, None)
+            .await
+            .unwrap();
+        assert_eq!(changes(&store), 2);
+
+        // The directory itself has no branches.
+        assert!(matches!(
+            engine.workspace_branches(&workspace.id).await,
+            Err(EngineError::BadRequest(_))
+        ));
+    }
+
     #[test]
     fn workspace_list_items_cache_normalized_remote_identity() {
         let first_directory = tempfile::tempdir().unwrap();
@@ -30741,6 +34066,7 @@ default_permission_mode = "ask"
                     path: workspace.path.clone(),
                     repository_key: Some("remote:github.com/acme/widgets".into()),
                     repository_name: Some("widgets".into()),
+                    kind: WorkspaceKind::Repository,
                 },
                 refreshed_at: Instant::now() - WORKSPACE_LIST_CACHE_TTL,
             },
@@ -30767,6 +34093,7 @@ default_permission_mode = "ask"
                                 path: workspace.path,
                                 repository_key: Some("remote:github.com/acme/widgets".into()),
                                 repository_name: Some("widgets".into()),
+                                kind: WorkspaceKind::Repository,
                             }
                         },
                     )
@@ -30921,6 +34248,7 @@ default_permission_mode = "ask"
         let session = engine
             .create_review_session(
                 CreateSessionRequest {
+                    repositories: Vec::new(),
                     workspace_id: workspace.id.clone(),
                     idempotency_key: None,
                     title: Some("provisional review".into()),
@@ -30981,6 +34309,7 @@ default_permission_mode = "ask"
         let error = engine
             .create_review_session(
                 CreateSessionRequest {
+                    repositories: Vec::new(),
                     workspace_id: workspace.id,
                     idempotency_key: None,
                     title: Some("cancelled review session".into()),
@@ -31069,6 +34398,7 @@ default_permission_mode = "ask"
         let error = engine
             .create_review_session(
                 CreateSessionRequest {
+                    repositories: Vec::new(),
                     workspace_id: workspace.id,
                     idempotency_key: None,
                     title: Some("racing review cancellation".into()),
@@ -31208,6 +34538,7 @@ default_permission_mode = "ask"
             .unwrap();
         let session = engine
             .create_session(CreateSessionRequest {
+                repositories: Vec::new(),
                 workspace_id: workspace.id.clone(),
                 idempotency_key: None,
                 title: Some("independent work".into()),
@@ -31642,6 +34973,7 @@ default_permission_mode = "ask"
             .unwrap();
         let workspace_id = workspace.id.clone();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_terminal_archive".into(),
             workspace_id: workspace_id.clone(),
             title: "terminal archive".into(),
@@ -31850,6 +35182,7 @@ default_permission_mode = "ask"
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_todo".into(),
             workspace_id: workspace.id.clone(),
             title: "todo".into(),
@@ -33489,6 +36822,7 @@ default_permission_mode = "ask"
             &Config::default(),
         ));
         let session = Session {
+            repositories: Vec::new(),
             id: "se_no_tools_approval".into(),
             workspace_id: "ws_no_tools_approval".into(),
             title: "No-tools approval".into(),
@@ -33558,6 +36892,7 @@ default_permission_mode = "ask"
             &Config::default(),
         ));
         let session = Session {
+            repositories: Vec::new(),
             id: "se_vendor_lane".into(),
             workspace_id: "ws_vendor_lane".into(),
             title: "Vendor lane".into(),
@@ -33623,6 +36958,7 @@ default_permission_mode = "ask"
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_cancel_tool".into(),
             workspace_id: workspace.id.clone(),
             title: "Cancel tool".into(),
@@ -33799,6 +37135,7 @@ default_permission_mode = "ask"
         };
         store.insert_workspace(&workspace).unwrap();
         let session = Session {
+            repositories: Vec::new(),
             id: "se_parallel_tools".into(),
             workspace_id: workspace.id.clone(),
             title: "Parallel tools".into(),
