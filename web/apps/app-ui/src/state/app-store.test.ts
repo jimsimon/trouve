@@ -97,7 +97,9 @@ describe("session pull requests across repositories", () => {
       pullRequest(1, { workspace_id: "ws_directory", local_repository: "alpha" }),
       // The same branch name in a repository this chat never attached.
       pullRequest(2, { workspace_id: "ws_directory", local_repository: "beta" }),
-      // A server that does not name the repository cannot be judged.
+      // The same branch, but it does not say which repository of the
+      // directory it is in: the workspace id alone does not make it this
+      // chat's.
       pullRequest(3, { workspace_id: "ws_directory" }),
       // The attached checkout is also registered as its own workspace.
       pullRequest(4, { workspace_id: "ws_alpha_alone", local_repository: "alpha" }),
@@ -110,7 +112,16 @@ describe("session pull requests across repositories", () => {
       list(prs),
       known,
     );
-    expect(across.map((pr) => pr.number)).toEqual([4, 3, 1]);
+    expect(across.map((pr) => pr.number)).toEqual([4, 1]);
+
+    // With its last repository detached the chat has none, also not the
+    // ones it recorded while that repository was attached.
+    const detached = projectSessionPullRequests(
+      { workspaceId: "ws_directory", branch, repositories: [] },
+      list(prs),
+      [pullRequest(1, { workspace_id: "ws_directory", local_repository: "alpha" })],
+    );
+    expect(detached).toEqual([]);
 
     // A chat that is one repository is unchanged: workspace and branch decide.
     const single = projectSessionPullRequests(

@@ -18,6 +18,17 @@ pub(super) fn session_repository(mount: &SessionMount) -> SessionRepository {
 }
 
 impl Engine {
+    /// The gate a session's turn-start refresh holds while it moves
+    /// worktrees.
+    pub(super) fn repository_refresh_gate(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut gates = self.repository_refresh_gates.lock().unwrap();
+        gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+        gates
+            .entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     /// Serialize git operations that touch one repository's shared state
     /// (fetch, `worktree add`, branch creation) across every session, so
     /// concurrent chats attaching the same repository do not race.
@@ -816,17 +827,32 @@ impl Engine {
             .remove(&session.id);
         // Files must not change under anything that is reading them: another
         // turn of this chat, or a background job it left running.
-        let in_use = || {
+        let other_turn = || {
             self.active_threads
                 .lock()
                 .unwrap()
                 .iter()
                 .any(|(thread, active)| *active == session.id && thread != thread_id)
+        };
+        let in_use = || {
+            other_turn()
                 || !self
                     .executor
                     .running_background_jobs(Path::new(&session.worktree_path))
                     .is_empty()
         };
+        let moving = self.repository_refresh_gate(&session.id);
+        if other_turn() {
+            // That turn may be moving worktrees right now, having looked
+            // before this one began. This turn's tools must not read them
+            // half way, so it waits for that to end; it moves nothing.
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                _ = moving.lock() => {}
+            }
+            return;
+        }
         if in_use() {
             return;
         }
@@ -910,6 +936,10 @@ impl Engine {
             permit = self.tool_mutation_permit(&session.id) => permit,
             _ = tokio::time::sleep_until(deadline) => return,
         };
+        // From here to the end no other turn gets past its own start: one
+        // that began before this point is seen below, one that begins after
+        // it waits above.
+        let _moving = moving.lock().await;
         if in_use() {
             return;
         }

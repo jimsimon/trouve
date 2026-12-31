@@ -3780,6 +3780,9 @@ pub struct Engine {
     /// When each repository's base was last fetched to refresh a worktree,
     /// so consecutive turns do not each wait on the network.
     repository_refresh_fetches: Mutex<HashMap<String, Instant>>,
+    /// Per session, held while a turn-start refresh moves worktrees. A turn
+    /// that starts meanwhile passes through it before its tools can read.
+    repository_refresh_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Per thread, while the calls of one model response run: repositories
     /// attached for one of them whose instructions the model gets with that
     /// response's results, and so has not read yet.
@@ -4451,6 +4454,7 @@ impl Engine {
             repository_git_locks: Mutex::new(HashMap::new()),
             github_discovery: Mutex::new(workspace_search::GithubDiscovery::default()),
             repository_refresh_fetches: Mutex::new(HashMap::new()),
+            repository_refresh_gates: Mutex::new(HashMap::new()),
             unread_repository_instructions: Mutex::new(HashMap::new()),
             refreshed_repositories: Mutex::new(HashMap::new()),
             session_mount_names: Mutex::new(HashMap::new()),
@@ -10502,11 +10506,12 @@ impl Engine {
         workspace_ids: &HashSet<String>,
         linked_urls: &HashSet<String>,
     ) -> Vec<trouve_protocol::PrInfo> {
-        // A session across repositories only has the pull requests of the
-        // repositories it has attached. One in a repository it never
-        // attached, or has detached, could be listed but not opened. A
-        // snapshot written before pull requests named their local
-        // repository cannot be judged and is kept.
+        // A session across repositories has the pull requests of the
+        // repositories it has attached and no others. Its workspace id
+        // stands for every repository of the directory, so a pull request
+        // counts only when it names one that is attached: one in a
+        // repository the session never attached, or has detached, could be
+        // listed but not opened.
         let attached = session
             .repositories
             .iter()
@@ -10522,17 +10527,12 @@ impl Engine {
             attached.as_ref().is_none_or(|attached| {
                 pr.local_repository
                     .as_deref()
-                    .is_none_or(|name| attached.contains(name))
+                    .is_some_and(|name| attached.contains(name))
             })
         };
         let on_session_branch = |pr: &trouve_protocol::PrInfo| {
             pr.head == session.branch
-                && (workspace_ids.contains(&pr.workspace_id)
-                    || attached.as_ref().is_some_and(|attached| {
-                        pr.local_repository
-                            .as_deref()
-                            .is_some_and(|name| attached.contains(name))
-                    }))
+                && (attached.is_some() || workspace_ids.contains(&pr.workspace_id))
         };
         let mut seen = HashSet::new();
         let mut prs = candidates
@@ -27994,6 +27994,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pull_requests_of_same_named_repositories_on_two_hosts_stay_apart() {
+        const ENTERPRISE: &str = "github.example.com";
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("git");
+        let origin = |name: &str, url: &str| {
+            init_engine_test_repo(&directory.join(name));
+            let mut command = std::process::Command::new("git");
+            command
+                .arg("-C")
+                .arg(directory.join(name))
+                .args(["remote", "add", "origin", url]);
+            assert!(
+                trouve_process::output(&mut command)
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        };
+        // The same `owner/name` on two hosts; one origin embeds a credential.
+        origin(
+            "widgets",
+            "https://octocat:ghp_synthetic@github.com/acme/widgets.git",
+        );
+        origin(
+            "widgets-ghe",
+            &format!("https://{ENTERPRISE}/acme/widgets.git"),
+        );
+        init_engine_test_repo(&directory.join("notes"));
+        let store = Store::open_in_memory().unwrap();
+        let mut engine = Engine::new(
+            store.clone(),
+            temp.path().join("data"),
+            &Config {
+                local_enabled: Some(false),
+                github_enterprise: vec![crate::config::GithubEnterpriseConfig {
+                    host: ENTERPRISE.into(),
+                    client_id: Some("client-id".into()),
+                }],
+                ..Default::default()
+            },
+        )
+        .with_config_dir(None);
+        // No GitHub account is signed in, whatever this machine's keyring holds.
+        engine.secrets = Arc::new(trouve_providers::secrets::FileStore::new(
+            temp.path().join("secrets.json"),
+        ));
+        let engine = Arc::new(engine);
+        let workspace = engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+
+        // The credential in an origin URL reaches no client: not with the
+        // catalog and not with a repository's settings.
+        let catalog = engine
+            .workspace_repositories(&workspace.id, None)
+            .await
+            .unwrap();
+        let catalog = serde_json::to_string(&catalog).unwrap();
+        assert!(catalog.contains("github.com/acme/widgets.git"), "{catalog}");
+        assert!(!catalog.contains("ghp_synthetic"), "{catalog}");
+        let settings = engine
+            .update_workspace_repository(
+                &workspace.id,
+                "widgets",
+                &trouve_protocol::UpdateWorkspaceRepositoryRequest {
+                    search_excluded: Some(true),
+                },
+            )
+            .unwrap();
+        let settings = serde_json::to_string(&settings).unwrap();
+        assert!(!settings.contains("ghp_synthetic"), "{settings}");
+
+        let session = engine
+            .create_session(CreateSessionRequest {
+                repositories: vec!["notes".into(), "widgets".into(), "widgets-ghe".into()],
+                workspace_id: workspace.id.clone(),
+                idempotency_key: None,
+                title: None,
+                base_ref: None,
+                checkout_ref: None,
+                fetch_latest: false,
+            })
+            .await
+            .unwrap();
+
+        // Both hosts report a pull request #7 from the chat's branch.
+        for (host, local) in [("github.com", "widgets"), (ENTERPRISE, "widgets-ghe")] {
+            let mut pr = projection_pr(7, &workspace.id, &session.branch);
+            pr.host = host.into();
+            pr.url = format!("https://{host}/acme/widgets/pull/7");
+            pr.local_repository = Some(local.into());
+            store
+                .append_event(
+                    Scope::Server,
+                    Event::GithubPullRequestsUpdated {
+                        pull_requests: trouve_protocol::GithubPrList {
+                            viewer: "octocat".into(),
+                            host: host.into(),
+                            prs: vec![pr],
+                        },
+                    },
+                )
+                .unwrap();
+        }
+        // Named by its local repository, each is found on its own host and
+        // in its own worktree.
+        for (local, host) in [("widgets", "github.com"), ("widgets-ghe", ENTERPRISE)] {
+            let (scoped, pr) = engine
+                .projected_session_pr(&session.id, 7, Some(local))
+                .unwrap();
+            assert_eq!(pr.host, host);
+            assert_eq!(scoped.repositories[0].name, local);
+        }
+        // The number alone, or `owner/name`, fits both.
+        for selector in [None, Some("acme/widgets")] {
+            assert!(matches!(
+                engine.projected_session_pr(&session.id, 7, selector),
+                Err(EngineError::BadRequest(_))
+            ));
+        }
+
+        // Listing all of the chat's pull requests leaves out the repository
+        // without a GitHub remote, but a lookup that fails is the answer:
+        // an account that is not signed in must not read as "no pull
+        // requests".
+        assert!(engine.session_prs(&session.id, None).await.is_err());
+    }
+
+    #[tokio::test]
     async fn untouched_repositories_follow_their_base_branch() {
         let temp = tempfile::tempdir().unwrap();
         let directory = temp.path().join("git");
@@ -28179,6 +28308,31 @@ mod tests {
         drop(held);
         refresh().await;
         assert!(root.join("beta").join("later.txt").exists());
+
+        // While another turn of the chat runs, nothing moves under it. And
+        // a turn that starts while that one is still moving worktrees waits
+        // for it to finish before its own tools can read them.
+        base_gains("beta", "last.txt");
+        engine
+            .active_threads
+            .lock()
+            .unwrap()
+            .insert("th_other".into(), session.id.clone());
+        let gate = engine.repository_refresh_gate(&session.id);
+        let moving = gate.lock().await;
+        let mut starting = Box::pin(refresh());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut starting)
+                .await
+                .is_err(),
+            "the turn started while worktrees were being moved"
+        );
+        drop(moving);
+        starting.await;
+        assert!(!root.join("beta").join("last.txt").exists());
+        engine.active_threads.lock().unwrap().remove("th_other");
+        refresh().await;
+        assert!(root.join("beta").join("last.txt").exists());
 
         // Once the chat has work in beta, beta is the chat's and no longer
         // follows its base.
@@ -31808,7 +31962,9 @@ default_permission_mode = "ask"
             // Same branch name in a repository this chat never attached, or
             // has detached: it could be listed but not opened.
             pull(2, "ws_directory", Some("beta")),
-            // Written before pull requests named their repository.
+            // Same branch, but it does not say which repository of the
+            // directory it is in: the workspace id alone does not make it
+            // this chat's.
             pull(3, "ws_directory", None),
             // The attached checkout is also registered as its own workspace.
             pull(4, "ws_alpha_alone", Some("alpha")),
@@ -31824,7 +31980,7 @@ default_permission_mode = "ask"
         );
         assert_eq!(
             listed.iter().map(|pr| pr.number).collect::<Vec<_>>(),
-            [4, 3, 1]
+            [4, 1]
         );
     }
 

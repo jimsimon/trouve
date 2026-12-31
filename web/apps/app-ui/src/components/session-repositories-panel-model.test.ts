@@ -122,5 +122,12 @@ describe("detaching with ignored files", () => {
   it("describes the confirmation and focuses the action that deletes nothing", () => {
     expect(source).toContain('aria-describedby="discard-prompt-message"');
     expect(source).toContain('querySelector<HTMLButtonElement>("[data-discard-safe]")?.focus()');
+    // When it closes, focus returns to the repository it was about, once
+    // that row's controls are enabled again.
+    expect(source).toContain("this.#returnFocusTo = closed.name;");
+    expect(source).toMatch(
+      /if \(name === "" \|\| this\.#busy !== "" \|\| this\.#loading\) return;/u,
+    );
+    expect(source).toContain("data-repository=${row.name}");
   });
 });

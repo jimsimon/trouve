@@ -116,7 +116,7 @@ describe("session pull-request workspace", () => {
   it("does not bring back cached pull requests of a detached repository", () => {
     expect(source).toContain("if (!this.#acrossRepositories()) return this.#prs;");
     expect(source).toContain(
-      'typeof pr.local_repository !== "string" || attached.has(pr.local_repository)',
+      'typeof pr.local_repository === "string" && attached.has(pr.local_repository)',
     );
   });
 

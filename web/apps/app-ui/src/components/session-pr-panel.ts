@@ -1423,7 +1423,7 @@ export class TrouveSessionPrPanel extends withSignalTracking(LitElement) {
     if (!this.#acrossRepositories()) return this.#prs;
     const attached = new Set(this.#attachedRepositories());
     return this.#prs.filter((pr) =>
-      typeof pr.local_repository !== "string" || attached.has(pr.local_repository)
+      typeof pr.local_repository === "string" && attached.has(pr.local_repository)
     );
   }
 

@@ -188,20 +188,17 @@ export const projectSessionPullRequests = (
   const attached = session.repositories === undefined
     ? undefined
     : new Set(session.repositories);
-  // A pull request in a repository the chat never attached, or has
-  // detached, could be listed but not opened. One whose repository the
-  // server did not name cannot be judged and is kept.
+  // A chat across repositories has the pull requests of the repositories
+  // it has attached and no others. Its workspace id stands for every
+  // repository of the directory, so a pull request counts only when it
+  // names one that is attached: one in a repository the chat never
+  // attached, or has detached, could be listed but not opened.
   const inAttachedRepository = (pr: ProtocolPrInfo): boolean =>
     attached === undefined
-    || pr.local_repository === undefined
-    || pr.local_repository === null
-    || attached.has(pr.local_repository);
+    || (typeof pr.local_repository === "string" && attached.has(pr.local_repository));
   const onSessionBranch = (pr: ProtocolPrInfo): boolean =>
     pr.head === session.branch
-    && (pr.workspace_id === session.workspaceId
-      || (attached !== undefined
-        && typeof pr.local_repository === "string"
-        && attached.has(pr.local_repository)));
+    && (attached !== undefined || pr.workspace_id === session.workspaceId);
   const projected: ProtocolPrInfo[] = [];
   for (const pr of lists.flatMap((list) => list.prs)) {
     if (!inAttachedRepository(pr)) continue;

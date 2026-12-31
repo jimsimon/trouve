@@ -73,7 +73,10 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
 
   #loadedKey = "";
   #loadedSessionId = "";
-  #focusedDiscardPrompt: object | undefined;
+  #focusedDiscardPrompt: { readonly name: string } | undefined;
+  /** Repository whose row takes focus once its controls are enabled again,
+   * after the confirmation about it closed. */
+  #returnFocusTo = "";
   #loadError = "";
   /** A detach the server refused because it would delete git-ignored files,
    * with the chat it was for: confirming acts on that chat and no other. */
@@ -121,11 +124,17 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
     // deletes nothing, so it cannot be missed or triggered by accident.
     const prompt = this.#discardPrompt;
     if (prompt !== this.#focusedDiscardPrompt) {
+      const closed = this.#focusedDiscardPrompt;
       this.#focusedDiscardPrompt = prompt;
       if (prompt !== undefined) {
         this.renderRoot.querySelector<HTMLButtonElement>("[data-discard-safe]")?.focus();
+      } else if (closed !== undefined) {
+        // The buttons that held focus are gone with the confirmation; it
+        // goes back to the repository the confirmation was about.
+        this.#returnFocusTo = closed.name;
       }
     }
+    this.#restoreRowFocus();
     // Reload when the chat changes or its attached set changes elsewhere
     // (for example the agent attached a repository during a turn).
     const session = this.#session();
@@ -142,6 +151,8 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
       this.#attached = [];
       this.#searchResults = undefined;
       this.#discardPrompt = undefined;
+      this.#focusedDiscardPrompt = undefined;
+      this.#returnFocusTo = "";
       this.#loadError = "";
       this.#notice = "";
       this.requestUpdate();
@@ -206,6 +217,17 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
       const attached = await services.protocol.attachSessionRepository(sessionId, { name });
       return `${attached.name} is attached on ${attached.branch}.`;
     }, `${name} could not be attached.`);
+  }
+
+  #restoreRowFocus(): void {
+    const name = this.#returnFocusTo;
+    // Row controls are disabled while a request or a reload runs.
+    if (name === "" || this.#busy !== "" || this.#loading) return;
+    this.#returnFocusTo = "";
+    [...this.renderRoot.querySelectorAll<HTMLElement>("li[data-repository]")]
+      .find((row) => row.dataset.repository === name)
+      ?.querySelector<HTMLButtonElement>("button:not([disabled])")
+      ?.focus();
   }
 
   #detach(name: string, discardIgnored = false, forSessionId?: string): Promise<void> {
@@ -441,7 +463,7 @@ export class TrouveSessionRepositoriesPanel extends withSignalTracking(LitElemen
     // Rows are stale while a load is in flight, so nothing acts on them.
     const busy = this.#busy !== "" || this.#loading;
     return html`
-      <li class=${row.attached ? "repository attached" : "repository"}>
+      <li class=${row.attached ? "repository attached" : "repository"} data-repository=${row.name}>
         <span class="repository-copy">
           <strong>${row.name}</strong>
           <span>${row.attached

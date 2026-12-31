@@ -210,13 +210,22 @@ fn search_targets(
             repo: resolve_repo(ctx, args)?,
         }]);
     };
-    // `alpha`, `alpha/` and `./alpha` are the same directory.
+    // `alpha`, `alpha/`, `./alpha` and `<session root>/alpha` are the same
+    // directory.
+    let root = ctx.worktree.to_string_lossy();
+    let below_root = |path: &str| -> String {
+        path.strip_prefix(root.as_ref())
+            .filter(|below| below.is_empty() || below.starts_with('/'))
+            .map_or(path, |below| below.trim_start_matches('/'))
+            .trim_start_matches("./")
+            .to_string()
+    };
     let explicit = args
         .get("repo")
         .and_then(Value::as_str)
-        .map(|repo| repo.trim_start_matches("./").trim_end_matches('/'))
-        .filter(|repo| !repo.is_empty() && *repo != ".")
-        .map(str::to_owned);
+        .map(below_root)
+        .map(|repo| repo.trim_end_matches('/').to_string())
+        .filter(|repo| !repo.is_empty() && repo != ".");
     let mount_target = |mount: &str| SearchTarget {
         prefix: Some(mount.to_string()),
         repo: ctx.worktree.join(mount).to_string_lossy().into_owned(),
@@ -240,16 +249,21 @@ fn search_targets(
     // `find_related` starts from one file, so it runs in that file's
     // repository: the first component of a session-root-relative path.
     if name == "find_related" {
-        let file_path = args
-            .get("file_path")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let repository = explicit.clone().or_else(|| {
-            file_path
-                .split_once('/')
-                .map(|(repository, _)| repository.to_string())
-        });
+        let file_path = below_root(
+            args.get("file_path")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        );
+        // The directory named with the call when the file is below it,
+        // otherwise the repository the file is in.
+        let repository = explicit
+            .clone()
+            .filter(|directory| file_path.starts_with(&format!("{directory}/")))
+            .or_else(|| {
+                file_path
+                    .split_once('/')
+                    .map(|(repository, _)| repository.to_string())
+            });
         if let Some(repository) = repository.filter(|name| mounts.contains(name) || in_mount(name))
         {
             if let Some(relative) = file_path.strip_prefix(&format!("{repository}/")) {
@@ -471,6 +485,24 @@ mod tests {
         let targets = search_targets("find_related", &ctx, &mut args).unwrap();
         assert_eq!(targets[0].prefix.as_deref(), Some("alpha/src"));
         assert_eq!(args["file_path"], "lib.rs");
+        // The same directory and file, given below the session root.
+        let absolute = root.join("alpha").join("src");
+        let mut args = json!({ "query": "x", "repo": absolute.to_string_lossy() });
+        let targets = search_targets("search", &ctx, &mut args).unwrap();
+        assert_eq!(targets[0].prefix.as_deref(), Some("alpha/src"));
+        let mut args = json!({
+            "file_path": absolute.join("lib.rs").to_string_lossy(),
+            "line": 3,
+        });
+        let targets = search_targets("find_related", &ctx, &mut args).unwrap();
+        assert_eq!(targets[0].prefix.as_deref(), Some("alpha"));
+        assert_eq!(args["file_path"], "src/lib.rs");
+        // A file outside the directory named with it runs in its own
+        // repository, not relative to that directory.
+        let mut args = json!({ "repo": "alpha/src", "file_path": "alpha/docs/a.md", "line": 1 });
+        let targets = search_targets("find_related", &ctx, &mut args).unwrap();
+        assert_eq!(targets[0].prefix.as_deref(), Some("alpha"));
+        assert_eq!(args["file_path"], "docs/a.md");
         // A path that leaves the session is still refused.
         let mut args = json!({ "query": "x", "repo": "alpha/../../outside" });
         assert!(search_targets("search", &ctx, &mut args).is_err());
