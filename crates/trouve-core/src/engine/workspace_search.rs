@@ -273,8 +273,9 @@ impl Engine {
 
     /// Build and load the index of every repository that is not excluded, in
     /// the background, so the first workspace search does not pay for it.
-    /// Repositories are built one at a time; an overlapping request is
-    /// dropped because the running pass already covers the directory.
+    /// Repositories are built one at a time. A request that arrives while a
+    /// pass runs is dropped: the pass covers the same directory, or moves on
+    /// to the directory that was opened meanwhile.
     pub(super) fn warm_workspace_indexes(&self, workspace: &Workspace) {
         if !self.index_hooks {
             return;
@@ -294,77 +295,107 @@ impl Engine {
         }
         let warming = self.workspace_index_warming.clone();
         let cache = self.workspace_index_cache.clone();
-        let directory = PathBuf::from(&workspace.path);
         let store = self.store.clone();
-        let workspace_id = workspace.id.clone();
+        let mut current = (
+            workspace.id.clone(),
+            PathBuf::from(&workspace.path),
+            excluded,
+        );
         let spawned = std::thread::Builder::new()
             .name("trouve-workspace-index".into())
             .spawn(move || {
-                let started = Instant::now();
-                let names = crate::workspace::repository_names(&directory).unwrap_or_default();
-                let mut built = 0;
-                // The setting can change while the pass runs, so it is read
-                // again for each repository, before and after its build: an
-                // index built for a repository excluded meanwhile is dropped.
-                let excluded_now = |name: &String| {
-                    store
-                        .search_excluded_repositories(&workspace_id)
-                        .map_or_else(
-                            |_| excluded.contains(name),
-                            |current| current.contains(name),
-                        )
-                };
-                let still_open = || {
-                    store.open_directory_workspace().map_or(true, |open| {
-                        open.is_some_and(|open| open.id == workspace_id)
-                    })
-                };
-                for name in &names {
-                    if !still_open() {
-                        break;
-                    }
-                    if excluded_now(name) {
-                        continue;
-                    }
-                    let repository = directory.join(name);
-                    match trouve_search::mcp::call_tool(
-                        &cache,
-                        "search",
-                        &serde_json::json!({
-                            "query": "index",
-                            "repo": repository.to_string_lossy(),
-                            "top_k": 1,
-                            "max_snippet_lines": 0,
-                        }),
-                    ) {
-                        Ok(_) if excluded_now(name) => {
-                            cache.remove(&repository.to_string_lossy());
+                loop {
+                    let (workspace_id, directory, excluded) = &current;
+                    Self::warm_directory_indexes(&store, &cache, workspace_id, directory, excluded);
+                    // The request of a directory opened during the pass was
+                    // dropped, so the pass takes that directory over.
+                    match store.open_directory_workspace() {
+                        Ok(Some(open)) if open.id != *workspace_id => {
+                            let excluded = store
+                                .search_excluded_repositories(&open.id)
+                                .unwrap_or_default();
+                            current = (open.id, PathBuf::from(open.path), excluded);
                         }
-                        // The directory was closed while this ran; closing
-                        // cleared the cache, so what was just built goes too.
-                        Ok(_) if !still_open() => {
-                            cache.remove(&repository.to_string_lossy());
-                            break;
-                        }
-                        Ok(_) => built += 1,
-                        // Not fatal: an empty repository or a missing
-                        // embedding model surfaces on the first real search.
-                        Err(error) => tracing::debug!(
-                            "workspace index warm skipped for {}: {error}",
-                            repository.display()
-                        ),
+                        _ => break,
                     }
                 }
-                tracing::info!(
-                    "warmed {built} workspace repository indexes in {:.1?}",
-                    started.elapsed()
-                );
                 warming.store(false, std::sync::atomic::Ordering::Release);
             });
         if spawned.is_err() {
             self.workspace_index_warming
                 .store(false, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// One warm pass over `directory`. It stops when the directory is no longer
+    /// the open one, and keeps no index built for a closed directory or an
+    /// excluded repository.
+    fn warm_directory_indexes(
+        store: &Store,
+        cache: &trouve_search::mcp::IndexCache,
+        workspace_id: &str,
+        directory: &Path,
+        excluded: &std::collections::HashSet<String>,
+    ) {
+        let started = Instant::now();
+        let names = crate::workspace::repository_names(directory).unwrap_or_default();
+        let mut built = 0;
+        // The setting can change while the pass runs, so it is read again for
+        // each repository, before and after its build: an index built for a
+        // repository excluded meanwhile is dropped.
+        let excluded_now = |name: &String| {
+            store
+                .search_excluded_repositories(workspace_id)
+                .map_or_else(
+                    |_| excluded.contains(name),
+                    |current| current.contains(name),
+                )
+        };
+        let still_open = || {
+            store.open_directory_workspace().map_or(true, |open| {
+                open.is_some_and(|open| open.id == workspace_id)
+            })
+        };
+        for name in &names {
+            if !still_open() {
+                break;
+            }
+            if excluded_now(name) {
+                continue;
+            }
+            let repository = directory.join(name);
+            match trouve_search::mcp::call_tool(
+                cache,
+                "search",
+                &serde_json::json!({
+                    "query": "index",
+                    "repo": repository.to_string_lossy(),
+                    "top_k": 1,
+                    "max_snippet_lines": 0,
+                }),
+            ) {
+                Ok(_) if excluded_now(name) => {
+                    cache.remove(&repository.to_string_lossy());
+                }
+                // The directory was closed while this ran; closing cleared the
+                // cache, so what was just built goes too.
+                Ok(_) if !still_open() => {
+                    cache.remove(&repository.to_string_lossy());
+                    break;
+                }
+                Ok(_) => built += 1,
+                // Not fatal: an empty repository or a missing embedding model
+                // surfaces on the first real search.
+                Err(error) => tracing::debug!(
+                    "workspace index warm skipped for {}: {error}",
+                    repository.display()
+                ),
+            }
+        }
+        tracing::info!(
+            "warmed {built} workspace repository indexes in {:.1?}",
+            started.elapsed()
+        );
     }
 
     /// Clone a repository into the workspace directory. The caller is the
