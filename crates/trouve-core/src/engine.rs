@@ -12410,12 +12410,14 @@ impl Engine {
         let item = Self::directory_workspace_list_item(workspace.clone());
         let (item, _mutated) = self.commit_workspace_registration(workspace, item, existing)?;
         // Seed the observed set so the first listing does not announce every
-        // repository as a change.
+        // repository as a change. A directory registered again keeps what
+        // was observed, so a change since then is still announced.
         if let Ok(names) = crate::workspace::repository_names(&canonical) {
             self.workspace_repository_names
                 .lock()
                 .unwrap()
-                .insert(item.id.clone(), names);
+                .entry(item.id.clone())
+                .or_insert(names);
         }
         if let Some(workspace) = self.store.workspace(&item.id)? {
             self.warm_workspace_indexes(&workspace);
@@ -33439,6 +33441,18 @@ default_permission_mode = "ask"
             .await
             .unwrap();
         assert_eq!(changes(&store), 1, "the change is announced once");
+
+        // Registering the open directory again does not swallow a change
+        // made since the last listing.
+        init_workspace_repository(&directory.join("delta"));
+        engine
+            .register_workspace_directory(directory.to_str().unwrap(), None)
+            .unwrap();
+        engine
+            .workspace_repositories(&workspace.id, None)
+            .await
+            .unwrap();
+        assert_eq!(changes(&store), 2);
 
         // The directory itself has no branches.
         assert!(matches!(

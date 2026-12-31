@@ -74,19 +74,18 @@ fn group_code_hits(
     hits: &[crate::github::RemoteCodeHit],
     local: &[WorkspaceRepository],
 ) -> Vec<serde_json::Value> {
-    let local_clone = |hit: &crate::github::RemoteCodeHit| {
-        local.iter().find(|candidate| {
-            candidate.remote.as_ref().is_some_and(|remote| {
-                remote.host.eq_ignore_ascii_case(&hit.host)
-                    && format!("{}/{}", remote.owner, remote.name)
-                        .eq_ignore_ascii_case(&hit.repository)
-            })
+    // The same remote can be cloned under several names.
+    let is_clone = |candidate: &WorkspaceRepository, hit: &crate::github::RemoteCodeHit| {
+        candidate.remote.as_ref().is_some_and(|remote| {
+            remote.host.eq_ignore_ascii_case(&hit.host)
+                && format!("{}/{}", remote.owner, remote.name).eq_ignore_ascii_case(&hit.repository)
         })
     };
     let mut repositories: Vec<serde_json::Value> = Vec::new();
     for hit in hits {
-        let clone = local_clone(hit);
-        if clone.is_some_and(|candidate| candidate.search_excluded) {
+        let mut clones = local.iter().filter(|candidate| is_clone(candidate, hit));
+        let clone = clones.clone().next();
+        if clones.any(|candidate| candidate.search_excluded) {
             continue;
         }
         let matched = serde_json::json!({ "path": hit.path, "lines": hit.fragments });
@@ -623,6 +622,17 @@ impl Engine {
                 "error": "no GitHub account is signed in; sign in under Settings → Integrations",
             });
         }
+        // Which repositories are cloned here, and which of those are
+        // excluded from search. Without that, nothing GitHub returns can be
+        // checked against the exclusions, so nothing is asked.
+        let local = match self.workspace_repositories(workspace_id, None).await {
+            Ok(listed) => listed.repositories,
+            Err(error) => {
+                return serde_json::json!({
+                    "error": format!("could not read the workspace directory: {error}"),
+                });
+            }
+        };
         let mut hits = Vec::new();
         let mut errors = Vec::new();
         for (host, token) in accounts {
@@ -631,12 +641,6 @@ impl Engine {
                 Err(error) => errors.push(format!("{host}: {error}")),
             }
         }
-        // Which of the matched repositories are already cloned here.
-        let local = self
-            .workspace_repositories(workspace_id, None)
-            .await
-            .map(|listed| listed.repositories)
-            .unwrap_or_default();
         let mut repositories = group_code_hits(&hits, &local);
         // Repositories that still have to be cloned come first.
         repositories.sort_by_key(|entry| !entry["cloned_as"].is_null());
@@ -920,6 +924,15 @@ mod tests {
             "https://github.example.com/acme/modpacks.git"
         );
         assert_eq!(grouped[1]["cloned_as"], "site");
+        // One remote cloned under two names: excluding either copy keeps
+        // its code out, whichever is listed first.
+        let hits = [hit("acme/site", "index.html")];
+        for (first, second) in [(false, true), (true, false)] {
+            let clones = [local("a", "site", first), local("z", "site", second)];
+            assert!(group_code_hits(&hits, &clones).is_empty());
+        }
+        let clones = [local("a", "site", false), local("z", "site", false)];
+        assert_eq!(group_code_hits(&hits, &clones)[0]["cloned_as"], "a");
         // Two accounts on one host never share cached results.
         assert_ne!(credential_key("token-a"), credential_key("token-b"));
     }

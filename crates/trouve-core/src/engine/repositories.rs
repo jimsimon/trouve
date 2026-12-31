@@ -883,9 +883,16 @@ impl Engine {
         if in_use() {
             return;
         }
-        let refreshes = requests.into_iter().map(|(mount, request)| async move {
+        let refreshes = requests.into_iter().map(|(mount, mut request)| async move {
             let repository_lock = self.repository_git_lock(Path::new(&mount.repository_path));
             let _repository = repository_lock.lock().await;
+            // Another turn may have recorded work here while the fetch ran,
+            // and undone it again. What counts is the history as it is now,
+            // with nothing else able to add to it.
+            request.snapshots = self
+                .store
+                .mount_snapshot_commits(&session.id, &mount.mount_path)
+                .ok()?;
             let snapshot = match self
                 .executor
                 .refresh_session_repository_worktree(&request)

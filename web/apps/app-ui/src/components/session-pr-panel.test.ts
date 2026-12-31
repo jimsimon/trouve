@@ -107,6 +107,12 @@ describe("session pull-request workspace", () => {
     );
   });
 
+  it("drops a file diff still loading for the previous selection", () => {
+    expect(source).toMatch(
+      /this\.#loadedDetailSections\.clear\(\);\s+\/\/ A file diff still on its way[^\n]*\s+this\.#fileDiffGeneration \+= 1;/u,
+    );
+  });
+
   it("does not bring back cached pull requests of a detached repository", () => {
     expect(source).toContain("if (!this.#acrossRepositories()) return this.#prs;");
     expect(source).toContain(

@@ -1502,8 +1502,11 @@ export class TrouveSessionPrPanel extends withSignalTracking(LitElement) {
     this.#detailGeneration += 1;
     this.#detail = undefined;
     this.#loadedDetailSections.clear();
+    // A file diff still on its way was asked of the previous selection.
+    this.#fileDiffGeneration += 1;
     this.#selectedFilePath = "";
     this.#fileDiff = undefined;
+    this.#fileDiffLoading = false;
     this.#fileDiffError = "";
     this.requestUpdate();
     if (selected !== undefined) {
