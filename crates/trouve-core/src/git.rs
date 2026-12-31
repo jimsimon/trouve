@@ -2652,7 +2652,7 @@ pub fn fetch_untouched_worktree_base(
 }
 
 /// Bring a worktree its session has not changed (see
-/// [`untouched_worktree_head`]) up to the local tip of its base branch, and
+/// `untouched_worktree_head`) up to the local tip of its base branch, and
 /// snapshot it there. Returns the new snapshot, anchored under
 /// `checkpoint_id`, when the worktree moved; the caller then makes the
 /// session's history refer to it.
