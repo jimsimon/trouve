@@ -1472,6 +1472,21 @@ impl Engine {
     }
 }
 
+impl Engine {
+    /// Record that the model has still to read `repository`'s instructions,
+    /// where the calls of a response are being tracked.
+    pub(super) fn mark_repository_instructions_unread(&self, thread_id: &str, repository: &str) {
+        if let Some(unread) = self
+            .unread_repository_instructions
+            .lock()
+            .unwrap()
+            .get_mut(thread_id)
+        {
+            unread.insert(repository.to_string());
+        }
+    }
+}
+
 /// Whether `call` names a path in one of `repositories`.
 pub(super) fn call_refers_to(
     session_root: &Path,
@@ -1484,11 +1499,11 @@ pub(super) fn call_refers_to(
             .any(|name| repositories.contains(name))
 }
 
-/// What a call that changes things is answered with when a repository was
-/// attached for it and has instructions: they follow in the same result.
-pub(super) const INSTRUCTIONS_FIRST: &str = "This call was not run. It is the first to use a \
-     repository that has just been attached to this chat, and that repository has instructions \
-     for changing it. They follow. Send the call again once it fits them.";
+/// What a call that changes things is answered with when a repository it
+/// would change was attached in the same response and has instructions.
+pub(super) const INSTRUCTIONS_FIRST: &str = "This call was not run. It would change a repository \
+     that has just been attached to this chat and that has instructions for changing it. They \
+     come with the results of this response. Send the call again once it fits them.";
 
 /// What the model is told when a call referred to a repository the user
 /// detached: why its files are not there, and how to get them back.
@@ -1596,7 +1611,10 @@ fn referenced_repository_names(
     };
     for command in commands {
         let words = command
-            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
+            // A redirection may be glued to its target: `>beta/out.txt`.
+            .split(|c: char| {
+                c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '<' | '>')
+            })
             .filter(|word| !word.is_empty())
             .collect::<Vec<_>>();
         for (index, word) in words.iter().enumerate() {
@@ -2057,6 +2075,12 @@ mod tests {
         );
         // A bare word is not a path, an option is not one, and neither is
         // anything outside the session root.
+        // A redirection glued to its target still names it.
+        assert_eq!(shell("echo x >beta/out.txt"), ["beta"]);
+        assert_eq!(
+            shell("sort <alpha/in.txt 2>beta/err.txt"),
+            ["alpha", "beta"]
+        );
         assert!(shell("git commit -m alpha").is_empty());
         assert!(shell("ls -la && echo done").is_empty());
         assert!(names("read_file", serde_json::json!({ "path": "/etc/alpha/x" })).is_empty());

@@ -20643,8 +20643,24 @@ impl Engine {
                 call.name.as_str(),
                 "list_repositories" | "attach_repository" | "search_workspace"
             ) {
-                self.handle_repository_tool(session, &call.name, &call.arguments)
-                    .await
+                // A repository the model attaches itself has instructions
+                // it has not read either, until this call's result is back.
+                let attaching = (call.name == "attach_repository")
+                    .then(|| call.arguments.get("name")?.as_str().map(str::trim))
+                    .flatten()
+                    .filter(|name| {
+                        ctx.mounted_repositories()
+                            .is_some_and(|mounted| !mounted.iter().any(|known| known == name))
+                    });
+                let outcome = self
+                    .handle_repository_tool(session, &call.name, &call.arguments)
+                    .await;
+                if let (Some(name), Ok(result)) = (attaching, &outcome)
+                    && result["instructions"].is_string()
+                {
+                    self.mark_repository_instructions_unread(&thread.id, name);
+                }
+                outcome
             } else {
                 self.handle_spawn_tool(session, thread, mode, &call.name, &call.arguments, cancel)
                     .await
@@ -27663,14 +27679,15 @@ mod tests {
     async fn a_path_under_an_unattached_repository_attaches_it() {
         let temp = tempfile::tempdir().unwrap();
         let directory = temp.path().join("git");
-        for name in ["alpha", "beta", "gamma", "delta", "epsilon"] {
+        for name in ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"] {
             init_engine_test_repo(&directory.join(name));
         }
-        // beta, delta and epsilon carry their own instructions.
+        // These carry their own instructions.
         for (name, rules) in [
             ("beta", "BETA RULES\n"),
             ("delta", "DELTA RULES\n"),
             ("epsilon", "EPSILON RULES\n"),
+            ("zeta", "ZETA RULES\n"),
         ] {
             std::fs::write(directory.join(name).join("AGENTS.md"), rules).unwrap();
             for args in [
@@ -27950,6 +27967,30 @@ mod tests {
         assert!(!second[1].contains("was not run"), "{}", second[1]);
         assert!(root.join("epsilon").join("a.txt").exists());
         assert!(root.join("epsilon").join("b.txt").exists());
+
+        // The same holds for a repository the model attaches itself, and
+        // for a command that writes there through a redirection.
+        let calls = vec![
+            trouve_providers::ToolCallRequest {
+                id: "call-13".into(),
+                name: "attach_repository".into(),
+                arguments: serde_json::json!({ "name": "zeta", "fetch_latest": false }),
+            },
+            trouve_providers::ToolCallRequest {
+                id: "call-14".into(),
+                name: "shell".into(),
+                arguments: serde_json::json!({ "command": "echo x >zeta/out.txt" }),
+            },
+        ];
+        let explicit = engine
+            .handle_tool_calls_parallel(&live, &thread, 1, &mode, &ctx, calls, &cancel)
+            .await
+            .into_iter()
+            .map(|(_, result)| result.unwrap().0)
+            .collect::<Vec<_>>();
+        assert!(explicit[0].contains("ZETA RULES"), "{}", explicit[0]);
+        assert!(explicit[1].contains("was not run"), "{}", explicit[1]);
+        assert!(!root.join("zeta").join("out.txt").exists());
     }
 
     #[tokio::test]
